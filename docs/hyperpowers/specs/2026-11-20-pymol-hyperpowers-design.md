@@ -99,7 +99,9 @@ Every removal re-reads the target under the lock and removes it only if it is st
 4. Print `pymol-hyperpowers: this session is "Franklin" (127.0.0.1:53817)`. Never print the token.
 5. Where a Qt main window exists, prefix the window title with the name (`Franklin - PyMOL`), on the main thread, best effort.
 6. Start the accept loop on a daemon thread.
-7. Register PyMOL commands: `mcp_status` (prints name, port, state file, number of connected clients), `mcp_stop` (stops listening, then removes its own session file under the ownership rule), `mcp_start` (starts again with a new session ID and token, claiming a new name).
+7. Register PyMOL commands: `mcp_status` (prints name, port, state file, number of connected clients), `mcp_stop` (revokes the session as described below), `mcp_start` (starts again with a new session ID and token, claiming a new name).
+
+`mcp_stop` revokes all agent access to this PyMOL, in this order: mark the session stopped, so dispatch answers every further request on any connection with a `SessionStopped` error; cancel requests waiting for the execution lock (they return `Cancelled` without running); close the listening socket and every accepted connection; discard the token; remove its own session file under the ownership rule; print `pymol-hyperpowers: session "Franklin" stopped`. A request already running is not interrupted; it finishes, and its response is dropped because its connection is closed. Clients that reconnect find nothing listening, and after `mcp_start` the old token no longer matches.
 8. Register an `atexit` handler that removes the session file under the ownership rule.
 9. While listening, every 30 seconds, check the session file. If it is missing, re-claim the same name (under the lock, through the same temp-file-and-hard-link step). If that link fails, or the file holds a different session ID, another session owns the name: claim a new name, print the new console line, and update the window title. The check stops when listening stops, so it never recreates a file after `mcp_stop`, and it never overwrites another session's file.
 
@@ -233,7 +235,7 @@ In a GUI session on macOS, the plugin holds an `NSProcessInfo` activity (`beginA
 
 ## Tools
 
-Tools that share a name with agentic-pymol keep its parameters, defaults and return types (`src/agentic_pymol/tools/` and `types.py` at the revision in References); the table below is the complete contract. Return types are frozen dataclasses so each tool publishes an output schema. The "PyMOL call" column names what the tool sends; the plugin's `call` op runs it.
+Tools that share a name with agentic-pymol keep its parameters, defaults and return types (`src/agentic_pymol/tools/` and `types.py` at the revision in References); the table below is the complete contract. Return types are frozen dataclasses or plain JSON types, so each tool publishes an output schema, with one exception: `screenshot` returns an MCP image content block (`{"type": "image", "mimeType": "image/png", "data": <base64 PNG>}`), built with the MCP SDK's image helper, and publishes no output schema. `set_view` returns nothing. The "PyMOL call" column names what the tool sends; the plugin's `call` op runs it.
 
 | Group | Tool | Signature and result | PyMOL call |
 |---|---|---|---|
@@ -267,7 +269,7 @@ Tools that share a name with agentic-pymol keep its parameters, defaults and ret
 | | `load` | `(filename: str, object_name: str = "", state: int = 0, format: str = "") -> str` (object name used; defaults to the file stem) | `load` |
 | | `save` | `(filename: str, selection: str = "all", state: int = -1, format: str = "") -> str` (absolute path written) | `save` |
 | Images | `render` | `(filename: str, width: int = 1024, height: int = 768, dpi: float = -1.0, ray: bool = True) -> str` (absolute path written) | `png` |
-| | `screenshot` | `(width: int = 800, height: int = 600, ray: bool = False) -> Image` (PNG returned inline) | `png` to a temp file |
+| | `screenshot` | `(width: int = 800, height: int = 600, ray: bool = False) -> ImageContent` (PNG returned inline as MCP image content) | `png` to a temp file |
 
 ### Result types
 
@@ -329,7 +331,8 @@ Coexistence with agentic-pymol: the plugins use different rc files, ports and st
 - Connection dropped mid-call: error, no automatic retry, because `alter`, `do` and `run` are not idempotent. The next call reconnects.
 - Protocol mismatch in `hello`: the session is listed with `compatible: false` and cannot be selected, explicitly or automatically (see Selection); the reason tells the user to restart PyMOL so it loads the installed plugin. A plugin-version difference with the same protocol is shown in `list_sessions` and is not an error.
 - Response with the wrong `request_id`: transport error; the connection is closed.
-- Request cancelled before it started (after a timeout's interrupt): `Cancelled` error, nothing was run.
+- Request cancelled before it started (after a timeout's interrupt, or by `mcp_stop`): `Cancelled` error, nothing was run.
+- Request to a stopped session: `SessionStopped` error, or a closed connection; the server clears the selection if it still points at that session and lists the live ones.
 - Oversized frames: the side that detects it answers or raises `RequestTooLarge` or `ResponseTooLarge`, suggesting a narrower selection.
 - Registry: unreadable or unparsable session files are stale and pruned; temp files older than 60 s are deleted.
 - Plugin startup failures print one explanatory line in PyMOL's console and leave PyMOL otherwise unaffected.
@@ -339,7 +342,7 @@ Coexistence with agentic-pymol: the plugins use different rc files, ports and st
 ### Unit tests (default run, no PyMOL)
 
 - Registry: concurrent name claims from several threads and processes in a temp directory produce distinct names; a stale entry is pruned only when its session ID (or, unparsable, its stat snapshot) still matches under the lock, and a file replaced between read and prune survives; temp-file cleanup; newest-first ordering; a dead PID is pruned; a `hello` timeout on a running PID is listed as busy and not pruned; an incompatible protocol is listed, not pruned.
-- Plugin session-file lifecycle: `mcp_stop` and the exit handler remove only their own file and leave a file owned by another session in place; the 30-second repair re-claims a deleted file while listening, claims a new name when another session owns its old one, and does nothing after `mcp_stop`.
+- Plugin session-file lifecycle: after `mcp_stop`, a client that was already connected gets `SessionStopped` or a closed connection for its next request and nothing runs, and a request waiting for the execution lock returns `Cancelled`; `mcp_stop` and the exit handler remove only their own file and leave a file owned by another session in place; the 30-second repair re-claims a deleted file while listening, claims a new name when another session owns its old one, and does nothing after `mcp_stop`.
 - Selection: zero, one and several sessions; one incompatible session (error, nothing selected); `use_session` on an incompatible or unknown session leaves the previous selection unchanged; selected session disappearing; restarted session with the same name not inheriting the selection; case-insensitive `use_session`; a `use_session` issued while a call is in flight does not change that call's target.
 - Plugin dispatch with a fake `pymol.cmd` installed in `sys.modules`: `call` attribute restrictions, `iterate` validation and row cap, serialisation, crash-guard prechecks, token rejection, `request_id` echoed.
 - Execution lock and interrupt: interrupting the running request calls `cmd.interrupt()`; interrupting a waiting request cancels it without running it and without calling `cmd.interrupt()`; interrupting a finished or unknown request does nothing; a timeout on one connection does not interrupt another connection's running request.
