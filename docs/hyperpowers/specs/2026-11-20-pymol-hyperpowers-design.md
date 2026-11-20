@@ -18,6 +18,9 @@ pymol-hyperpowers is an MCP server and a PyMOL plugin that let agents in Claude 
 - **The plugin is a single stdlib-only file that runs on Python 3.10, and the protocol constants are duplicated in it with a test that they match the server's.** Rejected: importing a shared module from the server package, because PyMOL's interpreter cannot import the server's dependencies and adding the package to PyMOL's `sys.path` couples the two installs.
 - **Each session has its own random token, stored in its 0600 session file.** Rejected: one shared token file as in agentic-pymol (a leaked token would grant every session, and it is one more file to manage).
 - **Name claims use write-temp-then-hard-link.** Rejected: exclusive create followed by a write, because readers could see a partially written file.
+- **All registry changes hold an `fcntl.flock` on `sessions/.lock`, and every removal re-checks ownership under it.** Rejected: lock-free re-read-then-unlink (a claim can land between the re-read and the unlink, and an unparsable file has no session ID to re-check).
+- **Each connection carries one request at a time, every request has an ID, and a plugin-wide execution lock scopes `interrupt` to the request that timed out.** Rejected: multiplexing parallel requests over one connection (PyMOL's API lock serialises `cmd` calls anyway, so it would add response routing without adding throughput); a global `cmd.interrupt()` on timeout (one conversation's timeout could stop another conversation's work).
+- **A session whose plugin speaks a different protocol is listed but cannot be selected,** explicitly or automatically. Rejected: hiding it (the user would not learn why their PyMOL is missing) and pruning it (it is alive).
 - **Install with `uv tool install`, a managed block in `~/.pymolrc.py`, and one `mcp add` command per client.** Rejected: PyMOL's Plugin Manager (it copies the file, so upgrades do not reach PyMOL, and listening must be started by hand); a Claude Code plugin wrapper in v1 (it serves one of the three clients and can be added later).
 
 ## Goal and philosophy
@@ -30,7 +33,7 @@ pymol-hyperpowers is an MCP server and a PyMOL plugin that let agents in Claude 
 ## Global constraints
 
 - Server package: Python >= 3.12, managed with uv (`uv_build` backend, `uv.lock` committed). Runtime dependency: the current `mcp` Python SDK release, pinned to its minor range at implementation time. No other runtime dependencies unless the plan justifies one.
-- Plugin file (`src/pymol_hyperpowers/plugin.py`): standard library only, Python 3.10 compatible. ruff checks it with `target-version = "py310"` through a per-file override, and a test compiles it under Python 3.10.
+- Plugin file (`src/pymol_hyperpowers/plugin.py`): standard library only, Python 3.10 compatible. ruff checks it with `target-version = "py310"` through a per-file override, and a unit test compiles it with `py_compile` under the interpreter `uv python find 3.10` reports. If none is installed the test fails with the instruction `uv python install 3.10`; the README's development setup includes that step.
 - Lint and format: ruff with a broad rule selection (`select = ["ALL"]` with a short, commented ignore list, following the user's endnote-hyperpowers project) and `ruff format`. mypy on the server package. Docstrings in reStructuredText field-list style.
 - Tests: pytest. The default run needs neither PyMOL nor network. Live tests are marked `live` and deselected by default.
 - Versioning: vrzn manages the version. `vrzn.toml` keeps `pyproject.toml` and the plugin's `PLUGIN_VERSION` constant in step. The wire protocol has its own integer `PROTOCOL_VERSION`, changed only when the wire format changes.
@@ -77,17 +80,28 @@ Importing `pymol_hyperpowers.plugin` as a module (tests, `plugin-path`) must not
 
 `~/.local/state/pymol-hyperpowers/sessions/`, honouring `$XDG_STATE_HOME`, overridable on both sides with `PYMOL_HP_STATE_DIR`. Created with mode 0700.
 
+### Registry lock and ownership
+
+Every change to the directory (claiming a name, removing one's own file, pruning a stale file, repairing a missing file) runs while holding an exclusive `fcntl.flock` on `sessions/.lock`. The lock is held only for the file operations themselves, never across network I/O, and the operating system releases it if the holder dies. Reading the directory takes no lock: files appear complete because they are created by hard link.
+
+Every removal re-reads the target under the lock and removes it only if it is still the file the caller means:
+
+- a parsable record must hold the expected session ID;
+- an unparsable file must have the same `(st_dev, st_ino, st_size, st_mtime_ns)` as when the caller first read it.
+
+`FileNotFoundError` during removal is ignored. `fcntl` limits the registry to POSIX systems (macOS and Linux), which matches the platform constraint above.
+
 ### Plugin startup
 
 1. Bind a listening socket on `127.0.0.1:0` and read back the assigned port.
 2. Generate a session ID (UUID4) and a token (`secrets.token_urlsafe(32)`).
-3. Claim a name. Candidates are drawn in random order from a built-in list of scientists' surnames (at least 80; single capitalised ASCII words; mostly crystallographers, structural biologists and chemists, for example Franklin, Pauling, Perutz, Hodgkin, Lonsdale, Yonath, Ramachandran). For each candidate: write the full session record to a temp file `.claim-<uuid>.tmp` in the directory with mode 0600, then `os.link` it to `<Name>.json`. `FileExistsError` means the name is taken (live or stale); try the next candidate. After success, unlink the temp file. If every name is taken, append `-2`, `-3`, and so on to names from the list.
+3. Claim a name, under the registry lock. Candidates are drawn in random order from a built-in list of scientists' surnames (at least 80; single capitalised ASCII words; mostly crystallographers, structural biologists and chemists, for example Franklin, Pauling, Perutz, Hodgkin, Lonsdale, Yonath, Ramachandran). For each candidate: write the full session record to a temp file `.claim-<uuid>.tmp` in the directory with mode 0600, then `os.link` it to `<Name>.json`. `FileExistsError` means the name is taken (live or stale); try the next candidate. After success, unlink the temp file. If every name is taken, append `-2`, `-3`, and so on to names from the list.
 4. Print `pymol-hyperpowers: this session is "Franklin" (127.0.0.1:53817)`. Never print the token.
 5. Where a Qt main window exists, prefix the window title with the name (`Franklin - PyMOL`), on the main thread, best effort.
 6. Start the accept loop on a daemon thread.
-7. Register PyMOL commands: `mcp_status` (prints name, port, state file, number of connected clients), `mcp_stop` (stops listening and removes the session file), `mcp_start` (starts again, claiming a new name).
-8. Register an `atexit` handler that removes the session file.
-9. Every 30 seconds, check the session file. If it is missing, re-claim the same name through the same temp-file-and-hard-link step. If that link fails, or the file now holds a different session ID, another session owns the name: claim a new name, print the new console line, and update the window title. This repairs the rare case where an MCP server's pruning races a fresh claim (see below) without ever overwriting another session's file.
+7. Register PyMOL commands: `mcp_status` (prints name, port, state file, number of connected clients), `mcp_stop` (stops listening, then removes its own session file under the ownership rule), `mcp_start` (starts again with a new session ID and token, claiming a new name).
+8. Register an `atexit` handler that removes the session file under the ownership rule.
+9. While listening, every 30 seconds, check the session file. If it is missing, re-claim the same name (under the lock, through the same temp-file-and-hard-link step). If that link fails, or the file holds a different session ID, another session owns the name: claim a new name, print the new console line, and update the window title. The check stops when listening stops, so it never recreates a file after `mcp_stop`, and it never overwrites another session's file.
 
 `PYMOL_HP_AUTOSTART=0` loads the plugin and registers the commands without listening; `mcp_start` then starts it. If the state directory cannot be created or written, or the interpreter is older than Python 3.10, the plugin prints why and does not listen.
 
@@ -112,45 +126,61 @@ Importing `pymol_hyperpowers.plugin` as a module (tests, `plugin-path`) must not
 
 `registry.list_sessions()`:
 
-1. Read every `*.json` file in the directory. Delete `.claim-*.tmp` files older than 60 seconds.
-2. For each record, connect to its port and send `hello` with its token, with a 2-second timeout. The reply carries the session ID, protocol version, plugin and PyMOL versions, and the loaded object names. The plugin answers identity fields without touching PyMOL; for the object names it tries `cmd.lock_api` for at most 0.5 s and reports `objects: null, busy: true` if PyMOL holds the lock (a long ray trace, for example).
-3. The entry is stale when the record does not parse, the record's PID is not running (`os.kill(pid, 0)` raises `ProcessLookupError`), the connection is refused, the token is rejected, or the session ID in the reply differs from the record. To prune, re-read the file and delete it only if it still holds the same session ID; ignore `FileNotFoundError`.
+1. Read every `*.json` file in the directory, recording each file's `stat` snapshot. Note `.claim-*.tmp` files older than 60 seconds for removal.
+2. For each parsable record, connect to its port and send `hello` with its token, with a 2-second timeout. The reply carries the session ID, protocol version, plugin and PyMOL versions, and the loaded object names. The plugin answers identity fields without touching PyMOL; for the object names it tries `cmd.lock_api` for at most 0.5 s and reports `objects: null, busy: true` if PyMOL holds the lock (a long ray trace, for example).
+3. The entry is stale when the record does not parse, the record's PID is not running (`os.kill(pid, 0)` raises `ProcessLookupError`), the connection is refused, the token is rejected, or the session ID in the reply differs from the record.
 4. A `hello` that times out on a running PID is not stale: the session is listed as busy with unknown objects and its file is kept.
-5. Return live sessions (including busy ones) sorted by parsed `started_at`, newest first.
+5. After all hellos finish, take the registry lock once and remove the stale entries and old temp files under the ownership rule.
+6. Return live sessions (including busy ones) sorted by parsed `started_at`, newest first.
 
 Hellos to different sessions run concurrently so a listing stays fast with several sessions open.
 
+The `hello` request and response shapes are frozen across protocol versions, so a server can always read a plugin's protocol version. A live session whose protocol differs from the server's is listed with `compatible: false` and a reason ("plugin speaks protocol 2, this server speaks 1; restart PyMOL so it loads the installed plugin"), and is never pruned for that reason.
+
 ### Selection
 
-Each MCP server process holds at most one selected session ID in memory.
+Each MCP server process holds at most one selected session in memory: its record (session ID, name, port, token). A lock guards reads and writes of the selection.
 
-- `use_session(name)`: case-insensitive match against live sessions; stores that session's ID; returns its details. An unknown name returns an error listing the live sessions.
+- `use_session(name)`: case-insensitive match against live sessions. An unknown name returns an error listing the live sessions. A session with `compatible: false` returns an error carrying its reason. In both cases the existing selection is left unchanged. Otherwise the selection is replaced and the session's details are returned.
 - Any other tool, with no selection:
   - no live sessions: error explaining that no PyMOL session is running the plugin and how to start one (`mcp_start`, or `install-plugin` and restart PyMOL);
-  - one live session: select it and proceed;
-  - two or more: error of the form "2 PyMOL sessions are open and none is selected. Call use_session with one of: Franklin (started 10:42, objects: 1ubq), Pauling (started 09:15, no objects). Ask the user if it is unclear which one they mean."
-- With a selection: the server keeps the selected session's record (session ID, port, token) in memory and talks to that port. A refused connection or a rejected token means the session is gone: clear the selection and return an error naming the lost session and listing the live ones. A restarted PyMOL that claimed the same name has a new session ID, port and token, so it is not selected automatically.
+  - one live session that is compatible: select it and proceed;
+  - one live session that is incompatible: error carrying its reason; nothing is selected;
+  - two or more live sessions (compatible or not): error of the form "2 PyMOL sessions are open and none is selected. Call use_session with one of: Franklin (started 10:42, objects: 1ubq), Pauling (started 09:15, no objects; incompatible: restart PyMOL). Ask the user if it is unclear which one they mean."
+- With a selection: each tool call reads the selected record once when it starts and uses that record for the whole call, so a concurrent `use_session` affects only calls that start after it. A refused connection or a rejected token means the session is gone: clear the selection (only if it still points at that session) and return an error naming the lost session and listing the live ones. A restarted PyMOL that claimed the same name has a new session ID, port and token, so it is not selected automatically.
 
 ## Wire protocol
 
-Same shape as agentic-pymol, so its handlers port directly:
+Based on agentic-pymol's protocol (`pymol_plugin/__init__.py` and `src/agentic_pymol/client.py` at the revision in References), with request IDs added:
 
-- One persistent TCP connection per (server process, session), opened lazily and reopened after a failure. The plugin serves each connection on its own thread.
+- One persistent TCP connection per (server process, session), opened lazily and reopened after a failure. The server holds a per-connection lock for each whole send-and-receive, so one connection carries one request at a time even when the agent issues tool calls in parallel. The plugin serves each connection on its own thread.
 - Frames: 4-byte big-endian length, then UTF-8 JSON. Cap 16 MiB per frame in each direction.
-- Every request carries `token`; the plugin compares it with `hmac.compare_digest`.
-- Responses: `{"ok": true, "value": ..., "stdout": "..."}`, or `{"ok": false, "error": {"type", "message", "traceback"}, "stdout": "..."}`, plus optional `warnings` (list of strings) on success.
-- Serialisation follows agentic-pymol: numpy arrays, chempy models, tuples, and non-finite floats (to `null`) are converted; anything else becomes a clipped `repr`.
+- Every request carries `token`; the plugin compares it with `hmac.compare_digest`. Every request except `hello` carries a client-generated `request_id` (UUID4 string).
+- Responses: `{"ok": true, "value": ..., "stdout": "...", "request_id": "..."}`, or `{"ok": false, "error": {"type", "message", "traceback"}, "stdout": "...", "request_id": "..."}`. A response whose `request_id` differs from the request's is a transport error: the server closes the connection and fails the call.
+- Serialisation: `None`, `bool`, `int` and `str` pass through; `float` passes through unless non-finite, which becomes `null`; lists and tuples become lists; dict keys become strings; numpy arrays become `{"_kind": "ndarray", "shape", "dtype", "data"}`; chempy `Indexed` models become `{"_kind": "model", "atoms": [...], "n_atoms"}` with the atom fields listed under `Atom` below; anything else becomes `{"_kind": "repr", "value": <repr clipped to 2000 characters>}`.
 
 Operations:
 
-| op | Fields | Runs on | Returns |
+| op | Fields | Runs on | Value on success |
 |---|---|---|---|
-| `hello` | none | connection thread | session ID, name, protocol, plugin and PyMOL versions, object names, started_at |
-| `call` | `fn`, `args`, `kwargs` | connection thread | the function's value |
-| `iterate` | `selection`, `properties`, `state` | connection thread | list of property dicts, capped at 200,000 rows |
-| `do` | `commands` | main thread | output and warnings |
-| `exec` | `code`, `return_expr` | main thread | value, stdout |
-| `interrupt` | none | connection thread | none; calls `cmd.interrupt()` |
+| `hello` | none | connection thread | `{session_id, name, protocol, plugin_version, pymol_version, started_at, objects, busy}` |
+| `call` | `fn`, `args`, `kwargs` | connection thread | the function's return value |
+| `iterate` | `selection`, `properties`, `state` | connection thread | list of property dicts, capped at 200,000 rows (more is an `IterateOverflow` error) |
+| `do` | `commands` | main thread | `{output, warnings}` |
+| `exec` | `code`, `return_expr` | main thread | the return expression's value, or `null` |
+| `interrupt` | `target_request_id` | connection thread | `{interrupted: bool, cancelled: bool}` |
+
+### Execution lock and scoped interrupt
+
+The plugin keeps one execution lock for the whole session. `call`, `iterate`, `do` and `exec` acquire it before running and release it after; for `do` and `exec` it is held from queueing the main-thread job until the job finishes. `hello` and `interrupt` never take it. While a request holds the lock, the plugin records its `request_id` as running; requests waiting for the lock are recorded as waiting.
+
+`interrupt` with `target_request_id`:
+
+- target running: call `cmd.interrupt()`; reply `interrupted: true`;
+- target waiting: mark it cancelled; when it would acquire the lock it returns a `Cancelled` error without running; reply `cancelled: true`;
+- otherwise (finished or unknown): do nothing.
+
+So a timeout in one conversation can only stop its own request. Commands the user types in the PyMOL window are outside this lock; if one holds PyMOL's API lock while an agent request is running, `cmd.interrupt()` can stop it too, and the timeout error says so. PyMOL already serialises `cmd` calls through its API lock, so the execution lock adds no waiting that PyMOL would not impose.
 
 `call` resolves only a single public attribute of `cmd`: an identifier not starting with an underscore, no dotted paths. This keeps `call` to the PyMOL API; arbitrary code goes through `exec`, which the token already guards.
 
@@ -170,11 +200,18 @@ Adapted from MCPymol:
 
 ### `do`
 
-The job splits the command string into lines (PyMOL's own handling of `;` and of multi-line `python ... python end` blocks is preserved by feeding lines to a private PyMOL parser instance, as MCPymol does). For each line it captures stdout and C-level output, records lines PyMOL prints as `<Module>-Error:`, `<Module>-Warning:`, ` Error:` or ` Warning:` (with any following caret line), and checks the parser's verdict.
+Adapted from MCPymol's `run_do`, `_run_lines`, `_new_parser`, `_do_prefix` and `_OutputCapture` (plugin.py at the revision in References), changed to stop at the first rejected line. The job runs on the main thread:
 
-- On the first rejected line, stop. Return an error whose message quotes the line (clipped to 300 characters) and PyMOL's reason, states that later lines were not run, and includes the output so far.
-- If every line ran, return `{output, warnings}`.
-- Output keeps its first and last halves of `PYMOL_HP_MAX_OUTPUT_CHARS` (default 8000) characters, with a count of the omitted lines between them. At most 20 warnings are listed, plus a count of the rest.
+1. Split the command string on newlines, dropping empty lines. Within a line, PyMOL's parser handles `;` itself (commands such as `alter`, `iterate` and `label` take the rest of the line literally).
+2. Create a private parser, `pymol.parser.Parser(cmd)`, never the console's `cmd._parser`, so an unfinished block in a request cannot swallow the user's next typed command. Preserve `cmd._pymol.__script__` across its creation.
+3. For a request of more than one line, set `defer_updates` to 1 and restore its previous value afterwards.
+4. For each line, as PyMOL's C `CmdDo` would: strip a pasted `PyMOL>` prompt; echo the line as `PyMOL>line` and log it with `cmd.log`, except lines starting with `_` or `cmd._`, which are not echoed. Then call `parser.parse(line, 0)` inside an output capture. The capture swaps `sys.stdout` and `sys.stderr` for recorders and points file descriptor 1 at a spool file (C-level feedback bypasses Python), then replays both to their original destinations so the console still shows everything.
+5. A parse result of 0, or an exception escaping the parser, means PyMOL rejected the line. Stop: the error (type `PyMOLCommandError`) gives the line number, the line quoted (clipped to 300 characters), PyMOL's reason (the captured text minus echoes; for a traceback, its last frame and the exception), and states that the lines after it were not run. If the line starts a literal command and contains `;`, the error adds that `;` does not separate commands there. The output captured so far goes in the response's `stdout`.
+6. From each line that ran, collect warning lines: lines matching `^\s*(?:[A-Za-z][\w.]*-)?(?:Error|Warning)s?\b`, each with a following caret line (ending in `<--`) folded in.
+7. After the last line, if the parser is still inside a `python`/`skip` block or a trailing-backslash continuation, return a `PyMOLCommandError` naming the line that opened it and stating that it was never closed.
+8. Otherwise return `{output, warnings}`.
+
+`output` (and `stdout` on error) keeps its first and last halves of `PYMOL_HP_MAX_OUTPUT_CHARS` (default 8000) characters, with a count of the omitted lines between them. At most 20 distinct warnings are listed, plus a count of the rest. Warnings appear only inside the `do` value, never at the top level of the response.
 
 ### `exec` (the `run` tool)
 
@@ -183,11 +220,12 @@ Executes the code on the main thread with `cmd`, `pymol` and, when importable, `
 ### Timeouts and interrupt (server side)
 
 - Default per-call timeout 60 s (`PYMOL_HP_TIMEOUT`); 600 s (`PYMOL_HP_SLOW_TIMEOUT`) for `do`, `run`, `render`, `save`, `fetch`, `load` and `screenshot` with `ray=True`.
-- On timeout: close the connection, send `interrupt` on a short-lived second connection (best effort), and return an error saying PyMOL may still be running the command and was asked to stop. Long C-level operations such as ray tracing stop on interrupt; Python loops may not.
+- On timeout: close the connection (a late response would otherwise be read as the next request's), send `interrupt` with the timed-out `request_id` on a short-lived second connection (best effort), and return an error that reports the reply: interrupted while running, cancelled before it started, or already finished. Long C-level operations such as ray tracing stop on interrupt; Python loops may not.
 
 ### Concurrency
 
-Connection threads run concurrently. PyMOL's API lock orders `call` and `iterate`; the command queue orders `do` and `exec`. No further locking is added.
+- Within one server process: tool calls may arrive in parallel. Each takes its selection snapshot, then waits for that session's connection lock, so its request and response never interleave with another's.
+- Across server processes: each has its own connection; the plugin's execution lock runs their requests one at a time, and `hello` bypasses it so listings work while a long request runs.
 
 ### macOS App Nap guard
 
@@ -195,41 +233,55 @@ In a GUI session on macOS, the plugin holds an `NSProcessInfo` activity (`beginA
 
 ## Tools
 
-Tools that share a name with agentic-pymol keep its parameters, defaults and return types. Return types are dataclasses so each tool publishes an output schema.
+Tools that share a name with agentic-pymol keep its parameters, defaults and return types (`src/agentic_pymol/tools/` and `types.py` at the revision in References); the table below is the complete contract. Return types are frozen dataclasses so each tool publishes an output schema. The "PyMOL call" column names what the tool sends; the plugin's `call` op runs it.
 
-| Group | Tool | Signature and result |
-|---|---|---|
-| Sessions | `list_sessions` | `() -> list[SessionInfo]`; name, started_at, objects (null when busy), busy, pymol_version, plugin_version, selected; newest first |
-| | `use_session` | `(name: str) -> SessionInfo` |
-| | `status` | `() -> Status`; session name, objects, selections, frame, state |
-| Escape hatches | `do` | `(command: str) -> DoResult`; output, warnings |
-| | `run` | `(code: str, return_expr: str = "") -> RunResult`; stdout, value |
-| Query | `iterate` | `(selection: str, properties: list[str], state: int = -1) -> list[dict]` |
-| | `alter` | `(selection: str, expression: str) -> int` |
-| | `get_model` | `(selection: str = "all", state: int = 1) -> Model` |
-| | `get_fastastr` | `(selection: str = "all", state: int = -1) -> str` |
-| | `get_coords` | `(selection: str = "all", state: int = 1) -> list[list[float]]` |
-| | `get_chains` | `(selection: str = "all") -> list[str]` |
-| | `get_names` | `(type: Literal[...] = "objects", enabled_only: bool = False) -> list[str]` |
-| | `get_object_list` | `(selection: str = "(all)") -> list[str]` |
-| | `count_atoms` | `(selection: str = "all", state: int = -1) -> int` |
-| | `count_states` | `(selection: str = "all") -> int` |
-| | `get_extent` | `(selection: str = "all") -> Extent` |
-| | `select` | `(name: str, selection: str, enable: bool = True) -> int`; atoms in the new selection |
-| Geometry | `get_distance` | `(atom1: str, atom2: str, state: int = -1) -> float` |
-| | `get_angle` | `(atom1: str, atom2: str, atom3: str, state: int = -1) -> float` |
-| | `get_dihedral` | `(atom1: str, atom2: str, atom3: str, atom4: str, state: int = -1) -> float` |
-| | `get_area` | `(selection: str = "all", state: int = -1) -> float`; square angstroms |
-| Alignment | `align` | `(mobile, target, method: Literal["align", "super"] = "align", cycles=5, cutoff=2.0, transform=True, object_name="") -> AlignResult` |
-| | `cealign` | `(mobile, target, transform=True) -> CEAlignResult` |
-| | `rms` | `(mobile, target, fit=False, matchmaker=0) -> float` |
-| View | `get_view` | `() -> list[float]` (18 values) |
-| | `set_view` | `(view: list[float], animate: float = 0.0) -> None` |
-| I/O | `fetch` | `(code: str, name: str = "", type: str = "cif", path: str = "") -> str` |
-| | `load` | `(filename: str, object_name: str = "", state: int = 0, format: str = "") -> str` |
-| | `save` | `(filename: str, selection: str = "all", state: int = -1, format: str = "") -> str` |
-| Images | `render` | `(filename: str, width=1024, height=768, dpi=-1.0, ray=True) -> str`; absolute path written |
-| | `screenshot` | `(width=800, height=600, ray=False) -> Image`; PNG returned inline |
+| Group | Tool | Signature and result | PyMOL call |
+|---|---|---|---|
+| Sessions | `list_sessions` | `() -> list[SessionInfo]`, newest first | registry only |
+| | `use_session` | `(name: str) -> SessionInfo` | registry only |
+| | `status` | `() -> Status` | `get_object_list("all")`, `get_names("selections")`, `get_frame()`, `get_state()` |
+| Escape hatches | `do` | `(command: str) -> DoResult` | `do` op |
+| | `run` | `(code: str, return_expr: str = "") -> RunResult` | `exec` op |
+| Query | `iterate` | `(selection: str, properties: list[str], state: int = -1) -> list[dict[str, Any]]` | `iterate` op |
+| | `alter` | `(selection: str, expression: str) -> int` (atoms altered) | `alter` |
+| | `get_model` | `(selection: str = "all", state: int = 1) -> Model` | `get_model` |
+| | `get_fastastr` | `(selection: str = "all", state: int = -1) -> str` | `get_fastastr` |
+| | `get_coords` | `(selection: str = "all", state: int = 1) -> list[list[float]]` (`[]` for an empty selection) | `get_coords` |
+| | `get_chains` | `(selection: str = "all") -> list[str]` | `get_chains` |
+| | `get_names` | `(type: Literal["objects", "selections", "all", "public_objects", "public_selections", "public_nongroup_objects", "public_objects_all_states"] = "objects", enabled_only: bool = False) -> list[str]` | `get_names` |
+| | `get_object_list` | `(selection: str = "(all)") -> list[str]` | `get_object_list` |
+| | `count_atoms` | `(selection: str = "all", state: int = -1) -> int` | `count_atoms` |
+| | `count_states` | `(selection: str = "all") -> int` | `count_states` |
+| | `get_extent` | `(selection: str = "all") -> Extent` | `get_extent` |
+| | `select` | `(name: str, selection: str, enable: bool = True) -> int` (atoms in the new selection) | `select(name, selection, enable=1 or 0)` |
+| Geometry | `get_distance` | `(atom1: str, atom2: str, state: int = -1) -> float` (angstroms) | `get_distance` |
+| | `get_angle` | `(atom1: str, atom2: str, atom3: str, state: int = -1) -> float` (degrees) | `get_angle` |
+| | `get_dihedral` | `(atom1: str, atom2: str, atom3: str, atom4: str, state: int = -1) -> float` (degrees) | `get_dihedral` |
+| | `get_area` | `(selection: str = "all", state: int = -1) -> float` (square angstroms) | `get_area(selection, state)` |
+| Alignment | `align` | `(mobile: str, target: str, method: Literal["align", "super"] = "align", cycles: int = 5, cutoff: float = 2.0, transform: bool = True, object_name: str = "") -> AlignResult` | `align` or `super` |
+| | `cealign` | `(mobile: str, target: str, transform: bool = True) -> CEAlignResult` | `cealign(target, mobile, transform=...)` |
+| | `rms` | `(mobile: str, target: str, fit: bool = False, matchmaker: int = 0) -> float` | `rms` if `fit`, else `rms_cur` |
+| View | `get_view` | `() -> list[float]` (18 values) | `get_view` |
+| | `set_view` | `(view: list[float], animate: float = 0.0) -> None` (rejects a list that is not 18 values) | `set_view` |
+| I/O | `fetch` | `(code: str, name: str = "", type: str = "cif", path: str = "") -> str` (object name or names loaded) | `fetch(..., async_=0)`, then `count_atoms` per object |
+| | `load` | `(filename: str, object_name: str = "", state: int = 0, format: str = "") -> str` (object name used; defaults to the file stem) | `load` |
+| | `save` | `(filename: str, selection: str = "all", state: int = -1, format: str = "") -> str` (absolute path written) | `save` |
+| Images | `render` | `(filename: str, width: int = 1024, height: int = 768, dpi: float = -1.0, ray: bool = True) -> str` (absolute path written) | `png` |
+| | `screenshot` | `(width: int = 800, height: int = 600, ray: bool = False) -> Image` (PNG returned inline) | `png` to a temp file |
+
+### Result types
+
+| Type | Fields |
+|---|---|
+| `SessionInfo` | `name: str`, `started_at: str` (ISO 8601 UTC), `objects: list[str] \| None` (None when busy), `busy: bool`, `compatible: bool`, `incompatible_reason: str \| None`, `pymol_version: str`, `plugin_version: str`, `selected: bool` |
+| `Status` | `session: str`, `objects: list[str]`, `selections: list[str]`, `frame: int`, `state: int` |
+| `DoResult` | `output: str`, `warnings: list[str]` |
+| `RunResult` | `stdout: str`, `value: Any` |
+| `Extent` | `min: list[float]`, `max: list[float]` |
+| `Atom` | every field optional, default None: `name`, `resn`, `resi`, `chain`, `segi`, `elem`, `ss` (str); `b`, `q`, `vdw`, `partial_charge` (float); `formal_charge`, `index`, `id` (int); `coord` (list[float]) |
+| `Model` | `atoms: list[Atom]`, `n_atoms: int` |
+| `AlignResult` | `rmsd_refined: float`, `n_atoms_refined: int`, `n_cycles: int`, `rmsd_initial: float`, `n_atoms_initial: int`, `raw_score: float`, `n_residues_aligned: int` |
+| `CEAlignResult` | `RMSD: float`, `alignment_length: int`, `rotation_matrix: list[float]` |
 
 Behaviour beyond agentic-pymol:
 
@@ -275,7 +327,9 @@ Coexistence with agentic-pymol: the plugins use different rc files, ports and st
 - Connection refused on the selected session: clear the selection; error names the lost session and lists live ones.
 - Timeout: interrupt as above; error says the command may still be running.
 - Connection dropped mid-call: error, no automatic retry, because `alter`, `do` and `run` are not idempotent. The next call reconnects.
-- Protocol mismatch in `hello`: the session is listed but cannot be selected; the error tells the user to restart PyMOL so it loads the installed plugin. A plugin-version difference with the same protocol is shown in `list_sessions` and is not an error.
+- Protocol mismatch in `hello`: the session is listed with `compatible: false` and cannot be selected, explicitly or automatically (see Selection); the reason tells the user to restart PyMOL so it loads the installed plugin. A plugin-version difference with the same protocol is shown in `list_sessions` and is not an error.
+- Response with the wrong `request_id`: transport error; the connection is closed.
+- Request cancelled before it started (after a timeout's interrupt): `Cancelled` error, nothing was run.
 - Oversized frames: the side that detects it answers or raises `RequestTooLarge` or `ResponseTooLarge`, suggesting a narrower selection.
 - Registry: unreadable or unparsable session files are stale and pruned; temp files older than 60 s are deleted.
 - Plugin startup failures print one explanatory line in PyMOL's console and leave PyMOL otherwise unaffected.
@@ -284,12 +338,14 @@ Coexistence with agentic-pymol: the plugins use different rc files, ports and st
 
 ### Unit tests (default run, no PyMOL)
 
-- Registry: concurrent name claims from several threads and processes in a temp directory produce distinct names; stale entries are pruned only when the session ID still matches; temp-file cleanup; newest-first ordering; a dead PID is pruned; a `hello` timeout on a running PID is listed as busy and not pruned; the plugin's 30-second repair re-claims a deleted file, and claims a new name when another session owns its old one.
-- Selection: zero, one and several sessions; selected session disappearing; restarted session with the same name not inheriting the selection; case-insensitive `use_session`.
-- Plugin dispatch with a fake `pymol.cmd` installed in `sys.modules`: `call` attribute restrictions, `iterate` validation and row cap, serialisation, crash-guard prechecks, token rejection.
+- Registry: concurrent name claims from several threads and processes in a temp directory produce distinct names; a stale entry is pruned only when its session ID (or, unparsable, its stat snapshot) still matches under the lock, and a file replaced between read and prune survives; temp-file cleanup; newest-first ordering; a dead PID is pruned; a `hello` timeout on a running PID is listed as busy and not pruned; an incompatible protocol is listed, not pruned.
+- Plugin session-file lifecycle: `mcp_stop` and the exit handler remove only their own file and leave a file owned by another session in place; the 30-second repair re-claims a deleted file while listening, claims a new name when another session owns its old one, and does nothing after `mcp_stop`.
+- Selection: zero, one and several sessions; one incompatible session (error, nothing selected); `use_session` on an incompatible or unknown session leaves the previous selection unchanged; selected session disappearing; restarted session with the same name not inheriting the selection; case-insensitive `use_session`; a `use_session` issued while a call is in flight does not change that call's target.
+- Plugin dispatch with a fake `pymol.cmd` installed in `sys.modules`: `call` attribute restrictions, `iterate` validation and row cap, serialisation, crash-guard prechecks, token rejection, `request_id` echoed.
+- Execution lock and interrupt: interrupting the running request calls `cmd.interrupt()`; interrupting a waiting request cancels it without running it and without calling `cmd.interrupt()`; interrupting a finished or unknown request does nothing; a timeout on one connection does not interrupt another connection's running request.
 - Main-thread jobs against a fake command queue thread: start timeout reports nothing was run; normal completion; exceptions propagate.
-- `do` reporting: first rejected line stops execution and is named; warnings collected; truncation keeps head and tail.
-- A real TCP round trip between `client.py` and the plugin listener running in-process with the fake `cmd`, including interrupt on timeout and oversized frames.
+- `do` reporting: first rejected line stops execution and is named, and later lines do not run; warnings collected; an unclosed `python` block is reported; truncation keeps head and tail.
+- A real TCP round trip between `client.py` and the plugin listener running in-process with the fake `cmd`, including parallel tool calls from one client (responses matched to their requests), interrupt on timeout, a mismatched `request_id`, and oversized frames.
 - An MCP stdio test that launches `pymol-hyperpowers`, lists tools, and calls `list_sessions` against an in-process fake session.
 - CLI: `install-plugin` and `uninstall-plugin` against a temp rc file, including rewrite in place and preservation of surrounding content.
 - `protocol.py` constants equal the copies in `plugin.py`; `plugin.py` compiles under Python 3.10.
@@ -309,7 +365,7 @@ Coexistence with agentic-pymol: the plugins use different rc files, ports and st
 
 ## Assumptions
 
-- Assumption: PyMOL's command-queue internals (`cmd._cmd.do`, `cmd._COb`, `cmd.lock_api`, modal-draw detection) behave in the 3.1.9 Incentive build as MCPymol measured in open-source PyMOL 3.1, validate via the live tests (headless) and the manual GUI checklist.
+- Assumption: PyMOL's internals used here (`cmd._cmd.do`, `cmd._COb`, `cmd.lock_api`, modal-draw detection, `pymol.parser.Parser` and its `layer[1].embed_sentinel` and `layer[1].cont` state) behave in the 3.1.9 Incentive build as MCPymol measured in open-source PyMOL 3.1, validate via the live tests (headless) and the manual GUI checklist.
 - Assumption: `cmd.png` with `ray=0` called from the connection thread works in the GUI as it does for agentic-pymol, validate via the manual GUI checklist; if it fails, route `screenshot` through a main-thread job.
 - Assumption: the Qt main window title can be set through PyMOL's GUI module and is not immediately overwritten by PyMOL, validate via the manual GUI checklist; if PyMOL overwrites it, drop the title change and keep the console line.
 - Assumption: MCP server processes launched by Claude Code, Codex and Antigravity may connect to loopback TCP and read and write `~/.local/state`, validate via registering the server in each client and calling `list_sessions`.
@@ -324,3 +380,11 @@ Coexistence with agentic-pymol: the plugins use different rc files, ports and st
 - Installation through PyMOL's Plugin Manager.
 - Crash guards for commands sent through `do` or `run`.
 - Detection of system sleep during long calls (MCPymol has it; not needed for v1).
+- Windows (the registry lock uses `fcntl`).
+
+## References
+
+Both reference projects are pinned to the revisions read for this design. Where this spec says "adapted from" or "as in", the named files at these revisions are the source; this spec states the behaviour to implement, so the references are for comparison, not for filling gaps.
+
+- agentic-pymol, `https://github.com/Arcadia-Science/agentic-pymol` at `aa6a3b5bf5602d8327129740f0a2cd6e6463fed7`: `pymol_plugin/__init__.py` (framing, token check, `call`/`iterate`/`exec`/`interrupt` handlers, serialiser), `src/agentic_pymol/client.py`, `src/agentic_pymol/app.py` (`surface_pymol_error`), `src/agentic_pymol/tools/`, `src/agentic_pymol/types.py`.
+- MCPymol, `https://github.com/chemrich/MCPymol` at `2710357ca25eab8e71b0aea931807c0e0d5bdc0b`: `src/mcpymol/plugin.py` (`_OutputCapture`, `_Tap`, `_problem_lines`, `_truncate`, `_do_prefix`, `_literal_command`, `_new_parser`, `_run_lines`, `_MainThreadJob`, `_queue_job`, `_on_main_thread`, `_AppNapGuard`, `_refuse_crashing_selection`), `src/mcpymol/cli.py` (managed `.pymolrc.py` block).
