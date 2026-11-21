@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 
 import pytest
 
@@ -149,3 +150,116 @@ def test_truncate_keeps_head_and_tail():
     assert short.endswith("line 99\n")
     assert "lines omitted" in short
     assert plugin.truncate("short", limit=40) == "short"
+
+
+# ── Regression tests for Finding 1: iterate property collision ──
+
+
+@pytest.mark.parametrize("prop", ["_acc", "_overflow", "__builtins__"])
+def test_iterate_rejects_underscore_properties(fake_cmd, prop):
+    response = iterate(properties=[prop])
+    assert response["ok"] is False
+    assert response["error"]["type"] == "BadRequest"
+    assert "invalid property name" in response["error"]["message"]
+
+
+@pytest.mark.parametrize("prop", ["True", "None", "if", "for", "while"])
+def test_iterate_rejects_keyword_properties(fake_cmd, prop):
+    response = iterate(properties=[prop])
+    assert response["ok"] is False
+    assert response["error"]["type"] == "BadRequest"
+    assert "invalid property name" in response["error"]["message"]
+
+
+def test_iterate_builtin_names_give_error_response(fake_cmd):
+    response = iterate(properties=["len"])
+    assert response["ok"] is False
+    assert response["error"]["type"] != "BadRequest"
+    assert "error" in response or "NameError" in str(response).lower()
+
+
+def test_iterate_space_has_internal_names_safe_from_underscore_prefix(fake_cmd):
+    # Ensure existing tests with _acc and _overflow still pass
+    response = iterate()
+    assert response["ok"] is True
+    # _acc and _overflow are in the space and work correctly
+    assert len(fake_cmd.iterate_space["_acc"]) == 3
+    assert len(fake_cmd.iterate_space["_overflow"]) == 0
+
+
+# ── Regression tests for Finding 2: race condition in crash guard ──
+
+
+def test_crash_guard_holds_lock_during_validation_and_call(fake_cmd, monkeypatch):
+    """Verify that the lock is held across both count_atoms and the guarded call."""
+    lock_acquisition_results = []
+
+    original_count_atoms = fake_cmd.count_atoms
+
+    def counting_count_atoms(*args, **kwargs):
+        # Record if lock is held during validation from a different thread
+        def check_lock():
+            result = fake_cmd.lock_api.acquire(blocking=False)
+            lock_acquisition_results.append(("count_atoms_check", result))
+            if result:
+                fake_cmd.lock_api.release()
+
+        t = threading.Thread(target=check_lock)
+        t.start()
+        t.join()
+        return original_count_atoms(*args, **kwargs)
+
+    monkeypatch.setattr(fake_cmd, "count_atoms", counting_count_atoms)
+
+    original_rms_cur = fake_cmd.rms_cur
+
+    def checking_rms_cur(*args, **kwargs):
+        # Record if lock is held during the guarded call from a different thread
+        def check_lock():
+            result = fake_cmd.lock_api.acquire(blocking=False)
+            lock_acquisition_results.append(("rms_cur_check", result))
+            if result:
+                fake_cmd.lock_api.release()
+
+        t = threading.Thread(target=check_lock)
+        t.start()
+        t.join()
+        return original_rms_cur(*args, **kwargs)
+
+    monkeypatch.setattr(fake_cmd, "rms_cur", checking_rms_cur)
+
+    response = call("rms_cur", mobile="1ubq", target="chain A")
+    assert response["ok"] is True
+
+    # Verify lock was held during both the validation check and the call
+    # (False means we couldn't acquire it because the handler held it)
+    assert any(name == "count_atoms_check" and not held for name, held in lock_acquisition_results), (
+        f"Lock should be held during validation check, got {lock_acquisition_results}"
+    )
+    assert any(name == "rms_cur_check" and not held for name, held in lock_acquisition_results), (
+        f"Lock should be held during the rms_cur call, got {lock_acquisition_results}"
+    )
+
+
+def test_non_guarded_function_runs_without_outer_lock(fake_cmd, monkeypatch):
+    """Verify that non-guarded functions like get_extent run without the handler holding the lock."""
+    lock_held_during_call = []
+
+    original_get_extent = fake_cmd.get_extent
+
+    def checking_get_extent(*args, **kwargs):
+        # Record if lock is held during the call
+        lock_held_during_call.append(fake_cmd.lock_api.acquire(blocking=False))
+        if lock_held_during_call[-1]:
+            fake_cmd.lock_api.release()
+        return original_get_extent(*args, **kwargs)
+
+    monkeypatch.setattr(fake_cmd, "get_extent", checking_get_extent)
+
+    response = call("get_extent", "1ubq")
+    assert response["ok"] is True
+
+    # For non-guarded functions, lock should be acquirable (True = we could acquire it)
+    assert lock_held_during_call == [True], (
+        f"Lock should not be held for non-guarded functions, got {lock_held_during_call}"
+    )

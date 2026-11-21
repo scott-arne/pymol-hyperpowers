@@ -21,6 +21,7 @@ import fcntl
 import io
 import itertools
 import json
+import keyword
 import math
 import os
 import random
@@ -790,6 +791,12 @@ def handle_call(request: dict[str, Any]) -> dict[str, Any]:
     target = getattr(cmd, fn, None)
     if target is None or not callable(target):
         return error_response("AttributeError", f"cmd has no callable attribute {fn!r}")
+    if fn in CRASHES_ON_UNRESOLVED_SELECTION:
+        with cmd.lock_api:
+            refusal = refuse_crashing_selection(fn, args, kwargs)
+            if refusal is not None:
+                return refusal
+            return run_capturing(lambda: target(*args, **kwargs))
     refusal = refuse_crashing_selection(fn, args, kwargs)
     if refusal is not None:
         return refusal
@@ -812,12 +819,19 @@ def handle_iterate(request: dict[str, Any]) -> dict[str, Any]:
     for prop in properties:
         if not isinstance(prop, str) or not IDENTIFIER_RE.match(prop):
             return error_response("BadRequest", f"invalid property name: {prop!r}")
+        if prop.startswith("_") or keyword.iskeyword(prop):
+            return error_response("BadRequest", f"invalid property name: {prop!r}")
     if not isinstance(state, int) or isinstance(state, bool):
         return error_response("BadRequest", "state must be an integer")
     payload = "{" + ", ".join(f'"{prop}": {prop}' for prop in properties) + "}"
     # Rows past the cap leave one marker in a set, so memory stays bounded however many atoms follow.
-    expression = f"(_acc.append({payload}) if len(_acc) < {ITERATE_ROW_LIMIT} else _overflow.add(1))"
-    space: dict[str, Any] = {"_acc": [], "_overflow": set()}
+    expression = f"(_acc.append({payload}) if _len(_acc) < {ITERATE_ROW_LIMIT} else _overflow.add(1))"
+    space: dict[str, Any] = {
+        "_acc": [],
+        "_overflow": set(),
+        "__builtins__": {},
+        "_len": len,
+    }
     result = run_capturing(lambda: cmd.iterate_state(state, selection, expression, space=space))
     if not result["ok"]:
         return result
