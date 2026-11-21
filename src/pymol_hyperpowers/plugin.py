@@ -18,18 +18,24 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import io
 import itertools
 import json
 import math
 import os
 import random
+import re
 import socket
 import stat
 import struct
+import sys
+import tempfile
+import threading
+import traceback
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import IO, Any, ClassVar, NamedTuple
 
 # ── Versions and wire format ────────────────────────────────────────────────
 
@@ -515,3 +521,310 @@ def remove_old_claim_locked(path: Path, now: float, max_age: float = TEMP_CLAIM_
     except FileNotFoundError:
         return False
     return True
+
+
+# ── Captured output ─────────────────────────────────────────────────────────
+# Adapted from MCPymol's _truncate, _Tap and _OutputCapture (see the spec's References).
+
+DEFAULT_MAX_OUTPUT_CHARS = 8000
+
+
+def max_output_chars() -> int:
+    """``PYMOL_HP_MAX_OUTPUT_CHARS``, default 8000: how much output one request keeps."""
+    return int(env_float("PYMOL_HP_MAX_OUTPUT_CHARS", DEFAULT_MAX_OUTPUT_CHARS))
+
+
+def truncate(text: str, limit: int | None = None) -> str:
+    """Cut ``text`` to about ``limit`` characters, keeping its first and last halves.
+
+    :param limit: Defaults to ``max_output_chars()``.
+    :returns: ``text`` unchanged when short enough; otherwise its head, a count of what was
+        omitted, and its tail.
+    """
+    limit = max_output_chars() if limit is None else limit
+    if len(text) <= limit:
+        return text
+    keep = max(limit, 0) // 2
+    middle = text[keep : len(text) - keep]
+    lines = middle.count("\n")
+    omitted = f"{lines} lines" if lines else f"{len(middle)} characters"
+    return f"{text[:keep]}\n... [{omitted} omitted] ...\n{text[len(text) - keep :]}"
+
+
+def _write_fd(fd: int, data: bytes) -> None:
+    """Write all of ``data``; a short write is legal on a pipe."""
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except OSError:
+            return
+        view = view[written:]
+
+
+class _Tap(io.StringIO):
+    """Stands in for sys.stdout or sys.stderr during a capture, recording which stream each write was for."""
+
+    def __init__(self, record: list[tuple[str, str]], stream_name: str, original: IO[str]) -> None:
+        super().__init__()
+        self._record = record
+        self._stream_name = stream_name
+        self._original = original
+
+    def write(self, s: str) -> int:
+        self._record.append((self._stream_name, s))
+        return len(s)
+
+    # Code that asks for a file descriptor or an encoding (subprocess, faulthandler) gets the
+    # real stream's; fd 1 points at the spool meanwhile, so what is written there is caught.
+    def fileno(self) -> int:
+        return self._original.fileno()
+
+    @property
+    def encoding(self) -> str:  # type: ignore[override]
+        return getattr(self._original, "encoding", None) or "utf-8"
+
+    def isatty(self) -> bool:
+        return False
+
+
+class OutputCapture:
+    """Capture what PyMOL prints while a command runs, then replay it so the console still shows it.
+
+    Python-level text is caught by swapping ``sys.stdout`` and ``sys.stderr``. PyMOL's C-level
+    feedback bypasses Python, so file descriptor 1 points at a spool file meanwhile. One spool
+    is reused, because creating a temporary file per capture cost about 1.5 ms; a capture
+    nested inside another gets its own. Where fd 1 cannot be duplicated, only Python-level
+    text is caught. The spool and its lock are reached through ``type(self)``, so a re-run of
+    this file during a capture cannot hand the capture another class's lock.
+    """
+
+    _spool: ClassVar[IO[bytes] | None] = None
+    _spool_lock: ClassVar[threading.Lock] = threading.Lock()
+
+    def __init__(self) -> None:
+        self.c_text = ""
+        self.python_text = ""
+        self._record: list[tuple[str, str]] = []
+        self._streams: dict[str, IO[str]] = {}
+        self._saved_fd: int | None = None
+        self._spool_file: IO[bytes] | None = None
+        self._owns_spool = False
+
+    def __enter__(self) -> OutputCapture:  # noqa: PYI034 - typing.Self needs Python 3.11
+        self._streams = {"stdout": sys.stdout, "stderr": sys.stderr}
+        # Text already buffered (an echoed command line) belongs before the output it introduces.
+        for stream in self._streams.values():
+            with contextlib.suppress(Exception):
+                stream.flush()
+        self._start_fd_capture()
+        sys.stdout = _Tap(self._record, "stdout", self._streams["stdout"])
+        sys.stderr = _Tap(self._record, "stderr", self._streams["stderr"])
+        return self
+
+    def _start_fd_capture(self) -> None:
+        cls = type(self)
+        try:
+            # Duplicate first: if fd 1 were closed, dup2 below would create it pointing at the spool.
+            saved = os.dup(1)
+        except OSError:
+            return
+        spool: IO[bytes] | None = None
+        try:
+            if cls._spool_lock.acquire(blocking=False):
+                self._owns_spool = True
+                if cls._spool is None:
+                    cls._spool = tempfile.TemporaryFile()  # noqa: SIM115 - lives as long as PyMOL
+                spool = cls._spool
+            else:
+                spool = tempfile.TemporaryFile()  # noqa: SIM115 - closed in _release_spool
+            fd = spool.fileno()
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.dup2(fd, 1)
+        except OSError:
+            os.close(saved)
+            self._spool_file = spool
+            self._release_spool()
+            return
+        self._saved_fd = saved
+        self._spool_file = spool
+
+    def _release_spool(self) -> None:
+        if self._owns_spool:
+            self._owns_spool = False
+            type(self)._spool_lock.release()
+        elif self._spool_file is not None:
+            with contextlib.suppress(OSError):
+                self._spool_file.close()
+        self._spool_file = None
+
+    def _read_spool(self) -> bytes:
+        if self._spool_file is None:
+            return b""
+        fd = self._spool_file.fileno()
+        chunks = []
+        with contextlib.suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            while chunk := os.read(fd, 65536):
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def __exit__(self, *exc_info: object) -> None:
+        sys.stdout, sys.stderr = self._streams["stdout"], self._streams["stderr"]
+        raw = b""
+        if self._saved_fd is not None:
+            try:
+                os.dup2(self._saved_fd, 1)
+            finally:
+                os.close(self._saved_fd)
+                self._saved_fd = None
+            raw = self._read_spool()
+            self._release_spool()
+            if raw:
+                _write_fd(1, raw)
+        self.c_text = raw.decode("utf-8", "replace")
+        self.python_text = "".join(text for _, text in self._record)
+        self._replay()
+
+    def _replay(self) -> None:
+        """Write the captured Python-level text to the streams it was meant for."""
+        merged: list[list[str]] = []
+        for name, text in self._record:
+            if merged and merged[-1][0] == name:
+                merged[-1][1] += text
+            else:
+                merged.append([name, text])
+        for name, text in merged:
+            stream = self._streams[name]
+            with contextlib.suppress(Exception):
+                stream.write(text)
+                # Per chunk: a block-buffered stdout would otherwise land after the stderr that followed it.
+                stream.flush()
+
+    @property
+    def text(self) -> str:
+        """Everything captured: C-level text, then Python-level text."""
+        return self.c_text + self.python_text
+
+
+def run_capturing(thunk: Callable[[], Any]) -> dict[str, Any]:
+    """Run ``thunk`` with its output captured.
+
+    :returns: An ok response with the serialised value, or an error response carrying the
+        exception's type, message and traceback; both carry the captured output as ``stdout``.
+    """
+    failure: tuple[str, str, str] | None = None
+    value: Any = None
+    with OutputCapture() as captured:
+        try:
+            value = thunk()
+        except Exception as e:
+            failure = (type(e).__name__, str(e).strip() or repr(e), traceback.format_exc())
+    stdout = truncate(captured.text)
+    if failure is not None:
+        return error_response(*failure, stdout=stdout)
+    return ok_response(serialize(value), stdout)
+
+
+# ── Typed operations: call and iterate ──────────────────────────────────────
+
+ITERATE_ROW_LIMIT = 200_000
+IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z_0-9]*$")
+
+# PyMOL 3.1 takes its whole process down when these get a selection it cannot resolve
+# (SIGABRT in ExecutiveRMS for rms, rms_cur and fit; SIGSEGV in CmdIntraFit for intra_rms and
+# intra_rms_cur; found by MCPymol). The parameters named here are checked before the call.
+CRASHES_ON_UNRESOLVED_SELECTION: dict[str, tuple[str, ...]] = {
+    "rms": ("mobile", "target"),
+    "rms_cur": ("mobile", "target"),
+    "fit": ("mobile", "target"),
+    "intra_rms": ("selection",),
+    "intra_rms_cur": ("selection",),
+}
+
+
+def refuse_crashing_selection(fn: str, args: list[Any], kwargs: dict[str, Any]) -> dict[str, Any] | None:
+    """Check the selections of a call that crashes PyMOL when one does not resolve.
+
+    :returns: An ``InvalidSelection`` error response to send instead of running ``fn``, or None to run it.
+    """
+    params = CRASHES_ON_UNRESOLVED_SELECTION.get(fn)
+    if params is None:
+        return None
+    for position, name in enumerate(params):
+        selection = args[position] if position < len(args) else kwargs.get(name)
+        if selection is None:
+            continue  # PyMOL's own default, which resolves
+        try:
+            atoms = cmd.count_atoms(str(selection))
+        except Exception as e:
+            return error_response(
+                "InvalidSelection",
+                f"{fn} was not run: the {name} selection {selection!r} is not valid ({str(e).strip()}). "
+                "It is checked first because PyMOL crashes on an invalid selection here.",
+            )
+        if atoms == 0:
+            # Does not crash, but answers with a meaningless number, such as an RMSD of 1.4e-45.
+            return error_response(
+                "InvalidSelection", f"{fn} was not run: the {name} selection {selection!r} matches no atoms."
+            )
+    return None
+
+
+def handle_call(request: dict[str, Any]) -> dict[str, Any]:
+    """Run one public ``cmd`` function: ``{"fn", "args", "kwargs"}``.
+
+    Only a single public attribute of ``cmd`` resolves (no leading underscore, no dotted
+    path), which keeps ``call`` to the PyMOL API; arbitrary code goes through ``exec``.
+    """
+    fn = request.get("fn")
+    args = request.get("args", [])
+    kwargs = request.get("kwargs", {})
+    if not isinstance(fn, str) or not IDENTIFIER_RE.match(fn) or fn.startswith("_"):
+        return error_response("BadRequest", f"fn must name one public attribute of cmd, got {fn!r}")
+    if not isinstance(args, list):
+        return error_response("BadRequest", "args must be a list")
+    if not isinstance(kwargs, dict) or not all(isinstance(key, str) for key in kwargs):
+        return error_response("BadRequest", "kwargs must be an object with string keys")
+    target = getattr(cmd, fn, None)
+    if target is None or not callable(target):
+        return error_response("AttributeError", f"cmd has no callable attribute {fn!r}")
+    refusal = refuse_crashing_selection(fn, args, kwargs)
+    if refusal is not None:
+        return refusal
+    return run_capturing(lambda: target(*args, **kwargs))
+
+
+def handle_iterate(request: dict[str, Any]) -> dict[str, Any]:
+    """Collect atom properties: ``{"selection", "properties", "state"}``.
+
+    :returns: An ok response whose value is one dict per atom, or ``IterateOverflow`` past
+        ``ITERATE_ROW_LIMIT`` rows.
+    """
+    selection = request.get("selection")
+    properties = request.get("properties")
+    state = request.get("state")
+    if not isinstance(selection, str):
+        return error_response("BadRequest", "selection must be a string")
+    if not isinstance(properties, list) or not properties:
+        return error_response("BadRequest", "properties must be a non-empty list of names")
+    for prop in properties:
+        if not isinstance(prop, str) or not IDENTIFIER_RE.match(prop):
+            return error_response("BadRequest", f"invalid property name: {prop!r}")
+    if not isinstance(state, int) or isinstance(state, bool):
+        return error_response("BadRequest", "state must be an integer")
+    payload = "{" + ", ".join(f'"{prop}": {prop}' for prop in properties) + "}"
+    # Rows past the cap leave one marker in a set, so memory stays bounded however many atoms follow.
+    expression = f"(_acc.append({payload}) if len(_acc) < {ITERATE_ROW_LIMIT} else _overflow.add(1))"
+    space: dict[str, Any] = {"_acc": [], "_overflow": set()}
+    result = run_capturing(lambda: cmd.iterate_state(state, selection, expression, space=space))
+    if not result["ok"]:
+        return result
+    if space["_overflow"]:
+        return error_response(
+            "IterateOverflow",
+            f"iterate produced more than {ITERATE_ROW_LIMIT} rows; narrow the selection",
+            stdout=result["stdout"],
+        )
+    return ok_response([serialize(row) for row in space["_acc"]], result["stdout"])
