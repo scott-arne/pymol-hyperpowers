@@ -8,9 +8,8 @@ import threading
 from collections.abc import Callable
 from typing import Any, Self
 
-from pymol_hyperpowers.client import SessionAddress
-
 from pymol_hyperpowers import protocol
+from pymol_hyperpowers.client import SessionAddress
 
 type Reply = dict[str, Any] | bytes | None
 
