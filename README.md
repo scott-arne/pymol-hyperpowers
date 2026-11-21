@@ -1,0 +1,102 @@
+# pymol-hyperpowers
+
+An MCP server and PyMOL plugin that let agents in Claude Code, Codex and Antigravity control any open PyMOL session.
+
+Each PyMOL that runs the plugin announces itself under a scientist's name when it starts:
+
+```
+pymol-hyperpowers: this session is "Franklin" (127.0.0.1:50123)
+```
+
+The window title shows the same name. An agent lists the open sessions (newest first) with `list_sessions` and picks one with `use_session`. With one session open, tools use it without asking; with several open and none chosen, a tool call fails with the list and asks the agent to choose or to ask you.
+
+The package contains no prescriptive science. It gives an agent PyMOL's commands and data, and leaves the science to the agent and to you.
+
+## Install
+
+Requires [uv](https://docs.astral.sh/uv/) and PyMOL 3 (which embeds Python 3.10 or newer).
+
+```bash
+uv tool install --editable /path/to/pymol-hyperpowers
+pymol-hyperpowers install-plugin
+```
+
+`install-plugin` adds a marked block to `~/.pymolrc.py` that loads the plugin from this checkout whenever PyMOL starts; restart PyMOL afterwards. Re-run it if the checkout moves (it rewrites the block in place). `uninstall-plugin` removes the block and leaves the rest of the file alone. Your `~/.pymolrc` is not touched; PyMOL reads every `~/.pymolrc*` file. Both commands take `--pymolrc PATH` to edit another file.
+
+To start the plugin in one PyMOL without the rc block, run `pymol -r "$(pymol-hyperpowers plugin-path)"`.
+
+## Register the server with your agent
+
+```bash
+claude mcp add --scope user pymol -- ~/.local/bin/pymol-hyperpowers
+codex mcp add pymol -- ~/.local/bin/pymol-hyperpowers
+agy mcp add pymol ~/.local/bin/pymol-hyperpowers
+```
+
+`pymol-hyperpowers sessions` prints the sessions the server can see, newest first, for checking from a terminal.
+
+### Coexistence with agentic-pymol
+
+The two plugins use different rc files, ports and state directories, so both can run in one PyMOL. They clash only on the MCP server name `pymol`: when switching, remove agentic-pymol's registration first (for example `claude mcp remove pymol`), or register this server under another name, such as `pymol-hp`, while you try it.
+
+## Tools
+
+| Group | Tools |
+|---|---|
+| Sessions | `list_sessions`, `use_session`, `status` |
+| Commands | `do` (PyMOL command language, one command per line), `run` (Python inside PyMOL) |
+| Query | `iterate`, `alter`, `get_model`, `get_fastastr`, `get_coords`, `get_chains`, `get_names`, `get_object_list`, `count_atoms`, `count_states`, `get_extent`, `select` |
+| Geometry | `get_distance`, `get_angle`, `get_dihedral`, `get_area` |
+| Alignment | `align`, `cealign`, `rms` |
+| View | `get_view`, `set_view` |
+| Files | `fetch`, `load`, `save` |
+| Images | `render` (PNG file), `screenshot` (PNG returned to the agent) |
+
+Display work (`show`, `color`, `label`, settings, scenes, movies) goes through `do`. `run` executes arbitrary Python inside PyMOL with your permissions.
+
+## PyMOL commands
+
+- `mcp_status`: the session name, port, state file and connected clients.
+- `mcp_stop`: stop listening and revoke every agent's access to this PyMOL.
+- `mcp_start`: listen again, under a new name.
+
+The plugin listens on 127.0.0.1 only, and every request must carry the session's token, which is stored in a file only your user can read.
+
+## Configuration
+
+| Variable | Side | Default | Effect |
+|---|---|---|---|
+| `PYMOL_HP_STATE_DIR` | both | `$XDG_STATE_HOME/pymol-hyperpowers` or `~/.local/state/pymol-hyperpowers` | parent of `sessions/` |
+| `PYMOL_HP_AUTOSTART` | plugin | `1` | `0` loads without listening |
+| `PYMOL_HP_MAIN_THREAD_START_TIMEOUT` | plugin | `120` s | how long a `do` or `run` waits for the main thread to start it |
+| `PYMOL_HP_MAX_OUTPUT_CHARS` | plugin | `8000` | output kept from `do` and `run` |
+| `PYMOL_HP_APP_NAP_IDLE_S` | plugin | `900` s | App Nap guard idle release; `0` disables |
+| `PYMOL_HP_TIMEOUT` | server | `60` s | default per-call timeout |
+| `PYMOL_HP_SLOW_TIMEOUT` | server | `600` s | timeout for `do`, `run`, `render`, `save`, `fetch`, `load` and ray-traced screenshots |
+| `PYMOL_HP_MAX_IMAGE_BYTES` | server | `3500000` | largest inline screenshot |
+| `PYMOL_HP_PYMOL` | live tests | `~/Applications/PyMOL.app/Contents/MacOS/MacPyMOL` | PyMOL executable for live tests |
+
+## Development
+
+```bash
+uv sync
+uv python install 3.10                 # a test compiles and runs plugin.py under PyMOL's Python version
+uv run pytest                          # unit tests; no PyMOL needed
+uv run pytest -m live                  # starts headless PyMOLs; set PYMOL_HP_PYMOL if PyMOL is elsewhere
+uv run pytest -m live --run-network    # adds a fetch from RCSB
+uv run ruff format src tests && uv run ruff check src tests && uv run mypy
+```
+
+`pytest -m live` fails when no live test passed, so a run that found no PyMOL does not look like a pass.
+
+Bump versions with `vrzn bump patch` (or `minor`, `major`); it keeps `pyproject.toml` and the plugin's `PLUGIN_VERSION` in step. Change `PROTOCOL_VERSION` (in both `protocol.py` and `plugin.py`) only when the wire format changes.
+
+### Manual GUI checklist
+
+The live tests run headless PyMOL. Check these by hand in the GUI before a release:
+
+1. The window title shows the session name.
+2. From an agent, `do` with a window-touching command (for example `viewport 800, 600`) and `screenshot` with `ray=False` both work while the GUI is open.
+3. A ray-traced `render` with PyMOL in the background finishes in roughly the time it takes in the foreground (the App Nap guard).
+4. Two GUI PyMOLs started seconds apart get distinct names, and both appear in `list_sessions`.
+5. In each of Claude Code, Codex and Antigravity, `list_sessions` shows the open PyMOLs.

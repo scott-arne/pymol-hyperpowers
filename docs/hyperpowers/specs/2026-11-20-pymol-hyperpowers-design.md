@@ -1,5 +1,7 @@
 # pymol-hyperpowers design
 
+**Outcome:** implemented 2026-11-21 (2026-11-20-pymol-hyperpowers.md); 18 decisions under docs/hyperpowers/decisions/.
+
 Date: 2026-11-20
 Status: approved design, pending spec review
 
@@ -22,6 +24,9 @@ pymol-hyperpowers is an MCP server and a PyMOL plugin that let agents in Claude 
 - **Each connection carries one request at a time, every request has an ID, and a plugin-wide execution lock scopes `interrupt` to the request that timed out.** Rejected: multiplexing parallel requests over one connection (PyMOL's API lock serialises `cmd` calls anyway, so it would add response routing without adding throughput); a global `cmd.interrupt()` on timeout (one conversation's timeout could stop another conversation's work).
 - **A session whose plugin speaks a different protocol is listed but cannot be selected,** explicitly or automatically. Rejected: hiding it (the user would not learn why their PyMOL is missing) and pruning it (it is alive).
 - **Install with `uv tool install`, a managed block in `~/.pymolrc.py`, and one `mcp add` command per client.** Rejected: PyMOL's Plugin Manager (it copies the file, so upgrades do not reach PyMOL, and listening must be started by hand); a Claude Code plugin wrapper in v1 (it serves one of the three clients and can be added later).
+- **In a macOS GUI session the plugin holds an App Nap activity from the first request until `PYMOL_HP_APP_NAP_IDLE_S` seconds (default 900; 0 disables) after the last one.** The activity is taken through `NSProcessInfo` with `ctypes`; any failure prints one line and turns the guard off without affecting requests. Rejected: taking the activity per request (MCPymol measured a napped thread taking 2 to 76 s just to reach the call that would have un-napped it); holding it for the whole session (a PyMOL nobody is driving would never nap).
+- **`do` and `run` capture output at both the Python and the file-descriptor level, then replay it to the console.** Python-level text is caught by swapping `sys.stdout` and `sys.stderr`; PyMOL's C-level feedback by pointing file descriptor 1 at a reused spool file. The console still shows everything, and the response keeps the first and last halves of `PYMOL_HP_MAX_OUTPUT_CHARS` (default 8000) characters. Rejected: Python-level capture alone (PyMOL's C-level feedback bypasses Python, so the agent would not see it); a new temporary file per capture (about 1.5 ms each).
+- **`run` executes arbitrary Python inside PyMOL with no sandbox; the per-session token is its only guard.** The code runs on the main thread with `cmd`, `pymol` and, when importable, `np` in its globals, and the tool description says it executes arbitrary Python. A `SystemExit` or `KeyboardInterrupt` the code raises is reported to the agent as an error instead of propagating on the connection thread. Rejected: a sandbox or restricted namespace for `run` (`do` already runs Python through PyMOL's `python` blocks, so restricting `run` alone would not limit what an agent can do).
 
 ## Goal and philosophy
 

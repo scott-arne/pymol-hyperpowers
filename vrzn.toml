@@ -1,0 +1,9 @@
+[[locations]]
+file = "pyproject.toml"
+type = "pyproject-version"
+
+[[locations]]
+file = "src/pymol_hyperpowers/plugin.py"
+type = "custom"
+label = "plugin version"
+template = 'PLUGIN_VERSION = "{version}"'

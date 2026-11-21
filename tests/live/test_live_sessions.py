@@ -1,0 +1,69 @@
+import pytest
+
+from pymol_hyperpowers import app
+from support.live import HeadlessPymol, pymol_executable, wait_for_sessions
+from support.mcp_client import tool_error, tool_value
+
+pytestmark = pytest.mark.live
+
+
+@pytest.fixture
+def two_pymols(state_dir, tmp_path):
+    executable = pymol_executable()
+    pymols = []
+    try:
+        pymols.append(HeadlessPymol(executable, state_dir, tmp_path / "first.log"))
+        [first] = wait_for_sessions(state_dir, 1)
+        pymols.append(HeadlessPymol(executable, state_dir, tmp_path / "second.log"))
+        yield pymols, first.address.name
+    finally:
+        for pymol in pymols:
+            pymol.quit()
+
+
+@pytest.fixture
+def server():
+    context = app.ToolContext()
+    yield app.build_server(context)
+    context.pool.close_all()
+
+
+def test_two_sessions_get_distinct_names_and_list_newest_first(two_pymols, state_dir):
+    _, first = two_pymols
+    sessions = wait_for_sessions(state_dir, 2)
+    names = [session.address.name for session in sessions]
+    assert len(set(names)) == 2
+    assert names[1] == first
+
+
+def test_an_ambiguous_call_asks_and_use_session_selects(two_pymols, state_dir, server):
+    _, first = two_pymols
+    second = next(s.address.name for s in wait_for_sessions(state_dir, 2) if s.address.name != first)
+    text = tool_error(server, "count_atoms", {})
+    assert "2 PyMOL sessions are open" in text
+    assert first in text
+    assert second in text
+    assert tool_value(server, "use_session", {"name": first.lower()})["name"] == first
+    tool_value(server, "do", {"command": "fragment ala"})
+    assert tool_value(server, "count_atoms", {}) == 10
+    tool_value(server, "use_session", {"name": second})
+    assert tool_value(server, "count_atoms", {}) == 0
+
+
+def test_a_killed_session_is_pruned(two_pymols, state_dir):
+    pymols, first = two_pymols
+    wait_for_sessions(state_dir, 2)
+    pymols[0].kill()
+    names = [session.address.name for session in wait_for_sessions(state_dir, 1)]
+    assert first not in names
+    assert not (state_dir / "sessions" / f"{first}.json").exists()
+
+
+def test_a_session_that_quit_is_pruned_at_the_next_listing(two_pymols, state_dir):
+    # PyMOL's quit exits without running Python's atexit handlers, so the plugin cannot remove
+    # its own file; the next listing finds the PID gone and prunes it.
+    pymols, first = two_pymols
+    wait_for_sessions(state_dir, 2)
+    pymols[0].quit()
+    assert first not in [session.address.name for session in wait_for_sessions(state_dir, 1)]
+    assert not (state_dir / "sessions" / f"{first}.json").exists()

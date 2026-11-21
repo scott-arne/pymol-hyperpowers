@@ -1,0 +1,88 @@
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[project]
+name = "pymol-hyperpowers"
+version = "0.1.0"
+description = "MCP server and PyMOL plugin that let agents control any open PyMOL session."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=2.3,<2.4",
+]
+
+[project.scripts]
+pymol-hyperpowers = "pymol_hyperpowers.cli:main"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.15",
+    "pytest>=8.3",
+    "pytest-timeout>=2.3",
+    "ruff>=0.11",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests"]
+extend-exclude = ["docs"]  # the spec and plan are prose; ruff would reformat their code blocks
+
+[tool.ruff.per-file-target-version]
+# PyMOL embeds Python 3.10, and the plugin runs inside it.
+"src/pymol_hyperpowers/plugin.py" = "py310"
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "COM812",   # conflicts with ruff format
+    "ISC001",   # conflicts with ruff format
+    "D",        # reST field-list docstrings are checked in review; pydocstyle has no reST convention
+    "FBT",      # MCP tool signatures take boolean flags by design
+    "TRY003",
+    "EM101",
+    "EM102",
+    "PLR0913",  # MCP tools mirror PyMOL's argument lists
+    "C901",
+    "PLR0911",
+    "PLR0912",
+    "PLR0915",
+    "TC",       # runtime-vs-typing import placement adds churn without catching bugs here
+    "CPY",      # copyright headers are not used
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S107", "S311", "S603", "S607", "S608", "PLR2004", "ANN", "ARG", "INP001", "SLF001", "T201"]
+# The fake mirrors PyMOL's parameter names and signatures.
+"tests/support/fake_pymol.py" = ["A002", "PLR0917"]
+# The plugin runs inside PyMOL: it executes agent code by design (exec, eval), prints to PyMOL's
+# console, reaches PyMOL internals (cmd._cmd, cmd._COb), imports PyMOL and optional modules lazily,
+# and must never let one failure stop the listener.
+"src/pymol_hyperpowers/plugin.py" = ["S102", "S307", "BLE001", "T201", "SLF001", "ANN401", "PLC0415"]
+# Values read off the wire are JSON of any shape; the tools convert them.
+"src/pymol_hyperpowers/client.py" = ["ANN401"]
+# Tool parameter names (type, format) are agentic-pymol's public contract, and a tool's
+# parameters become its named arguments, so PyMOL-sized argument lists stay as they are.
+"src/pymol_hyperpowers/tools/*.py" = ["A002", "PLR0917"]
+"src/pymol_hyperpowers/cli.py" = ["T201"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+files = ["src"]
+
+[[tool.mypy.overrides]]
+# PyMOL, chempy and numpy exist only inside PyMOL; the plugin imports them lazily.
+module = ["pymol", "pymol.*", "chempy", "chempy.*", "numpy", "pmg_qt", "pmg_qt.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+addopts = "-ra -m 'not live'"
+timeout = 120
+markers = [
+    "live: starts real headless PyMOL processes; deselected unless -m live",
+    "network: contacts RCSB; skipped unless --run-network",
+]
