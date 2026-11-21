@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -13,6 +12,7 @@ from pymol_hyperpowers import plugin
 from support.fake_pymol import FakeCmd, install_fake_pymol
 
 LIVE_PASSED = pytest.StashKey[int]()
+LIVE_SELECTED = pytest.StashKey[bool]()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -21,6 +21,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[LIVE_PASSED] = 0
+    config.stash[LIVE_SELECTED] = False
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -32,15 +33,25 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             item.add_marker(skip)
 
 
+def pytest_collection_finish(session: pytest.Session) -> None:
+    # Runs after -m/-k deselection, so this reflects what pytest will run however the -m expression is written.
+    session.config.stash[LIVE_SELECTED] = any(is_live(item) for item in session.items)
+
+
+def is_live(item: pytest.Item) -> bool:
+    """Whether the item carries the ``live`` marker."""
+    return item.get_closest_marker("live") is not None
+
+
 def live_requested(config: pytest.Config) -> bool:
-    """Whether the -m expression selects live tests, as ``-m live`` does and the default ``not live`` does not."""
-    return re.search(r"(?<!not )\blive\b", config.getoption("markexpr") or "") is not None
+    """Whether any live test is among the selected tests, as under ``-m live`` and not under the default."""
+    return config.stash.get(LIVE_SELECTED, False)
 
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> Iterator[None]:
     report = yield
-    if report.when == "call" and report.passed and "live" in item.keywords:
+    if report.when == "call" and report.passed and is_live(item):
         item.config.stash[LIVE_PASSED] += 1
     return report
 
