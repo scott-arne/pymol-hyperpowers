@@ -85,7 +85,7 @@ def write_text_atomically(path: Path, text: str) -> None:
     handle, temp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
     temp = Path(temp_name)
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as out:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="") as out:
             out.write(text)
             out.flush()
             os.fsync(out.fileno())
@@ -97,36 +97,61 @@ def write_text_atomically(path: Path, text: str) -> None:
 
 
 def block_span(text: str) -> tuple[int, int] | None:
-    """Where the managed block sits in ``text``: its start marker up to the end of its end-marker line.
+    """Where the managed block sits in ``text``: its start-marker line through its end-marker line.
 
-    :returns: ``(start, stop)`` offsets, or None when ``text`` has no block.
-    :raises InstallError: When one marker appears without the other after it.
+    A marker counts only as a whole line, so marker text inside a string or a longer comment is
+    ordinary content. The span includes the end-marker line's own ending (``\\n`` or ``\\r\\n``).
+
+    :returns: ``(start, stop)`` offsets, or None when ``text`` has no marker line.
+    :raises InstallError: When the marker lines are not exactly one start line followed by one end line.
     """
-    start = text.find(BLOCK_START)
-    end = text.find(BLOCK_END)
-    if start == -1 and end == -1:
+    starts: list[int] = []
+    ends: list[int] = []
+    end_lines: list[int] = []
+    offset = 0
+    for line in text.split("\n"):
+        # Offsets are taken before the "\r" is stripped so a CRLF ending stays inside the span.
+        stop = offset + len(line) + 1
+        content = line.removesuffix("\r")
+        if content == BLOCK_START:
+            starts.append(offset)
+        elif content == BLOCK_END:
+            end_lines.append(offset)
+            ends.append(min(stop, len(text)))
+        offset = stop
+    if not starts and not ends:
         return None
-    if start == -1 or end < start:
+    if len(starts) != 1 or len(ends) != 1 or end_lines[0] < starts[0]:
         raise InstallError(
-            f"the file has a {BLOCK_START!r} line without a {BLOCK_END!r} line after it, or the reverse; "
-            "fix the file by hand, then re-run."
+            f"the file needs exactly one {BLOCK_START!r} line followed by one {BLOCK_END!r} line, "
+            "and does not have that; fix the file by hand, then re-run."
         )
-    stop = end + len(BLOCK_END)
-    if text.startswith("\n", stop):
-        stop += 1
-    return start, stop
+    return starts[0], ends[0]
+
+
+def read_rc(rc: Path) -> str:
+    """Read ``rc`` without translating line endings, so that rewriting it keeps every byte outside the block.
+
+    :raises InstallError: When the file is not valid UTF-8; no other encoding is guessed.
+    :raises OSError: When the file cannot be read.
+    """
+    try:
+        with rc.open(encoding="utf-8", newline="") as handle:
+            return handle.read()
+    except UnicodeDecodeError as e:
+        raise InstallError(f"{rc} is not valid UTF-8 ({e.reason}); nothing was changed.") from e
 
 
 def install_plugin(rc: Path, plugin: Path) -> str:
     """Write or rewrite the block in ``rc`` so PyMOL loads ``plugin`` at startup.
 
     :returns: What was done, for the terminal.
-    :raises InstallError: When the plugin file is missing or the existing block is malformed.
+    :raises InstallError: When the plugin file is missing, or the rc file's block is malformed or it is not UTF-8.
     :raises OSError: When the rc file cannot be read or written.
     """
     if not plugin.is_file():
         raise InstallError(f"no plugin file at {plugin}; the installation is incomplete.")
-    existing = rc.read_text(encoding="utf-8") if rc.exists() else ""
+    existing = read_rc(rc) if rc.exists() else ""
     block = rc_block(plugin)
     span = block_span(existing)
     if span is None:
@@ -152,12 +177,12 @@ def uninstall_plugin(rc: Path) -> str:
     """Remove the block from ``rc``, and the blank line install-plugin put before it.
 
     :returns: What was done, for the terminal.
-    :raises InstallError: When the existing block is malformed.
+    :raises InstallError: When the rc file's block is malformed or it is not UTF-8.
     :raises OSError: When the rc file cannot be read or written.
     """
     if not rc.exists():
         return f"Nothing to remove: {rc} does not exist."
-    existing = rc.read_text(encoding="utf-8")
+    existing = read_rc(rc)
     span = block_span(existing)
     if span is None:
         return f"Nothing to remove: {rc} has no pymol-hyperpowers block."

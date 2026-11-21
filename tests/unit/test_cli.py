@@ -218,3 +218,87 @@ def test_the_installed_command_serves_mcp_over_stdio(plugin_session, state_dir):
     assert not result.is_error
     [listed] = result.structured_content["result"]
     assert listed["name"] == plugin_session.name
+
+
+@pytest.mark.parametrize(
+    "original",
+    [b"import os\r\nprint('x')\r\n", b"a = 1\r\nb = 2\nc = 3\r\n", b"a = 1\nb = 2\r\n"],
+    ids=["crlf", "mixed-crlf-first", "mixed-lf-first"],
+)
+def test_install_then_uninstall_gives_back_the_original_bytes(tmp_path, capsys, original):
+    rc = tmp_path / ".pymolrc.py"
+    rc.write_bytes(original)
+    assert install(rc, capsys)[0] == 0
+    assert rc.read_bytes().startswith(original)
+    assert uninstall(rc, capsys)[0] == 0
+    assert rc.read_bytes() == original
+
+
+def test_a_crlf_block_is_rewritten_and_removed_with_the_rest_untouched(tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    before, after = b"a = 1\r\n", b"b = 2\r\n"
+    rc.write_bytes(before + cli.BLOCK_START.encode() + b"\r\nstale\r\n" + cli.BLOCK_END.encode() + b"\r\n" + after)
+    assert install(rc, capsys)[0] == 0
+    data = rc.read_bytes()
+    assert data.startswith(before)
+    assert data.endswith(after)
+    assert b"stale" not in data
+    assert data.count(cli.BLOCK_START.encode()) == 1
+    assert uninstall(rc, capsys)[0] == 0
+    assert rc.read_bytes() == before + after
+
+
+def test_a_file_that_is_not_utf8_is_refused_untouched(tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    original = b"# -*- coding: latin-1 -*-\nname = '\xe9'\n"
+    rc.write_bytes(original)
+    for command in (install, uninstall):
+        status, captured = command(rc, capsys)
+        assert status == 1
+        assert "not valid UTF-8" in captured.err
+        assert str(rc) in captured.err
+        assert len(captured.err.strip().splitlines()) == 1
+        assert rc.read_bytes() == original
+    assert [path.name for path in tmp_path.iterdir()] == [".pymolrc.py"]
+
+
+def test_marker_text_inside_other_lines_is_not_a_block(tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    original = (
+        f"text = '''{cli.BLOCK_START}\nkeep me\n{cli.BLOCK_END}'''\n# see {cli.BLOCK_START} and {cli.BLOCK_END}\n"
+    )
+    rc.write_text(original)
+    assert cli.block_span(original) is None
+    assert uninstall(rc, capsys)[0] == 0
+    assert rc.read_text() == original
+    assert install(rc, capsys)[0] == 0
+    assert rc.read_text().startswith(original)
+    assert "keep me" in rc.read_text()
+    assert uninstall(rc, capsys)[0] == 0
+    assert rc.read_text() == original
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "{s}\n{e}\n{s}\n{e}\n",
+        "{s}\n{s}\n{e}\n",
+        "{s}\n{e}\n{e}\n",
+        "{s}\nx\n{e}\n{s}\ny\n",
+    ],
+    ids=["two-pairs", "two-starts", "two-ends", "pair-then-stray-start"],
+)
+def test_duplicate_marker_lines_are_refused_untouched(tmp_path, capsys, layout):
+    rc = tmp_path / ".pymolrc.py"
+    broken = "a = 1\n" + layout.format(s=cli.BLOCK_START, e=cli.BLOCK_END)
+    rc.write_text(broken)
+    for command in (install, uninstall):
+        status, captured = command(rc, capsys)
+        assert status == 1
+        assert "by hand" in captured.err
+        assert rc.read_text() == broken
+
+
+def test_an_end_marker_without_a_newline_at_end_of_file_closes_the_block():
+    text = f"a = 1\n{cli.BLOCK_START}\nx\n{cli.BLOCK_END}"
+    assert cli.block_span(text) == (6, len(text))
