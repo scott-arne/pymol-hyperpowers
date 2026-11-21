@@ -11,7 +11,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pymol_hyperpowers import __version__
 from pymol_hyperpowers.client import ClientPool, PluginError, SessionClient, SessionGoneError, TransportError
 from pymol_hyperpowers.selection import Selection, SelectionError
-from pymol_hyperpowers.tools import escape, session
+from pymol_hyperpowers.tools import align, escape, geometry, query, session, view
 
 INSTRUCTIONS = """\
 pymol-hyperpowers controls the PyMOL sessions open on this computer. Each session runs the \
@@ -75,6 +75,13 @@ def build_server(context: ToolContext | None = None) -> MCPServer[Any]:
     """
     ctx = context if context is not None else ToolContext()
     server: MCPServer[Any] = MCPServer("pymol", instructions=INSTRUCTIONS, version=__version__)
-    for register in (session.register, escape.register):
+    for register in (
+        session.register,
+        escape.register,
+        query.register,
+        geometry.register,
+        align.register,
+        view.register,
+    ):
         register(server, ctx)
     return server
