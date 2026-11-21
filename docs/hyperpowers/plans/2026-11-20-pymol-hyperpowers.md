@@ -1644,6 +1644,7 @@ class FakeCmd:
         self.release = threading.Event()
         self.delay = 0.0
         self.png_bytes = PNG_BYTES
+        self.iterate_space: dict[str, Any] = {}  # the namespace the last iterate_state ran in
         self.objects: list[str] = ["1ubq"]
         self.atom_counts: dict[str, int] = {"all": 3, "1ubq": 3, "chain A": 2, "none": 0}
         self.atoms = [
@@ -1845,6 +1846,7 @@ class FakeCmd:
             raise FakeCmdError(f' Error: Invalid selection name "{selection}".')
         for atom in atoms:
             eval(expression, space, dict(atom))  # noqa: S307 - plays PyMOL's iterate
+        self.iterate_space = space
         return len(atoms)
 
     # ── Calls that exist only in the fake ──
@@ -2054,6 +2056,14 @@ def test_iterate_validates_its_fields(fake_cmd, fields):
 def test_iterate_caps_its_rows(fake_cmd, monkeypatch):
     monkeypatch.setattr(plugin, "ITERATE_ROW_LIMIT", 2)
     assert iterate()["error"]["type"] == "IterateOverflow"
+
+
+def test_rows_past_the_cap_are_not_kept(fake_cmd, monkeypatch):
+    monkeypatch.setattr(plugin, "ITERATE_ROW_LIMIT", 1)
+    fake_cmd.atoms = fake_cmd.atoms * 100
+    assert iterate()["error"]["type"] == "IterateOverflow"
+    assert len(fake_cmd.iterate_space["_acc"]) == 1
+    assert len(fake_cmd.iterate_space["_overflow"]) == 1
 
 
 def test_iterate_reports_pymol_errors(fake_cmd):
@@ -2388,8 +2398,9 @@ def handle_iterate(request: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(state, int) or isinstance(state, bool):
         return error_response("BadRequest", "state must be an integer")
     payload = "{" + ", ".join(f'"{prop}": {prop}' for prop in properties) + "}"
-    expression = f"(_acc.append({payload}) if len(_acc) < {ITERATE_ROW_LIMIT} else _overflow.append(1))"
-    space: dict[str, Any] = {"_acc": [], "_overflow": []}
+    # Rows past the cap leave one marker in a set, so memory stays bounded however many atoms follow.
+    expression = f"(_acc.append({payload}) if len(_acc) < {ITERATE_ROW_LIMIT} else _overflow.add(1))"
+    space: dict[str, Any] = {"_acc": [], "_overflow": set()}
     result = run_capturing(lambda: cmd.iterate_state(state, selection, expression, space=space))
     if not result["ok"]:
         return result
@@ -2405,7 +2416,7 @@ def handle_iterate(request: dict[str, Any]) -> dict[str, Any]:
 - [ ] **Step 5: Run the tests to verify they pass**
 
 Run: `uv run pytest tests/unit/test_plugin_handlers.py -v`
-Expected: 27 passed.
+Expected: 28 passed.
 
 - [ ] **Step 6: Run the whole suite, lint, format and type-check**
 
@@ -2806,7 +2817,7 @@ git commit -m "Run plugin jobs on PyMOL's main thread through its command queue"
 
 ### Task 6: `do` and `exec` on the main thread
 
-**Risk tier:** standard — parsing and reporting logic built on Task 5's job runner; behaviour is fully covered by the fake parser.
+**Risk tier:** high — `exec` runs arbitrary agent code inside PyMOL and `do` runs PyMOL commands on its main thread: the plugin's code-execution surface, built on Task 5's job runner.
 
 **Depends on:** Task 5
 
@@ -3297,7 +3308,7 @@ git commit -m "Add do and exec on PyMOL's main thread"
 ---
 ### Task 7: macOS App Nap guard
 
-**Risk tier:** standard — calls into the Objective-C runtime through ctypes, where a wrong prototype crashes PyMOL; the guard logic itself is covered with a fake runtime and one real round trip on macOS.
+**Risk tier:** high — counts active requests across connection threads under a lock, and calls the Objective-C runtime through ctypes, where a wrong prototype crashes PyMOL.
 
 **Depends on:** Task 6
 
@@ -6419,7 +6430,7 @@ git commit -m "Add the server's registry listing with concurrent hellos and owne
 
 ### Task 12: The selected session and the ask-when-ambiguous rule
 
-**Risk tier:** standard — a small in-memory state machine under one lock; its rules decide which PyMOL an agent acts on, and every rule has a test.
+**Risk tier:** high — selection state shared by parallel tool calls under one lock; its rules decide which PyMOL an agent acts on.
 
 **Depends on:** Task 11
 
@@ -6740,7 +6751,7 @@ git commit -m "Add the per-process session selection and the ask-when-ambiguous 
 ---
 ### Task 13: Result types, the MCP app, and the session and escape-hatch tools
 
-**Risk tier:** standard — wires earlier units into the MCP server; the error translation it adds is covered end to end through the SDK's client.
+**Risk tier:** high — publishes the `run` tool, which executes arbitrary Python in PyMOL, and the error translation every tool goes through.
 
 **Depends on:** Task 12
 
@@ -7931,7 +7942,7 @@ git commit -m "Add the query, geometry, alignment and view tools"
 
 ### Task 15: File and image tools
 
-**Risk tier:** standard — five tools that pass paths between the server and PyMOL, read and delete a temp file, and detect PyMOL failures that do not raise.
+**Risk tier:** high — writes and reads files at agent-supplied paths and manages the screenshot's private temp directory; also detects PyMOL failures that do not raise.
 
 **Depends on:** Task 14
 
@@ -7949,7 +7960,8 @@ The spec's I/O and Images rows are the contract. Three PyMOL behaviours shape th
 
 - `cmd.fetch` returns -1 for a failed download instead of raising, and with several codes it returns only the last code's result. So the tool checks the return value and also counts the atoms in each code's object. Maps (types `2fofc` and `fofc`, and EMDB entries) have no atoms, so for them only the return value is checked; PyMOL names a map object `<code>_<type>`, which the tool returns as PyMOL reports it.
 - `cmd.png` appends `.png` to a filename that ends in neither `.png` nor `.ppm`, so `render` reports the path PyMOL actually writes.
-- `cmd.png` can fail by return code without raising, so `render` checks that the file exists and `screenshot` checks that the temp file is not empty.
+- `cmd.png` can fail by return code without raising, so `render` checks that the file exists and `screenshot` checks that its temp file exists and is not empty.
+- A screenshot whose call times out may still finish later. Each screenshot therefore gets its own directory from `tempfile.mkdtemp` (mode 0700), removed when the call ends, so a late `png` fails instead of leaving an image in the temp directory.
 
 Relative paths resolve against the MCP server's working directory (normally the agent's project directory), and PyMOL always receives an absolute path; the descriptions say so.
 
@@ -7962,6 +7974,7 @@ Create `tests/unit/test_tools_io.py`:
 ```python
 import base64
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -8108,7 +8121,7 @@ def test_screenshot_returns_the_png_inline_and_deletes_its_temp_file(server, fak
     assert base64.b64decode(item.data) == fake_cmd.png_bytes
     _, (filename,), kwargs = last_call(fake_cmd, "png")
     assert kwargs == {"width": 800, "height": 600, "dpi": -1.0, "ray": 0}
-    assert not Path(filename).exists()
+    assert not Path(filename).parent.exists()
 
 
 def test_screenshot_publishes_no_output_schema(server):
@@ -8122,11 +8135,16 @@ def test_a_screenshot_above_the_limit_is_an_error_suggesting_smaller_dimensions(
     assert "PYMOL_HP_MAX_IMAGE_BYTES" in text
     assert "smaller width and height" in text
     _, (filename,), _ = last_call(fake_cmd, "png")
-    assert not Path(filename).exists()
+    assert not Path(filename).parent.exists()
 
 
 def test_an_empty_screenshot_is_an_error(server, fake_cmd):
     fake_cmd.png_bytes = b""
+    assert "wrote no image" in tool_error(server, "screenshot")
+
+
+def test_a_screenshot_png_that_writes_no_file_is_an_error(server, fake_cmd, monkeypatch):
+    monkeypatch.setattr(fake_cmd, "png", lambda filename, **kwargs: -1)
     assert "wrote no image" in tool_error(server, "screenshot")
 
 
@@ -8142,8 +8160,7 @@ def test_max_image_bytes_reads_the_environment(monkeypatch):
 
 
 def test_slow_operations_wait_longer_than_the_default_timeout(server, fake_cmd, tmp_path, monkeypatch):
-    # The timed-out screenshot's png finishes after the server gave up and writes its temp file late;
-    # keep that file inside tmp_path.
+    # Screenshot directories go under tmp_path, so the check at the end sees what a late png left.
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setenv("PYMOL_HP_TIMEOUT", "0.3")
     fake_cmd.delay = 0.6
@@ -8152,6 +8169,8 @@ def test_slow_operations_wait_longer_than_the_default_timeout(server, fake_cmd, 
     ray_traced = call_tool(server, "screenshot", {"ray": True})
     assert not ray_traced.is_error, error_text(ray_traced)
     assert "PYMOL_HP_TIMEOUT" in tool_error(server, "screenshot", {"ray": False})
+    time.sleep(fake_cmd.delay)  # the timed-out png finishes now, after its directory was removed
+    assert not list(tmp_path.glob("pymol-hp-*"))
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -8295,6 +8314,7 @@ Create `src/pymol_hyperpowers/tools/images.py`:
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -8363,15 +8383,16 @@ def register(server: MCPServer[Any], ctx: ToolContext) -> None:
         :param height: Height in pixels.
         :param ray: Ray-trace (slower) instead of capturing the OpenGL view.
         """
-        handle, name = tempfile.mkstemp(prefix="pymol-hp-", suffix=".png")
-        os.close(handle)
-        path = Path(name)
+        # A private directory per screenshot, removed afterwards: a png that finishes after a
+        # timeout then has nowhere to write, instead of leaving an image behind.
+        directory = Path(tempfile.mkdtemp(prefix="pymol-hp-"))
+        path = directory / "screenshot.png"
         kwargs = {"width": width, "height": height, "ray": int(ray)}
         try:
-            ctx.run(lambda client: client.call("png", [name], kwargs, timeout=slow_timeout() if ray else None))
-            data = path.read_bytes()
+            ctx.run(lambda client: client.call("png", [str(path)], kwargs, timeout=slow_timeout() if ray else None))
+            data = path.read_bytes() if path.is_file() else b""
         finally:
-            path.unlink(missing_ok=True)
+            shutil.rmtree(directory, ignore_errors=True)
         if not data:
             raise ToolError("PyMOL reported no error but wrote no image.")
         limit = max_image_bytes()
@@ -8410,7 +8431,7 @@ and the `register` loop in `build_server` with:
 - [ ] **Step 6: Run the tests to verify they pass**
 
 Run: `uv run pytest tests/unit/test_tools_io.py -v`
-Expected: 36 passed.
+Expected: 37 passed.
 
 - [ ] **Step 7: Run the whole suite, lint, format and type-check**
 
@@ -8428,7 +8449,7 @@ git commit -m "Add the fetch, load, save, render and screenshot tools"
 
 ### Task 16: Command line and the stdio end-to-end test
 
-**Risk tier:** standard — a new entry point and an editor of the user's `~/.pymolrc.py`; the edit is confined to a marked block, refuses a malformed block, and the code it writes is executed in a test.
+**Risk tier:** high — edits the user's durable `~/.pymolrc.py` (atomic replace, marked block, malformed block refused), and the block it writes runs inside every PyMOL the user starts.
 
 **Depends on:** Task 15
 
@@ -8438,11 +8459,11 @@ git commit -m "Add the fetch, load, save, render and screenshot tools"
 
 **Interfaces:**
 - Consumes: `build_server` (Task 13, all 31 tools after Task 15); `registry.list_sessions()` (Task 11); `describe(session)` and `NO_SESSIONS` (Task 12); `plugin.main()` and `plugin.STATE_DIR_ENV` (Task 9); the `fake_cmd`, `state_dir`, `start_session` and `plugin_session` fixtures (Task 9).
-- Produces: `pymol_hyperpowers.cli` with `BLOCK_START = "# >>> pymol-hyperpowers >>>"`, `BLOCK_END = "# <<< pymol-hyperpowers <<<"`, `MODULE_NAME = "pymol_hyperpowers_plugin"`, `class InstallError(Exception)`, `default_pymolrc() -> Path`, `plugin_path() -> Path`, `rc_block(plugin: Path) -> str`, `block_span(text: str) -> tuple[int, int] | None`, `install_plugin(rc: Path, plugin: Path) -> str`, `uninstall_plugin(rc: Path) -> str`, `print_sessions() -> int`, `build_parser() -> argparse.ArgumentParser`, `main(argv: Sequence[str] | None = None) -> int`. The `pymol-hyperpowers` console script (declared in Task 1) calls `main`.
+- Produces: `pymol_hyperpowers.cli` with `BLOCK_START = "# >>> pymol-hyperpowers >>>"`, `BLOCK_END = "# <<< pymol-hyperpowers <<<"`, `MODULE_NAME = "pymol_hyperpowers_plugin"`, `NEW_RC_MODE = 0o644`, `class InstallError(Exception)`, `default_pymolrc() -> Path`, `plugin_path() -> Path`, `rc_block(plugin: Path) -> str`, `write_text_atomically(path: Path, text: str) -> None`, `block_span(text: str) -> tuple[int, int] | None`, `install_plugin(rc: Path, plugin: Path) -> str`, `uninstall_plugin(rc: Path) -> str`, `print_sessions() -> int`, `build_parser() -> argparse.ArgumentParser`, `main(argv: Sequence[str] | None = None) -> int`. The `pymol-hyperpowers` console script (declared in Task 1) calls `main`.
 
 How PyMOL runs the rc file decides the block's shape. PyMOL 3.1 loads `~/.pymolrc.py` with `cmd.load`, which for a `.py` file calls `run` with its default namespace, `global`; `pymol/parsing.py` (`run`, `run_file`) then executes the file inside the `pymol` package's own `__dict__`, where `__name__` is `"pymol"`. MCPymol's block, `cmd.do("run <path>")`, would therefore run the whole plugin inside `pymol`'s namespace, and the plugin's `if __name__ == "__main__"` guard would never fire. The block instead imports `plugin.py` as its own module with `importlib.util.spec_from_file_location`, registers it in `sys.modules` first (dataclasses look their module up there while being defined), and calls `main()`. Everything happens inside one private function that the block deletes afterwards, so only `_pymol_hp_load` touches `pymol`'s namespace, and only briefly. A failure prints the traceback and lets the rest of the user's rc file run. The version check comes first and uses only Python 3.0 syntax, so an older PyMOL says why rather than failing to parse the plugin. (`pymol -r plugin.py` uses namespace `main`, where `__name__` is `"__main__"`; the live tests in Task 17 start PyMOL that way.)
 
-Re-running `install-plugin` rewrites the block where it is. A start marker without an end marker after it is refused with exit status 1 and no write. `uninstall-plugin` removes the block and the blank line `install-plugin` put before it, so installing into a file that ends in a newline and then uninstalling gives back the original bytes. Both take `--pymolrc` so the tests can work on a temp file.
+Re-running `install-plugin` rewrites the block where it is. A start marker without an end marker after it is refused with exit status 1 and no write. `uninstall-plugin` removes the block and the blank line `install-plugin` put before it, so installing into a file that ends in a newline and then uninstalling gives back the original bytes. Both take `--pymolrc` so the tests can work on a temp file. Every write goes to a temp file in the same directory, is flushed to disk, and replaces the rc file with `os.replace`, so a crash leaves the old file or the new one, never a truncated one; a symlinked rc file stays a symlink and keeps its permission bits. A read or write failure (permission denied, say) exits 1 with a one-line message.
 
 The stdio test launches the installed `pymol-hyperpowers` script the way an MCP client does. The SDK's stdio client passes the child only a short list of variables (`PATH`, `HOME` and a few more) plus the `env` it is given, so the test passes `PYMOL_HP_STATE_DIR` explicitly.
 
@@ -8453,6 +8474,7 @@ The stdio test launches the installed `pymol-hyperpowers` script the way an MCP 
 Create `tests/unit/test_cli.py`:
 
 ```python
+import stat
 import sys
 from pathlib import Path
 
@@ -8559,6 +8581,40 @@ def test_a_block_without_its_end_marker_is_left_alone(tmp_path, capsys):
         assert rc.read_text() == broken
 
 
+def test_install_through_a_symlink_keeps_the_link(tmp_path, capsys):
+    target = tmp_path / "dotfiles" / "pymolrc.py"
+    target.parent.mkdir()
+    target.write_text(ORIGINAL)
+    rc = tmp_path / ".pymolrc.py"
+    rc.symlink_to(target)
+    install(rc, capsys)
+    assert rc.is_symlink()
+    assert target.read_text() == ORIGINAL + "\n" + cli.rc_block(cli.plugin_path())
+
+
+def test_install_keeps_the_files_permissions(tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    rc.write_text(ORIGINAL)
+    rc.chmod(0o600)
+    install(rc, capsys)
+    assert stat.S_IMODE(rc.stat().st_mode) == 0o600
+
+
+def test_a_failed_write_leaves_the_original_file_and_no_temp_file(tmp_path, monkeypatch, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    rc.write_text(ORIGINAL)
+
+    def fail(self, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "replace", fail)
+    status, captured = install(rc, capsys)
+    assert status == 1
+    assert "disk full" in captured.err
+    assert rc.read_text() == ORIGINAL
+    assert [path.name for path in tmp_path.iterdir()] == [".pymolrc.py"]
+
+
 def test_an_end_marker_before_the_start_marker_is_refused():
     with pytest.raises(cli.InstallError, match="by hand"):
         cli.block_span(f"{cli.BLOCK_END}\n{cli.BLOCK_START}\n")
@@ -8655,7 +8711,10 @@ Create `src/pymol_hyperpowers/cli.py`:
 from __future__ import annotations
 
 import argparse
+import os
+import stat
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -8668,6 +8727,7 @@ from pymol_hyperpowers.selection import NO_SESSIONS, describe
 BLOCK_START = "# >>> pymol-hyperpowers >>>"
 BLOCK_END = "# <<< pymol-hyperpowers <<<"
 MODULE_NAME = "pymol_hyperpowers_plugin"
+NEW_RC_MODE = 0o644
 
 
 class InstallError(Exception):
@@ -8721,6 +8781,29 @@ def rc_block(plugin: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+def write_text_atomically(path: Path, text: str) -> None:
+    """Replace the contents of ``path`` in one step, so a crash leaves either the old file or the new one.
+
+    A symlinked rc file (from a dotfiles checkout, say) stays a symlink: the file it points to is
+    replaced, and keeps its permission bits.
+    """
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else NEW_RC_MODE
+    handle, temp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        temp.chmod(mode)
+        temp.replace(target)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
 def block_span(text: str) -> tuple[int, int] | None:
     """Where the managed block sits in ``text``: its start marker up to the end of its end-marker line.
 
@@ -8747,6 +8830,7 @@ def install_plugin(rc: Path, plugin: Path) -> str:
 
     :returns: What was done, for the terminal.
     :raises InstallError: When the plugin file is missing or the existing block is malformed.
+    :raises OSError: When the rc file cannot be read or written.
     """
     if not plugin.is_file():
         raise InstallError(f"no plugin file at {plugin}; the installation is incomplete.")
@@ -8762,8 +8846,7 @@ def install_plugin(rc: Path, plugin: Path) -> str:
         start, stop = span
         text = existing[:start] + block + existing[stop:]
         verb = "Rewrote"
-    rc.parent.mkdir(parents=True, exist_ok=True)
-    rc.write_text(text, encoding="utf-8")
+    write_text_atomically(rc, text)
     return (
         f"{verb} the pymol-hyperpowers block in {rc}. At startup PyMOL loads:\n"
         f"  {plugin}\n"
@@ -8778,6 +8861,7 @@ def uninstall_plugin(rc: Path) -> str:
 
     :returns: What was done, for the terminal.
     :raises InstallError: When the existing block is malformed.
+    :raises OSError: When the rc file cannot be read or written.
     """
     if not rc.exists():
         return f"Nothing to remove: {rc} does not exist."
@@ -8789,7 +8873,7 @@ def uninstall_plugin(rc: Path) -> str:
     before = existing[:start]
     if before.endswith("\n\n"):
         before = before[:-1]
-    rc.write_text(before + existing[stop:], encoding="utf-8")
+    write_text_atomically(rc, before + existing[stop:])
     return f"Removed the pymol-hyperpowers block from {rc}; the rest of the file is unchanged."
 
 
@@ -8840,7 +8924,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     rc = (args.pymolrc or default_pymolrc()).expanduser()
     try:
         message = install_plugin(rc, plugin_path()) if command == "install-plugin" else uninstall_plugin(rc)
-    except InstallError as e:
+    except (InstallError, OSError) as e:
         print(f"pymol-hyperpowers: {e}", file=sys.stderr)
         return 1
     print(message)
@@ -8852,7 +8936,7 @@ Nothing in `serve` may print to stdout: stdout carries the MCP messages.
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `uv run pytest tests/unit/test_cli.py -v`
-Expected: 18 passed. If `test_the_installed_command_serves_mcp_over_stdio` reports the console script missing, run `uv sync` (it creates `.venv/bin/pymol-hyperpowers` from `[project.scripts]`) and re-run.
+Expected: 21 passed. If `test_the_installed_command_serves_mcp_over_stdio` reports the console script missing, run `uv sync` (it creates `.venv/bin/pymol-hyperpowers` from `[project.scripts]`) and re-run.
 
 - [ ] **Step 5: Run the whole suite, lint, format and type-check**
 
@@ -8875,7 +8959,7 @@ git commit -m "Add the command line: serve, install-plugin, uninstall-plugin, pl
 
 ### Task 17: Live tests against real PyMOL, and the README
 
-**Risk tier:** standard — test infrastructure that starts real PyMOL processes and changes the suite's exit status, plus the user-facing README; no production code changes.
+**Risk tier:** high — adds pytest hooks that change the suite's exit status, which execution trusts as evidence, plus the live tests and the README.
 
 **Depends on:** Task 16
 
