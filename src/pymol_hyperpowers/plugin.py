@@ -32,6 +32,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import uuid
 from collections.abc import Callable, Iterator, Sequence
@@ -842,3 +843,202 @@ def handle_iterate(request: dict[str, Any]) -> dict[str, Any]:
             stdout=result["stdout"],
         )
     return ok_response([serialize(row) for row in space["_acc"]], result["stdout"])
+
+
+# ── Running work on PyMOL's main thread ─────────────────────────────────────
+# Adapted from MCPymol's _MainThreadJob, _queue_job and _on_main_thread. cmd.do from the
+# connection thread only queues a line and returns before it runs, so its errors never reach
+# the agent, and Qt-touching commands crash PyMOL off the main thread. Instead the job is
+# stored on the cmd module and one line, cmd._pymol_hp_run_job('<token>'), goes through
+# PyMOL's command queue. PyMOL neither echoes nor logs a "cmd._" line; it runs it on the
+# main thread under the API lock, where the job sets the events this thread waits on.
+
+JOBS_ATTR = "_pymol_hp_jobs"
+RUNNER_ATTR = "_pymol_hp_run_job"
+DEFAULT_MAIN_THREAD_START_TIMEOUT_S = 120.0
+CALL_SOON_TIMEOUT_S = 5.0
+
+
+class MainThreadTimeoutError(Exception):
+    """The main thread did not start a job in time; the job will never run."""
+
+
+def main_thread_start_timeout() -> float:
+    """``PYMOL_HP_MAIN_THREAD_START_TIMEOUT``, default 120 s."""
+    return env_float("PYMOL_HP_MAIN_THREAD_START_TIMEOUT", DEFAULT_MAIN_THREAD_START_TIMEOUT_S)
+
+
+class _MainThreadJob:
+    """One piece of work for PyMOL's main thread, as the waiting thread sees it."""
+
+    def __init__(self, func: Callable[[], Any]) -> None:
+        self._func = func
+        self._lock = threading.Lock()
+        self.started = threading.Event()
+        self.done = threading.Event()
+        self.cancelled = False
+        self.value: Any = None
+        self.error: BaseException | None = None
+
+    def run(self) -> None:
+        """Called on the main thread. A cancelled job does nothing: its caller already said nothing ran."""
+        with self._lock:
+            if self.cancelled:
+                return
+            self.started.set()
+        try:
+            self.value = self._func()
+        except BaseException as e:  # handed to the waiting thread, which decides what to raise
+            self.error = e
+        finally:
+            self.done.set()
+
+    def cancel_unless_started(self) -> bool:
+        """Cancel the job if the main thread has not picked it up.
+
+        :returns: True if cancelled.
+        """
+        with self._lock:
+            if self.started.is_set():
+                return False
+            self.cancelled = True
+            return True
+
+
+def _job_registry() -> dict[str, _MainThreadJob]:
+    """Queued jobs by token, kept on the cmd module so a re-run of this file still finds them."""
+    jobs = getattr(cmd, JOBS_ATTR, None)
+    if not isinstance(jobs, dict):
+        jobs = {}
+        setattr(cmd, JOBS_ATTR, jobs)
+    return jobs
+
+
+def _run_queued_job(token: str) -> None:
+    """The main-thread end of the line that ``_submit`` queues."""
+    job = _job_registry().pop(token, None)
+    if job is not None:
+        job.run()
+
+
+def on_pymol_main_thread() -> bool:
+    """True on the thread that runs PyMOL's command queue."""
+    gui_thread = getattr(getattr(cmd, "_pymol", None), "glutThread", None)
+    if isinstance(gui_thread, int):
+        return gui_thread == threading.get_ident()
+    return threading.current_thread() is threading.main_thread()
+
+
+def _modal_draw(api: Any) -> bool:
+    """True while PyMOL renders frames in a modal draw loop and refuses queued commands."""
+    try:
+        value = api.get_modal_draw(cmd._COb)
+    except Exception:
+        return False
+    return isinstance(value, int) and bool(value)
+
+
+def _queue_line(line: str, deadline: float, timeout: float) -> None:
+    """Put ``line`` on PyMOL's command queue before ``deadline``.
+
+    This is what cmd.do does for one line, with its two open-ended waits bounded: PyMOL's API
+    lock (the main thread holds it for as long as a command runs) and a modal draw (PyMOL
+    refuses every line until it ends).
+
+    :raises MainThreadTimeoutError: When the deadline passes first; nothing was queued.
+    """
+    api = cmd._cmd
+    lock = cmd.lock_api
+    while True:
+        if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise MainThreadTimeoutError(
+                f"PyMOL's main thread held PyMOL's API lock for {timeout:g} s (a long command, an open "
+                "dialog, or a hang), so nothing was run. Check the PyMOL window before re-sending. "
+                "PYMOL_HP_MAIN_THREAD_START_TIMEOUT sets this wait."
+            )
+        modal = False
+        try:
+            api.do(cmd._COb, line, 0, 0)
+        except Exception:
+            modal = _modal_draw(api)
+            if not modal:
+                raise
+        finally:
+            lock.release()
+        if not modal:
+            return
+        if time.monotonic() >= deadline:
+            raise MainThreadTimeoutError(
+                f"PyMOL was still rendering a movie (a modal draw loop) after {timeout:g} s and takes no "
+                "commands until it finishes, so nothing was run. Re-send once it is done; in the GUI it "
+                "renders only while the window is visible. PYMOL_HP_MAIN_THREAD_START_TIMEOUT sets this wait."
+            )
+        time.sleep(0.1)
+
+
+def _submit(func: Callable[[], Any], timeout: float) -> tuple[_MainThreadJob, str, float]:
+    """Register a job and queue its line.
+
+    :returns: The job, its token, and the deadline for it to start.
+    """
+    deadline = time.monotonic() + timeout
+    job = _MainThreadJob(func)
+    token = uuid.uuid4().hex
+    jobs = _job_registry()
+    jobs[token] = job
+    # Set on every call, so a re-run of this file routes jobs to its own code.
+    setattr(cmd, RUNNER_ATTR, _run_queued_job)
+    try:
+        _queue_line(f"cmd.{RUNNER_ATTR}('{token}')", deadline, timeout)
+    except BaseException:
+        jobs.pop(token, None)
+        raise
+    return job, token, deadline
+
+
+def on_main_thread(func: Callable[[], Any], start_timeout: float | None = None) -> Any:
+    """Run ``func`` on PyMOL's main thread and return what it returns.
+
+    Waits up to ``start_timeout`` (default ``main_thread_start_timeout()``) for the main thread
+    to start it, then as long as it takes to finish. Never holds the API lock while waiting.
+    On the main thread already, it calls ``func`` directly.
+
+    :raises MainThreadTimeoutError: When the main thread never started it; it never will.
+    :raises RuntimeError: When ``func`` raised a non-``Exception`` such as ``SystemExit``.
+    """
+    if on_pymol_main_thread():
+        return func()
+    timeout = main_thread_start_timeout() if start_timeout is None else start_timeout
+    job, token, deadline = _submit(func, timeout)
+    remaining = max(0.0, deadline - time.monotonic())
+    if not job.started.wait(remaining) and job.cancel_unless_started():
+        _job_registry().pop(token, None)
+        raise MainThreadTimeoutError(
+            f"PyMOL's main thread did not start the command within {timeout:g} s, so nothing was run. "
+            "It may be busy with a long command, held by an open dialog, or hung; check the PyMOL "
+            "window before re-sending. PYMOL_HP_MAIN_THREAD_START_TIMEOUT sets this wait."
+        )
+    job.done.wait()
+    if job.error is not None:
+        if isinstance(job.error, Exception):
+            raise job.error
+        # SystemExit and its kind belong to the main thread, not to this one.
+        raise RuntimeError(f"{type(job.error).__name__} on PyMOL's main thread: {job.error}") from job.error
+    return job.value
+
+
+def call_soon_on_main(func: Callable[[], Any]) -> bool:
+    """Queue ``func`` for PyMOL's main thread without waiting for it; best effort.
+
+    Unlike ``on_main_thread`` it queues even on the main thread itself, so work started from
+    ~/.pymolrc.py runs after PyMOL finishes starting up.
+
+    :returns: True if the job was queued.
+    """
+    if cmd is None:
+        return False
+    try:
+        _submit(func, CALL_SOON_TIMEOUT_S)
+    except Exception:
+        return False
+    return True
