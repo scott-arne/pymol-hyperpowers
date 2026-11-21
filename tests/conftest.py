@@ -1,7 +1,8 @@
-"""Shared pytest configuration: the opt-in network marker, the fake PyMOL, and in-process plugin sessions."""
+"""Shared pytest configuration: opt-in markers, the fake PyMOL, in-process plugin sessions, the live rule."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -11,9 +12,15 @@ import pytest
 from pymol_hyperpowers import plugin
 from support.fake_pymol import FakeCmd, install_fake_pymol
 
+LIVE_PASSED = pytest.StashKey[int]()
+
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--run-network", action="store_true", default=False, help="run tests that contact RCSB")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.stash[LIVE_PASSED] = 0
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -23,6 +30,32 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if "network" in item.keywords:
             item.add_marker(skip)
+
+
+def live_requested(config: pytest.Config) -> bool:
+    """Whether the -m expression selects live tests, as ``-m live`` does and the default ``not live`` does not."""
+    return re.search(r"(?<!not )\blive\b", config.getoption("markexpr") or "") is not None
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> Iterator[None]:
+    report = yield
+    if report.when == "call" and report.passed and "live" in item.keywords:
+        item.config.stash[LIVE_PASSED] += 1
+    return report
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    # A live run where every test skipped (no PyMOL found, say) proves nothing, so it fails.
+    if live_requested(session.config) and session.config.stash[LIVE_PASSED] == 0:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: pytest.Config) -> None:
+    if live_requested(config) and config.stash[LIVE_PASSED] == 0:
+        terminalreporter.write_sep(
+            "=", "-m live ran no passing live test; set PYMOL_HP_PYMOL to a PyMOL executable", red=True
+        )
 
 
 @pytest.fixture
