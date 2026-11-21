@@ -243,15 +243,21 @@ def test_crash_guard_holds_lock_during_validation_and_call(fake_cmd, monkeypatch
 
 def test_non_guarded_function_runs_without_outer_lock(fake_cmd, monkeypatch):
     """Verify that non-guarded functions like get_extent run without the handler holding the lock."""
-    lock_held_during_call = []
+    lock_acquisition_results = []
 
     original_get_extent = fake_cmd.get_extent
 
     def checking_get_extent(*args, **kwargs):
-        # Record if lock is held during the call
-        lock_held_during_call.append(fake_cmd.lock_api.acquire(blocking=False))
-        if lock_held_during_call[-1]:
-            fake_cmd.lock_api.release()
+        # Probe the lock from a second thread to detect if the handler holds it
+        def check_lock():
+            result = fake_cmd.lock_api.acquire(blocking=False)
+            lock_acquisition_results.append(result)
+            if result:
+                fake_cmd.lock_api.release()
+
+        t = threading.Thread(target=check_lock)
+        t.start()
+        t.join()
         return original_get_extent(*args, **kwargs)
 
     monkeypatch.setattr(fake_cmd, "get_extent", checking_get_extent)
@@ -259,7 +265,8 @@ def test_non_guarded_function_runs_without_outer_lock(fake_cmd, monkeypatch):
     response = call("get_extent", "1ubq")
     assert response["ok"] is True
 
-    # For non-guarded functions, lock should be acquirable (True = we could acquire it)
-    assert lock_held_during_call == [True], (
-        f"Lock should not be held for non-guarded functions, got {lock_held_during_call}"
+    # For non-guarded functions, lock should be acquirable from a second thread
+    # (True = we could acquire it, so the handler did not hold it)
+    assert lock_acquisition_results == [True], (
+        f"Lock should not be held for non-guarded functions, got {lock_acquisition_results}"
     )
