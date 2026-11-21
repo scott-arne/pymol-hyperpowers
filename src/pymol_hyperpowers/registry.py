@@ -58,6 +58,8 @@ def pid_running(pid: int) -> bool:
         return False
     except PermissionError:
         return True  # it exists, under another user
+    except OverflowError:
+        return False  # a PID beyond the platform's PID type cannot belong to a process
     return True
 
 

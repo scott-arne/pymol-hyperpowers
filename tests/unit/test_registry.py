@@ -202,3 +202,14 @@ def test_pid_running():
 
 def test_started_key_orders_unreadable_times_last():
     assert registry.started_key("2026-11-20T10:00:00.000Z") > registry.started_key("not a time")
+
+
+def test_an_out_of_range_pid_is_pruned_and_does_not_hide_a_live_session(plugin_session, state_dir):
+    bogus = write_record(state_dir / "sessions", "Bogus", pid=10**100, port=plugin_session.port)
+    assert names(registry.list_sessions()) == [plugin_session.name]
+    assert not bogus.exists()
+    assert plugin_session.record_file.exists()
+
+
+def test_an_out_of_range_pid_is_not_running():
+    assert not registry.pid_running(10**100)
