@@ -1337,3 +1337,217 @@ def handle_exec(request: dict[str, Any]) -> dict[str, Any]:
     except MainThreadTimeoutError as e:
         return error_response("MainThreadTimeout", str(e))
     return result
+
+
+# ── macOS App Nap guard ─────────────────────────────────────────────────────
+# Adapted from MCPymol's _ObjCRuntime and _AppNapGuard. A GUI PyMOL whose window is in the
+# background gets App-Napped: its threads drop to a low priority and the Qt idle timer that
+# runs queued commands is throttled. MCPymol measured a 1-second ray trace taking 74 to 349 s.
+
+# NSActivityUserInitiatedAllowingIdleSystemSleep: NSActivityUserInitiated (0x00FFFFFF) without
+# NSActivityIdleSystemSleepDisabled (1 << 20), which would keep the Mac awake while PyMOL is open.
+NS_ACTIVITY_NO_APP_NAP = 0x00EFFFFF
+DEFAULT_APP_NAP_IDLE_S = 900.0
+APP_NAP_REASON = "pymol-hyperpowers is serving an agent"
+
+
+def app_nap_idle_s() -> float:
+    """``PYMOL_HP_APP_NAP_IDLE_S``, default 900 s; 0 disables the guard."""
+    return env_float("PYMOL_HP_APP_NAP_IDLE_S", DEFAULT_APP_NAP_IDLE_S)
+
+
+class ObjCRuntime:
+    """Just enough of the Objective-C runtime, through ctypes, to begin and end an NSProcessInfo activity."""
+
+    def __init__(self) -> None:
+        import ctypes
+        import ctypes.util
+
+        path = ctypes.util.find_library("objc")
+        if not path:
+            raise OSError("libobjc not found")
+        objc = ctypes.CDLL(path)
+        # NSProcessInfo lives in Foundation. A Qt GUI has loaded it already; loading it here
+        # makes that certain.
+        ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        objc.objc_autoreleasePoolPush.restype = ctypes.c_void_p
+        objc.objc_autoreleasePoolPush.argtypes = []
+        objc.objc_autoreleasePoolPop.restype = None
+        objc.objc_autoreleasePoolPop.argtypes = [ctypes.c_void_p]
+        send = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+        if not send:
+            raise OSError("objc_msgSend not found")
+
+        def method(restype: Any, *argtypes: Any) -> Any:
+            # objc_msgSend must be called through a prototype that matches the method exactly:
+            # on arm64, variadic and fixed arguments are passed differently, and a mismatch is a
+            # crash that no try/except catches.
+            return ctypes.CFUNCTYPE(restype, ctypes.c_void_p, ctypes.c_void_p, *argtypes)(send)
+
+        self._objc = objc
+        self._id = method(ctypes.c_void_p)
+        self._id_cstr = method(ctypes.c_void_p, ctypes.c_char_p)
+        self._id_u64_id = method(ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p)
+        self._void_id = method(None, ctypes.c_void_p)
+        self._void = method(None)
+
+    def _process_info(self) -> Any:
+        cls = self._objc.objc_getClass(b"NSProcessInfo")
+        return self._id(cls, self._objc.sel_registerName(b"processInfo"))
+
+    def begin_activity(self, options: int, reason: str) -> int:
+        """Begin an activity.
+
+        :returns: The token that ``end_activity`` takes.
+        :raises OSError: When macOS returns no activity.
+        """
+        pool = self._objc.objc_autoreleasePoolPush()
+        try:
+            sel = self._objc.sel_registerName
+            text = self._id_cstr(
+                self._objc.objc_getClass(b"NSString"), sel(b"stringWithUTF8String:"), reason.encode("utf-8")
+            )
+            token: int | None = self._id_u64_id(
+                self._process_info(), sel(b"beginActivityWithOptions:reason:"), options, text
+            )
+            if not token:
+                raise OSError("beginActivityWithOptions:reason: returned nil")
+            self._id(token, sel(b"retain"))  # it is autoreleased, and must outlive the pool
+            return token
+        finally:
+            self._objc.objc_autoreleasePoolPop(pool)
+
+    def end_activity(self, token: int) -> None:
+        """End an activity that ``begin_activity`` began."""
+        pool = self._objc.objc_autoreleasePoolPush()
+        try:
+            sel = self._objc.sel_registerName
+            self._void_id(self._process_info(), sel(b"endActivity:"), token)
+            self._void(token, sel(b"release"))
+        finally:
+            self._objc.objc_autoreleasePoolPop(pool)
+
+
+def headless() -> bool:
+    """True for ``pymol -c``: no window, so nothing for App Nap to throttle."""
+    try:
+        return bool(cmd._pymol.invocation.options.no_gui)
+    except Exception:
+        return True
+
+
+def qt_window() -> Any:
+    """PyMOL's Qt main window, or None.
+
+    Looked up, never imported: importing pmg_qt in a PyMOL without it would load Qt for nothing.
+    """
+    return getattr(sys.modules.get("pmg_qt.pymol_qt_gui"), "window", None)
+
+
+def gui_app_nap_state() -> bool | None:
+    """Whether macOS can App-Nap this PyMOL.
+
+    :returns: False when it never can (not macOS, or headless); None when it is not known yet
+        (the Qt window is not up yet); True when it can.
+    """
+    if sys.platform != "darwin" or headless():
+        return False
+    return True if qt_window() is not None else None
+
+
+class AppNapGuard:
+    """Hold off macOS App Nap while an agent is using this PyMOL.
+
+    The activity begins with the first request and ends once no request has run for
+    ``idle_s`` seconds, so a PyMOL nobody is driving naps as usual. Taking it per request is
+    not enough: MCPymol measured a napped thread taking 2 to 76 s just to reach the call that
+    would have un-napped it. Anything going wrong turns the guard off with one printed line;
+    it never affects request handling.
+    """
+
+    def __init__(
+        self,
+        idle_s: float | None = None,
+        runtime: Any = None,
+        clock: Callable[[], float] | None = None,
+        gui_state: Callable[[], bool | None] | None = None,
+    ) -> None:
+        self.idle_s = app_nap_idle_s() if idle_s is None else idle_s
+        self._runtime = runtime
+        self._clock = clock or time.monotonic
+        self._gui_state = gui_state or gui_app_nap_state
+        self._lock = threading.Lock()
+        self._token: int | None = None
+        self._active = 0
+        self._last = 0.0
+        self.enabled: bool | None = None  # decided on the first request that can decide it
+
+    @property
+    def held(self) -> bool:
+        """True while an activity is held."""
+        return self._token is not None
+
+    def begin(self) -> None:
+        """A request started: hold the activity until it ends and the idle time has passed."""
+        try:
+            with self._lock:
+                self._active += 1
+                self._last = self._clock()
+                self._acquire_locked()
+        except Exception as e:  # the guard must never break a request
+            self._disable("the guard", e)
+
+    def end(self) -> None:
+        """A request finished: the idle time starts now."""
+        with self._lock:
+            self._active = max(0, self._active - 1)
+            self._last = self._clock()
+
+    def tick(self) -> None:
+        """Called on the listener's accept poll: release once idle long enough."""
+        with self._lock:
+            if self._token is not None and self._active == 0 and self._clock() - self._last > self.idle_s:
+                self._release_locked()
+
+    def release(self) -> None:
+        """End the activity, if one is held."""
+        with self._lock:
+            self._release_locked()
+
+    def _acquire_locked(self) -> None:
+        if self._token is not None or self.enabled is False:
+            return
+        if self.enabled is None:
+            if self.idle_s <= 0:
+                self.enabled = False
+                return
+            state = self._gui_state()
+            if state is None:
+                return  # look again on the next request
+            self.enabled = state
+            if not state:
+                return
+        try:
+            if self._runtime is None:
+                self._runtime = ObjCRuntime()
+            self._token = self._runtime.begin_activity(NS_ACTIVITY_NO_APP_NAP, APP_NAP_REASON)
+        except Exception as e:
+            self._disable("beginning the activity", e)
+
+    def _release_locked(self) -> None:
+        token, self._token = self._token, None
+        if token is None or self._runtime is None:
+            return
+        try:
+            self._runtime.end_activity(token)
+        except Exception as e:
+            self._disable("ending the activity", e)
+
+    def _disable(self, what: str, exc: Exception) -> None:
+        self.enabled = False
+        self._token = None
+        print(f"pymol-hyperpowers: App Nap guard off; {what} failed ({type(exc).__name__}: {exc}).")
