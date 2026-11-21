@@ -277,8 +277,10 @@ class SessionClient:
     ) -> Reply:
         """Send one request and wait for its response.
 
-        :param timeout: Seconds the whole call may take, from queueing to the response; defaults to
-            ``default_timeout()``.
+        :param timeout: Seconds the call may take, from queueing to the response or the timeout; defaults to
+            ``default_timeout()``. After a timeout on a fully sent request, a best-effort interrupt of at most
+            ``INTERRUPT_TIMEOUT_S`` follows before the error is raised, as the spec requires the error to
+            report its reply.
         :param label: What error messages call the request; defaults to ``op``.
         :raises PluginError: When the plugin answers with an error, or a frame is too large.
         :raises SessionGoneError: When the session refuses the connection, rejects the token, or was stopped.
@@ -300,6 +302,7 @@ class SessionClient:
         # The budget covers the lock wait, the connect and the send; a call that cannot start in time has not run.
         if not self._lock.acquire(timeout=max(wait, 0)):
             raise RequestTimeoutError(what, wait, None, sent=False)
+        timed_out = False
         try:
             try:
                 sock = self._connection_locked(deadline - time.monotonic())
@@ -321,8 +324,8 @@ class SessionClient:
                 response = recv_frame(sock)
             except TimeoutError:
                 self._close_locked()  # a late response would otherwise be read as the next request's
-                outcome = send_interrupt(self.address, request_id)
-                raise RequestTimeoutError(what, wait, outcome) from None
+                timed_out = True
+                response = {}
             except FrameTooLargeError as e:
                 self._close_locked()
                 raise PluginError(
@@ -334,7 +337,7 @@ class SessionClient:
                     f'the connection to PyMOL session "{self.address.name}" dropped during {what} ({e}); '
                     "it may or may not have run."
                 ) from e
-            if response.get("request_id") != request_id:
+            if not timed_out and response.get("request_id") != request_id:
                 self._close_locked()
                 raise ResponseMismatchError(
                     f'PyMOL session "{self.address.name}" answered a different request during {what}; '
@@ -342,6 +345,10 @@ class SessionClient:
                 )
         finally:
             self._lock.release()
+        if timed_out:
+            # Sent after the lock is released: the connection is closed and the interrupt names this request
+            # alone, so a queued call may reconnect and run meanwhile instead of waiting out a slow endpoint.
+            raise RequestTimeoutError(what, wait, send_interrupt(self.address, request_id))
         if response.get("ok") is True:
             return Reply(response.get("value"), str(response.get("stdout") or ""))
         error_type, message, traceback_text = _error_fields(response)

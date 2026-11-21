@@ -309,6 +309,49 @@ def test_a_call_queued_behind_another_times_out_in_its_own_budget_and_sends_noth
     assert server.requests[0]["fn"] == "slow"
 
 
+def test_a_stalled_interrupt_does_not_hold_up_a_call_queued_behind_the_timed_out_one(monkeypatch):
+    stall = threading.Event()
+    interrupt_bound = 0.6
+
+    def handler(request):
+        if request["op"] == "interrupt":
+            stall.wait(5)  # the endpoint accepts the interrupt but answers late
+            return ok(request, {"interrupted": True, "cancelled": False})
+        if request["fn"] == "slow":
+            time.sleep(5)
+        return ok(request, "fast")
+
+    real_send_interrupt = client.send_interrupt
+    monkeypatch.setattr(
+        client,
+        "send_interrupt",
+        lambda address, target, timeout=interrupt_bound: real_send_interrupt(address, target, timeout),
+    )
+    with RawServer(handler) as server:
+        shared = client.SessionClient(server.address())
+        timed_out = []
+
+        def first_call():
+            started = time.monotonic()
+            with pytest.raises(client.RequestTimeoutError):
+                shared.call("slow", timeout=0.2)
+            timed_out.append(time.monotonic() - started)
+
+        first = threading.Thread(target=first_call)
+        first.start()
+        try:
+            assert wait_until(lambda: any(r["op"] == "interrupt" for r in server.requests))
+            started = time.monotonic()
+            assert shared.call("quick", timeout=0.4) == "fast"  # must not wait for the stalled interrupt
+            assert time.monotonic() - started < 0.4
+        finally:
+            first.join(5)
+            stall.set()
+            shared.close()
+    # The timed-out call itself is bounded by its timeout plus the interrupt's bound.
+    assert timed_out[0] < 0.2 + interrupt_bound + 0.4
+
+
 def test_an_interrupt_reply_for_another_request_is_not_trusted():
     reply = {"interrupted": True, "cancelled": False}
     with RawServer(lambda request: {**ok(request, reply), "request_id": "other"}) as server:
