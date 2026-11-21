@@ -1,0 +1,79 @@
+"""Session tools: list_sessions, use_session and status."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from pymol_hyperpowers.client import SessionAddress, SessionClient
+from pymol_hyperpowers.registry import LiveSession
+from pymol_hyperpowers.selection import SelectionError
+from pymol_hyperpowers.types import SessionInfo, Status
+
+if TYPE_CHECKING:
+    from pymol_hyperpowers.app import ToolContext
+
+
+def session_info(session: LiveSession, selected: SessionAddress | None) -> SessionInfo:
+    """A live session as the session tools report it."""
+    return SessionInfo(
+        name=session.name,
+        started_at=session.started_at,
+        objects=session.objects,
+        busy=session.busy,
+        compatible=session.compatible,
+        incompatible_reason=session.incompatible_reason,
+        pymol_version=session.pymol_version,
+        plugin_version=session.plugin_version,
+        selected=selected is not None and selected.session_id == session.session_id,
+    )
+
+
+def names(value: Iterable[object] | None) -> list[str]:
+    """PyMOL names from a call's value; PyMOL answers None where there are none."""
+    return [str(name) for name in value or []]
+
+
+def register(server: MCPServer[Any], ctx: ToolContext) -> None:
+    """Add the session tools to ``server``."""
+
+    @server.tool()
+    def list_sessions() -> list[SessionInfo]:
+        """List the PyMOL sessions running the plugin, newest first, with each session's loaded objects.
+
+        Call it when it is unclear which PyMOL the user means, then select one with use_session.
+        A session marked incompatible runs another plugin version and cannot be selected until
+        PyMOL is restarted.
+        """
+        selected = ctx.selection.selected
+        return [session_info(each, selected) for each in ctx.selection.sessions()]
+
+    @server.tool()
+    def use_session(name: str) -> SessionInfo:
+        """Select the PyMOL session that later tool calls in this conversation use.
+
+        :param name: The session's name from list_sessions; case does not matter.
+        """
+        try:
+            chosen = ctx.selection.use(name)
+        except SelectionError as e:
+            raise ToolError(str(e)) from e
+        return session_info(chosen, chosen.address)
+
+    @server.tool()
+    def status() -> Status:
+        """Snapshot of the selected PyMOL session: its name, objects, named selections, frame and state."""
+
+        def read(client: SessionClient) -> Status:
+            return Status(
+                session=client.address.name,
+                objects=names(client.call("get_object_list", ["all"])),
+                selections=names(client.call("get_names", ["selections"])),
+                frame=int(client.call("get_frame")),
+                state=int(client.call("get_state")),
+            )
+
+        return ctx.run(read)
