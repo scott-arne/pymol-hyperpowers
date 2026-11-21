@@ -7,6 +7,7 @@ import os
 import select
 import socket
 import threading
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -108,19 +109,29 @@ class ResponseMismatchError(TransportError):
 
 
 class RequestTimeoutError(TransportError):
-    """No response in time. ``outcome`` is the interrupt's reply, or None if it could not be sent."""
+    """No response in time.
 
-    def __init__(self, what: str, timeout: float, outcome: dict[str, bool] | None) -> None:
-        super().__init__(timeout_message(what, timeout, outcome))
+    ``outcome`` is the interrupt's reply, or None if it could not be sent. ``sent`` is False when the
+    time ran out before the whole request reached the session, so nothing ran and no interrupt was sent.
+    """
+
+    def __init__(self, what: str, timeout: float, outcome: dict[str, bool] | None, *, sent: bool = True) -> None:
+        super().__init__(timeout_message(what, timeout, outcome, sent=sent))
         self.what = what
         self.timeout = timeout
         self.outcome = outcome
+        self.sent = sent
 
 
-def timeout_message(what: str, timeout: float, outcome: dict[str, bool] | None) -> str:
+def timeout_message(what: str, timeout: float, outcome: dict[str, bool] | None, *, sent: bool = True) -> str:
     """The error text for a timed-out request, from what the interrupt found."""
-    head = f"{what} got no response within {timeout:g} s"
     hint = " PYMOL_HP_TIMEOUT and PYMOL_HP_SLOW_TIMEOUT set these waits."
+    if not sent:
+        return (
+            f"{what} could not be sent within {timeout:g} s, waiting for an earlier request on the same "
+            f"connection or for the connection itself; nothing was sent and nothing was run.{hint}"
+        )
+    head = f"{what} got no response within {timeout:g} s"
     if outcome is None:
         return (
             f"{head}, and the interrupt could not be delivered. It may still be running in PyMOL; "
@@ -195,6 +206,8 @@ def send_interrupt(
     except (OSError, ValueError):
         return None
     value = response.get("value")
+    if response.get("request_id") != message["request_id"]:
+        return None  # a stale or foreign reply says nothing about this interrupt
     if response.get("ok") is not True or not isinstance(value, dict):
         return None
     return {"interrupted": bool(value.get("interrupted")), "cancelled": bool(value.get("cancelled"))}
@@ -232,14 +245,28 @@ class SessionClient:
                 self._sock.close()
             self._sock = None
 
-    def _connection_locked(self) -> socket.socket:
+    def _connection_locked(self, budget: float) -> socket.socket:
+        """The open connection, connecting within ``CONNECT_TIMEOUT_S`` or ``budget``, whichever is less.
+
+        :raises TimeoutError: When ``budget`` ran out first, so the caller reports a timeout.
+        """
         if self._sock is not None and not _still_open(self._sock):
             self._close_locked()  # nothing was sent on it yet, so reconnecting is not a retry
         if self._sock is None:
+            if budget <= 0:
+                raise TimeoutError
+            connect_timeout = min(CONNECT_TIMEOUT_S, budget)
             try:
-                self._sock = socket.create_connection((self.address.host, self.address.port), timeout=CONNECT_TIMEOUT_S)
+                self._sock = socket.create_connection((self.address.host, self.address.port), timeout=connect_timeout)
             except ConnectionRefusedError as e:
                 raise SessionGoneError(self.address.name, "connection refused") from e
+            except TimeoutError:
+                if connect_timeout < CONNECT_TIMEOUT_S:
+                    raise
+                where = f"{self.address.host}:{self.address.port}"
+                raise TransportError(
+                    f'cannot connect to PyMOL session "{self.address.name}" at {where}: timed out'
+                ) from None
             except OSError as e:
                 where = f"{self.address.host}:{self.address.port}"
                 raise TransportError(f'cannot connect to PyMOL session "{self.address.name}" at {where}: {e}') from e
@@ -250,7 +277,8 @@ class SessionClient:
     ) -> Reply:
         """Send one request and wait for its response.
 
-        :param timeout: Seconds to wait for the response; defaults to ``default_timeout()``.
+        :param timeout: Seconds the whole call may take, from queueing to the response; defaults to
+            ``default_timeout()``.
         :param label: What error messages call the request; defaults to ``op``.
         :raises PluginError: When the plugin answers with an error, or a frame is too large.
         :raises SessionGoneError: When the session refuses the connection, rejects the token, or was stopped.
@@ -268,11 +296,28 @@ class SessionClient:
             raise PluginError(
                 "RequestTooLarge", f"{e}. Send less in one request, for example fewer lines or a narrower selection."
             ) from e
-        with self._lock:
-            sock = self._connection_locked()
+        deadline = time.monotonic() + wait
+        # The budget covers the lock wait, the connect and the send; a call that cannot start in time has not run.
+        if not self._lock.acquire(timeout=max(wait, 0)):
+            raise RequestTimeoutError(what, wait, None, sent=False)
+        try:
             try:
-                sock.settimeout(wait)
-                sock.sendall(frame)
+                sock = self._connection_locked(deadline - time.monotonic())
+            except TimeoutError:
+                raise RequestTimeoutError(what, wait, None, sent=False) from None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RequestTimeoutError(what, wait, None, sent=False)
+            try:
+                sock.settimeout(remaining)
+                try:
+                    sock.sendall(frame)
+                except TimeoutError:
+                    # sendall's timeout bounds the whole send, so only part of the frame went out. The plugin
+                    # drops a partial frame at end-of-stream without running it, so no interrupt is needed.
+                    self._close_locked()
+                    raise RequestTimeoutError(what, wait, None, sent=False) from None
+                sock.settimeout(max(deadline - time.monotonic(), 0.001))
                 response = recv_frame(sock)
             except TimeoutError:
                 self._close_locked()  # a late response would otherwise be read as the next request's
@@ -295,6 +340,8 @@ class SessionClient:
                     f'PyMOL session "{self.address.name}" answered a different request during {what}; '
                     "the connection was closed and the result is unknown."
                 )
+        finally:
+            self._lock.release()
         if response.get("ok") is True:
             return Reply(response.get("value"), str(response.get("stdout") or ""))
         error_type, message, traceback_text = _error_fields(response)

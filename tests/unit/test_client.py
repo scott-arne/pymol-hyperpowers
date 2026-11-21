@@ -1,4 +1,5 @@
 import dataclasses
+import socket
 import threading
 import time
 
@@ -273,3 +274,67 @@ def test_a_timeout_whose_interrupt_could_not_be_delivered_says_it_may_still_run(
 
 def test_a_timeout_after_the_request_finished_says_the_result_was_lost():
     assert "already finished" in client.timeout_message("do", 60, {"interrupted": False, "cancelled": False})
+
+
+# ── the per-call timeout bounds the whole call ──
+
+
+def test_a_call_queued_behind_another_times_out_in_its_own_budget_and_sends_nothing():
+    release = threading.Event()
+
+    def handler(request):
+        if request["op"] == "interrupt":
+            return ok(request, {"interrupted": True, "cancelled": False})
+        release.wait(5)
+        return ok(request, "done")
+
+    with RawServer(handler) as server:
+        shared = client.SessionClient(server.address())
+        first = threading.Thread(target=lambda: shared.call("slow", timeout=10))
+        first.start()
+        try:
+            assert wait_until(lambda: len(server.requests) == 1)
+            threading.Timer(1.5, release.set).start()  # frees the lock late, so a waiting call would then run
+            started = time.monotonic()
+            with pytest.raises(client.RequestTimeoutError) as caught:
+                shared.call("queued", timeout=0.3)
+            assert time.monotonic() - started < 1.0
+            assert "nothing was sent" in str(caught.value)
+            assert "already finished" not in str(caught.value)
+        finally:
+            release.set()
+            first.join(5)
+            shared.close()
+    assert [request["op"] for request in server.requests] == ["call"]
+    assert server.requests[0]["fn"] == "slow"
+
+
+def test_an_interrupt_reply_for_another_request_is_not_trusted():
+    reply = {"interrupted": True, "cancelled": False}
+    with RawServer(lambda request: {**ok(request, reply), "request_id": "other"}) as server:
+        assert client.send_interrupt(server.address(), "target") is None
+
+
+def test_an_interrupt_reply_that_echoes_its_request_is_used():
+    with RawServer(lambda request: ok(request, {"interrupted": True, "cancelled": False})) as server:
+        assert client.send_interrupt(server.address(), "target") == {"interrupted": True, "cancelled": False}
+
+
+def test_a_send_that_times_out_is_reported_as_not_sent_and_no_interrupt_is_sent():
+    # A listener that never reads: a frame larger than the socket buffers cannot be sent whole.
+    listener = socket.create_server(("127.0.0.1", 0))
+    accepted = []
+    threading.Thread(target=lambda: accepted.append(listener.accept()), daemon=True).start()
+    address = client.SessionAddress("Mute", "mute", "127.0.0.1", listener.getsockname()[1], "t")
+    mute = client.SessionClient(address)
+    try:
+        with pytest.raises(client.RequestTimeoutError) as caught:
+            mute.request("exec", {"code": "x" * (12 * 1024 * 1024)}, timeout=0.5, label="run")
+        assert "already finished" not in str(caught.value)
+        assert "nothing was sent" in str(caught.value)
+        assert len(accepted) == 1  # an interrupt would be a second connection; this listener never accepts it
+    finally:
+        mute.close()
+        for conn, _ in accepted:
+            conn.close()
+        listener.close()
