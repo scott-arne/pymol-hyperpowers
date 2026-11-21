@@ -1305,10 +1305,9 @@ def run_exec(code: str, return_expr: str | None) -> dict[str, Any]:
         try:
             exec(compile(code, "<run>", "exec"), namespace)
             value = eval(return_expr, namespace) if return_expr else None
-        except Exception as e:
-            response = error_response(type(e).__name__, str(e), traceback.format_exc())
-        else:
             response = ok_response(serialize(value))
+        except BaseException as e:
+            response = error_response(type(e).__name__, str(e), traceback.format_exc())
     response["stdout"] = truncate(captured.text)
     return response
 

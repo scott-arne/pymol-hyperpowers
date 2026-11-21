@@ -152,3 +152,37 @@ def test_exec_validates_its_fields(fake_cmd):
 def test_exec_offers_numpy_as_np_when_importable(fake_cmd, monkeypatch):
     monkeypatch.setattr(plugin, "_maybe_numpy", lambda: types.SimpleNamespace(ndarray=bytes, marker="numpy here"))
     assert run("", "np.marker")["value"] == "numpy here"
+
+
+def test_exec_catches_system_exit_with_output(fake_cmd):
+    response = run("print('before')\nraise SystemExit(7)")
+    assert response["ok"] is False
+    assert response["error"]["type"] == "SystemExit"
+    assert "Traceback" in response["error"]["traceback"]
+    assert response["stdout"] == "before\n"
+
+
+def test_exec_catches_keyboard_interrupt(fake_cmd):
+    response = run("raise KeyboardInterrupt")
+    assert response["ok"] is False
+    assert response["error"]["type"] == "KeyboardInterrupt"
+
+
+def test_exec_catches_cyclic_return_value(fake_cmd):
+    response = run("x = []\nx.append(x)", "x")
+    assert response["ok"] is False
+    assert response["error"]["type"] == "RecursionError"
+    assert response["stdout"] == ""
+
+
+def test_exec_catches_failing_repr_in_return_value(fake_cmd):
+    code = """
+class BadRepr:
+    def __repr__(self):
+        raise RuntimeError("repr failed")
+x = BadRepr()
+"""
+    response = run(code, "x")
+    assert response["ok"] is False
+    assert response["error"]["type"] == "RuntimeError"
+    assert response["stdout"] == ""
