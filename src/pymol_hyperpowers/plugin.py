@@ -1136,7 +1136,7 @@ def original_error(exc: BaseException) -> str:
     while exc.__context__ is not None and id(exc) not in seen:
         seen.add(id(exc))
         exc = exc.__context__
-    return f"{type(exc).__name__}: {exc}"
+    return f"{type(exc).__name__}: {exception_text(exc)}"
 
 
 def failure_message(text: str) -> str:
@@ -1196,11 +1196,11 @@ def run_lines(lines: list[str]) -> dict[str, Any]:
             if logged and line.strip().split(" ", 1)[0].lower() != "quit":
                 with contextlib.suppress(Exception):
                     cmd.log(line + "\n")
-            raised: Exception | None = None
+            raised: BaseException | None = None
             with OutputCapture() as captured:
                 try:
                     status = parser.parse(line, 0)
-                except Exception as e:
+                except BaseException as e:
                     status, raised = 0, e
                     print("Error: " + original_error(e))
             text = captured.text

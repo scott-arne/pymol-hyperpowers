@@ -65,6 +65,44 @@ def test_a_parser_exception_counts_as_a_rejection(fake_cmd):
     assert "RuntimeError: parser blew up" in do("raise now")["error"]["message"]
 
 
+def test_parser_system_exit_becomes_a_rejection(fake_cmd, monkeypatch):
+    class StubParser:
+        def __init__(self):
+            self.layer = {}
+
+        def parse(self, line, secure):
+            raise SystemExit(3)
+
+    def stub_parser():
+        return StubParser()
+
+    monkeypatch.setattr(plugin, "new_parser", stub_parser)
+    response = do("boom")
+    assert response["ok"] is False
+    assert response["error"]["type"] == "PyMOLCommandError"
+    assert "SystemExit: 3" in response["error"]["message"]
+    assert "stdout" in response
+
+
+def test_parser_keyboard_interrupt_becomes_a_rejection(fake_cmd, monkeypatch):
+    class StubParser:
+        def __init__(self):
+            self.layer = {}
+
+        def parse(self, line, secure):
+            raise KeyboardInterrupt
+
+    def stub_parser():
+        return StubParser()
+
+    monkeypatch.setattr(plugin, "new_parser", stub_parser)
+    response = do("boom")
+    assert response["ok"] is False
+    assert response["error"]["type"] == "PyMOLCommandError"
+    assert "KeyboardInterrupt" in response["error"]["message"]
+    assert "stdout" in response
+
+
 def test_a_semicolon_in_a_literal_command_gets_a_note(fake_cmd):
     assert "alter takes the rest of the line literally" in do("alter all, bogus; color red")["error"]["message"]
 
