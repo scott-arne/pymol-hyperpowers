@@ -2030,7 +2030,9 @@ class PluginSession:
         self.record = record
         self.listener = listener
         self.listening = True
-        print(f'pymol-hyperpowers: this session is "{self.name}" ({LISTEN_HOST}:{self.port})')
+        # Flushed because stdout sent to a file or pipe is block-buffered, and PyMOL's quit exits without
+        # flushing Python's buffer, so a scripted PyMOL's log would show the name late or never.
+        print(f'pymol-hyperpowers: this session is "{self.name}" ({LISTEN_HOST}:{self.port})', flush=True)
         set_window_title(self.name)
         listener.start(record["token"], record)
         atexit.register(self.remove_record)
@@ -2099,7 +2101,10 @@ class PluginSession:
                         break
         except OSError:
             return "failed"
-        print(f'pymol-hyperpowers: this session is "{self.name}" ({LISTEN_HOST}:{self.port}); "{old}" was taken')
+        print(
+            f'pymol-hyperpowers: this session is "{self.name}" ({LISTEN_HOST}:{self.port}); "{old}" was taken',
+            flush=True,
+        )
         set_window_title(self.name)
         return "renamed"
 

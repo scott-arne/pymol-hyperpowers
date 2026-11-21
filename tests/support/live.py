@@ -30,20 +30,30 @@ class HeadlessPymol:
 
     ``-p`` makes PyMOL read commands from stdin, so it runs until stdin closes or reads ``quit``;
     ``-r`` runs the plugin in PyMOL's ``__main__`` namespace, which starts it.
+
+    With ``home``, PyMOL starts as a user's does instead: no ``-k -r``, and with ``HOME`` and the working
+    directory both at ``home``, so the rc files there are the ones it reads (it looks in the working
+    directory first).
     """
 
-    def __init__(self, executable: Path, state_dir: Path, log: Path) -> None:
+    def __init__(self, executable: Path, state_dir: Path, log: Path, *, home: Path | None = None) -> None:
         env = {**os.environ, plugin.STATE_DIR_ENV: str(state_dir)}
         env.pop("PYMOL_HP_AUTOSTART", None)
+        if home is None:
+            args = ["-cqkp", "-r", str(cli.plugin_path())]
+        else:
+            env["HOME"] = str(home)
+            args = ["-cqp"]
         self.log = log
         with log.open("wb") as out:
             # Output goes to a file: an unread pipe would block PyMOL once its buffer filled.
             self.process = subprocess.Popen(
-                [str(executable), "-cqkp", "-r", str(cli.plugin_path())],
+                [str(executable), *args],
                 stdin=subprocess.PIPE,
                 stdout=out,
                 stderr=subprocess.STDOUT,
                 env=env,
+                cwd=home,
             )
 
     def kill(self) -> None:

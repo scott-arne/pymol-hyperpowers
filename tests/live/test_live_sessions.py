@@ -1,6 +1,6 @@
 import pytest
 
-from pymol_hyperpowers import app
+from pymol_hyperpowers import app, cli
 from support.live import HeadlessPymol, pymol_executable, wait_for_sessions
 from support.mcp_client import tool_error, tool_value
 
@@ -26,6 +26,19 @@ def server():
     context = app.ToolContext()
     yield app.build_server(context)
     context.pool.close_all()
+
+
+def test_pymol_started_with_the_installed_rc_block_names_its_session(state_dir, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    cli.install_plugin(home / ".pymolrc.py", cli.plugin_path())
+    log = tmp_path / "pymol.log"
+    pymol = HeadlessPymol(pymol_executable(), state_dir, log, home=home)
+    try:
+        [session] = wait_for_sessions(state_dir, 1)
+    finally:
+        pymol.quit()
+    assert f'pymol-hyperpowers: this session is "{session.address.name}"' in log.read_text()
 
 
 def test_two_sessions_get_distinct_names_and_list_newest_first(two_pymols, state_dir):
