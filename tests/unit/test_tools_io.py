@@ -46,7 +46,13 @@ def test_fetch_passes_the_name_and_expands_the_path(server, fake_cmd):
     assert tool_value(server, "fetch", {"code": "1abc", "name": "ub", "path": "~/pdb"}) == "ub"
     _, _, kwargs = last_call(fake_cmd, "fetch")
     assert kwargs["name"] == "ub"
-    assert kwargs["path"] == str(Path("~/pdb").expanduser())
+    assert kwargs["path"] == str(Path("~/pdb").expanduser().resolve())
+
+
+def test_fetch_resolves_a_relative_path_against_the_server_directory(server, fake_cmd, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert tool_value(server, "fetch", {"code": "1abc", "path": "pdb"}) == "1abc"
+    assert last_call(fake_cmd, "fetch")[2]["path"] == str((tmp_path / "pdb").resolve())
 
 
 def test_fetch_of_several_codes_returns_their_names(server):
@@ -62,6 +68,26 @@ def test_a_failed_code_before_a_good_one_is_still_an_error(server):
     text = tool_error(server, "fetch", {"code": "zzzz 1abc"})
     assert "zzzz" in text
     assert "1abc" not in text
+
+
+def test_a_failed_first_code_in_a_named_batch_is_an_error(server, fake_cmd):
+    # The later code fills the shared object, so only the first code's own result shows the failure.
+    text = tool_error(server, "fetch", {"code": "zzzz 1abc", "name": "bundle"})
+    assert "zzzz" in text
+    assert "1abc" not in text
+    assert "stay loaded" in text
+    calls = fake_cmd.called("fetch")
+    assert [call[1] for call in calls] == [("zzzz",), ("1abc",)]
+    assert all(call[2]["discrete"] == 1 for call in calls)
+
+
+def test_a_failed_first_code_in_an_atomless_batch_is_an_error(server):
+    text = tool_error(server, "fetch", {"code": "zzzz 1abc", "type": "2fofc"})
+    assert "zzzz" in text
+
+
+def test_a_named_batch_of_good_codes_returns_the_name(server):
+    assert tool_value(server, "fetch", {"code": "1abc 2def", "name": "bundle"}) == "bundle"
 
 
 def test_a_map_fetch_returns_pymols_object_name_without_counting_atoms(server, fake_cmd):
@@ -136,6 +162,13 @@ def test_png_path_matches_the_name_pymol_writes(tmp_path, name, written):
 def test_a_render_that_writes_nothing_is_an_error(server, fake_cmd, tmp_path, monkeypatch):
     monkeypatch.setattr(fake_cmd, "png", lambda filename, **kwargs: -1)
     assert "wrote no image" in tool_error(server, "render", {"filename": str(tmp_path / "x.png")})
+
+
+def test_a_failed_render_over_an_existing_file_is_an_error(server, fake_cmd, tmp_path, monkeypatch):
+    target = tmp_path / "old.png"
+    target.write_bytes(b"stale")
+    monkeypatch.setattr(fake_cmd, "png", lambda filename, **kwargs: -1)
+    assert "failed" in tool_error(server, "render", {"filename": str(target)})
 
 
 def test_screenshot_returns_the_png_inline_and_deletes_its_temp_file(server, fake_cmd):

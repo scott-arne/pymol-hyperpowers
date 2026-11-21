@@ -49,7 +49,8 @@ def register(server: MCPServer[Any], ctx: ToolContext) -> None:
         :param code: A PDB code, or several separated by spaces.
         :param name: Object name; defaults to the code. Several codes with one name load as states of one object.
         :param type: File type: cif (default), pdb, pdb1, mmtf, 2fofc or fofc.
-        :param path: Download directory; empty uses PyMOL's fetch_path setting.
+        :param path: Download directory; empty uses PyMOL's fetch_path setting. A relative path resolves
+            against this MCP server's working directory; PyMOL receives the absolute path.
         :returns: The object name PyMOL used, or the names separated by spaces.
         """
         codes = code.split()
@@ -59,17 +60,26 @@ def register(server: MCPServer[Any], ctx: ToolContext) -> None:
         if name:
             kwargs["name"] = name
         if path:
-            kwargs["path"] = str(Path(path).expanduser())
+            kwargs["path"] = str(resolve(path))
+        if name and len(codes) > 1:
+            # What cmd.fetch sets for itself when given several codes and one name: states of one object.
+            kwargs["discrete"] = 1
 
         def action(client: SessionClient) -> str:
-            loaded = client.call("fetch", [code], kwargs, timeout=slow_timeout())
-            # With several codes, cmd.fetch returns only the last one's result; the counts check the rest.
-            empty = [c for c in codes if holds_atoms(c, type) and atom_count(client, name or c) == 0]
-            if loaded == FETCH_FAILED or empty:
-                failed = ", ".join(empty) or code
+            # One call per code, as cmd.fetch does internally: it keeps only the last code's result, which
+            # would hide an earlier failure (and a shared name is filled by whichever code loads).
+            failed: list[str] = []
+            loaded: Any = FETCH_FAILED
+            for each in codes:
+                loaded = client.call("fetch", [each], kwargs, timeout=slow_timeout())
+                used = loaded if isinstance(loaded, str) else name or each
+                if loaded == FETCH_FAILED or (holds_atoms(each, type) and atom_count(client, used) == 0):
+                    failed.append(each)
+            if failed:
                 raise ToolError(
-                    f"fetch loaded nothing for {failed}: PyMOL could not download or read it. "
-                    "Check the code and the type; PyMOL's console shows the reason."
+                    f"fetch loaded nothing for {', '.join(failed)}: PyMOL could not download or read it. "
+                    "Check the code and the type; PyMOL's console shows the reason. "
+                    "Codes that loaded stay loaded."
                 )
             if len(codes) == 1 and isinstance(loaded, str):
                 return loaded

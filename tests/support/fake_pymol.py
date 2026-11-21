@@ -296,7 +296,7 @@ class FakeCmd:
     def fetch(self, code, name="", type="cif", async_=-1, path="", **_kwargs):
         # Like PyMOL's _multifetch: each code loads on its own, a failed download returns -1 without
         # raising, and only the last code's result comes back. Maps get a _<type> suffix and no atoms.
-        self._record("fetch", code, name=name, type=type, async_=async_, path=path)
+        self._record("fetch", code, name=name, type=type, async_=async_, path=path, **_kwargs)
         result = -1
         for each in code.split():
             if "zzzz" in each:

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from pymol_hyperpowers.app import ToolContext
 
 DEFAULT_MAX_IMAGE_BYTES = 3_500_000
+PNG_FAILED = -1  # PyMOL's DEFAULT_ERROR, which cmd.png returns instead of raising
 
 
 def max_image_bytes() -> int:
@@ -57,7 +58,11 @@ def register(server: MCPServer[Any], ctx: ToolContext) -> None:
         """
         target = png_path(filename)
         kwargs = {"width": width, "height": height, "dpi": dpi, "ray": int(ray)}
-        ctx.run(lambda client: client.call("png", [str(target)], kwargs, timeout=slow_timeout()))
+        result = ctx.run(lambda client: client.call("png", [str(target)], kwargs, timeout=slow_timeout()))
+        # cmd.png reports failure by return code, not by raising; a file already at the target
+        # would otherwise pass for the new image.
+        if result == PNG_FAILED:
+            raise ToolError(f"PyMOL failed to render: png returned {PNG_FAILED} and wrote no image at {target}.")
         if not target.is_file():
             raise ToolError(f"PyMOL reported no error but wrote no image at {target}.")
         return str(target)
