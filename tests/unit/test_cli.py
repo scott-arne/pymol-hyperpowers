@@ -1,0 +1,220 @@
+import stat
+import sys
+from pathlib import Path
+
+import anyio
+import pytest
+from mcp import Client, StdioServerParameters
+
+from pymol_hyperpowers import cli, plugin
+from pymol_hyperpowers.selection import NO_SESSIONS
+
+ORIGINAL = "import os\nprint('my settings')\n"
+
+
+def install(rc, capsys):
+    status = cli.main(["install-plugin", "--pymolrc", str(rc)])
+    return status, capsys.readouterr()
+
+
+def uninstall(rc, capsys):
+    status = cli.main(["uninstall-plugin", "--pymolrc", str(rc)])
+    return status, capsys.readouterr()
+
+
+def run_block(block, namespace=None):
+    """Execute rc-file text the way PyMOL does: in a namespace that is not the plugin's."""
+    namespace = {"__name__": "pymol"} if namespace is None else namespace
+    exec(compile(block, ".pymolrc.py", "exec"), namespace)  # noqa: S102 - the code under test is rc-file text
+    return namespace
+
+
+def test_plugin_path_is_the_plugin_in_this_installation():
+    assert cli.plugin_path() == Path(plugin.__file__).resolve()
+    assert cli.plugin_path().is_file()
+
+
+def test_the_plugin_path_command_prints_it(capsys):
+    assert cli.main(["plugin-path"]) == 0
+    assert capsys.readouterr().out.strip() == str(cli.plugin_path())
+
+
+def test_install_writes_the_block_into_a_new_file(tmp_path, capsys):
+    rc = tmp_path / "dir" / ".pymolrc.py"
+    status, captured = install(rc, capsys)
+    assert status == 0
+    assert rc.read_text() == cli.rc_block(cli.plugin_path())
+    assert "Added" in captured.out
+    assert str(cli.plugin_path()) in captured.out
+
+
+def test_install_then_uninstall_gives_back_the_original_file(tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    rc.write_text(ORIGINAL)
+    install(rc, capsys)
+    text = rc.read_text()
+    assert text.startswith(ORIGINAL)
+    assert text.count(cli.BLOCK_START) == 1
+    status, captured = uninstall(rc, capsys)
+    assert status == 0
+    assert rc.read_text() == ORIGINAL
+    assert "Removed" in captured.out
+
+
+def test_reinstalling_rewrites_the_block_where_it_is(tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    rc.write_text("a = 1\n" + cli.rc_block(Path("/old/install/plugin.py")) + "b = 2\n")
+    status, captured = install(rc, capsys)
+    assert status == 0
+    assert rc.read_text() == "a = 1\n" + cli.rc_block(cli.plugin_path()) + "b = 2\n"
+    assert "Rewrote" in captured.out
+
+
+def test_uninstall_keeps_the_content_on_both_sides(tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    rc.write_text("a = 1\n" + cli.rc_block(cli.plugin_path()) + "b = 2\n")
+    uninstall(rc, capsys)
+    assert rc.read_text() == "a = 1\nb = 2\n"
+
+
+def test_uninstall_without_a_block_changes_nothing(tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    rc.write_text(ORIGINAL)
+    status, captured = uninstall(rc, capsys)
+    assert status == 0
+    assert "Nothing to remove" in captured.out
+    assert rc.read_text() == ORIGINAL
+
+
+def test_uninstall_without_a_file_creates_none(tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    status, captured = uninstall(rc, capsys)
+    assert status == 0
+    assert "does not exist" in captured.out
+    assert not rc.exists()
+
+
+def test_a_block_without_its_end_marker_is_left_alone(tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    broken = f"a = 1\n{cli.BLOCK_START}\nsomething\n"
+    rc.write_text(broken)
+    for command in (install, uninstall):
+        status, captured = command(rc, capsys)
+        assert status == 1
+        assert "by hand" in captured.err
+        assert rc.read_text() == broken
+
+
+def test_install_through_a_symlink_keeps_the_link(tmp_path, capsys):
+    target = tmp_path / "dotfiles" / "pymolrc.py"
+    target.parent.mkdir()
+    target.write_text(ORIGINAL)
+    rc = tmp_path / ".pymolrc.py"
+    rc.symlink_to(target)
+    install(rc, capsys)
+    assert rc.is_symlink()
+    assert target.read_text() == ORIGINAL + "\n" + cli.rc_block(cli.plugin_path())
+
+
+def test_install_keeps_the_files_permissions(tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    rc.write_text(ORIGINAL)
+    rc.chmod(0o600)
+    install(rc, capsys)
+    assert stat.S_IMODE(rc.stat().st_mode) == 0o600
+
+
+def test_a_failed_write_leaves_the_original_file_and_no_temp_file(tmp_path, monkeypatch, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    rc.write_text(ORIGINAL)
+
+    def fail(self, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "replace", fail)
+    status, captured = install(rc, capsys)
+    assert status == 1
+    assert "disk full" in captured.err
+    assert rc.read_text() == ORIGINAL
+    assert [path.name for path in tmp_path.iterdir()] == [".pymolrc.py"]
+
+
+def test_an_end_marker_before_the_start_marker_is_refused():
+    with pytest.raises(cli.InstallError, match="by hand"):
+        cli.block_span(f"{cli.BLOCK_END}\n{cli.BLOCK_START}\n")
+
+
+def test_the_block_writes_any_path_as_a_valid_string_literal():
+    odd = Path('/srv/it\'s a "dir" with \\ and spaces/plugin.py')
+    block = cli.rc_block(odd)
+    compile(block, ".pymolrc.py", "exec")
+    assert repr(str(odd)) in block
+
+
+def test_the_block_loads_the_plugin_as_its_own_module_and_starts_it(fake_cmd, state_dir):
+    try:
+        namespace = run_block(cli.rc_block(cli.plugin_path()))
+        module = sys.modules[cli.MODULE_NAME]
+        assert module.__file__ == str(cli.plugin_path())
+        assert getattr(fake_cmd, plugin.SESSION_ATTR).listening
+        assert len(list((state_dir / "sessions").glob("*.json"))) == 1
+        assert set(namespace) <= {"__name__", "__builtins__"}
+    finally:
+        sys.modules.pop(cli.MODULE_NAME, None)
+
+
+def test_the_block_on_an_older_python_says_why_and_loads_nothing(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "version_info", (3, 9, 18))
+    run_block(cli.rc_block(cli.plugin_path()))
+    assert "needs Python 3.10" in capsys.readouterr().out
+    assert cli.MODULE_NAME not in sys.modules
+
+
+def test_a_plugin_that_fails_to_load_prints_why_and_lets_the_rc_file_go_on(tmp_path, capsys):
+    namespace = run_block(cli.rc_block(tmp_path / "missing.py") + "after = True\n")
+    captured = capsys.readouterr()
+    assert "failed to load" in captured.out
+    assert "Traceback" in captured.err
+    assert namespace["after"] is True
+    assert cli.MODULE_NAME not in sys.modules
+
+
+def test_sessions_prints_each_live_session(plugin_session, capsys):
+    assert cli.main(["sessions"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(plugin_session.name + " (started ")
+
+
+def test_sessions_with_none_running_says_how_to_start_one(state_dir, capsys):
+    assert cli.main(["sessions"]) == 0
+    assert capsys.readouterr().out.strip() == NO_SESSIONS
+
+
+def test_no_command_and_serve_both_run_the_server(monkeypatch):
+    ran = []
+
+    class Server:
+        def run(self):
+            ran.append(True)
+
+    monkeypatch.setattr(cli, "build_server", Server)
+    assert cli.main([]) == 0
+    assert cli.main(["serve"]) == 0
+    assert ran == [True, True]
+
+
+def test_the_installed_command_serves_mcp_over_stdio(plugin_session, state_dir):
+    command = Path(sys.executable).with_name("pymol-hyperpowers")
+    assert command.is_file(), "the console script is missing; run uv sync"
+    params = StdioServerParameters(command=str(command), env={plugin.STATE_DIR_ENV: str(state_dir)})
+
+    async def talk():
+        async with Client(params) as client:
+            tools = (await client.list_tools()).tools
+            return {tool.name for tool in tools}, await client.call_tool("list_sessions", {})
+
+    names, result = anyio.run(talk)
+    assert len(names) == 31
+    assert not result.is_error
+    [listed] = result.structured_content["result"]
+    assert listed["name"] == plugin_session.name
