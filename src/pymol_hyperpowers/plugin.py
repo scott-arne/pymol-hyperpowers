@@ -16,12 +16,19 @@ never starts a listener; see the autostart block at the end of the file.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import itertools
 import json
 import math
 import os
+import random
 import socket
 import struct
-from typing import Any
+import uuid
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from typing import Any, NamedTuple
 
 # ── Versions and wire format ────────────────────────────────────────────────
 
@@ -205,3 +212,290 @@ def error_response(error_type: str, message: str, traceback_text: str = "", stdo
         "error": {"type": error_type, "message": message, "traceback": traceback_text},
         "stdout": stdout,
     }
+
+
+# ── Session registry ────────────────────────────────────────────────────────
+# Every change to the sessions directory holds an exclusive flock on sessions/.lock, and
+# every removal re-reads its target under that lock: without it, a claim could land between
+# a reader's check and its unlink. Reading takes no lock, because a record appears complete,
+# created by hard link. The MCP server imports these functions too.
+
+STATE_DIR_ENV = "PYMOL_HP_STATE_DIR"
+LOCK_NAME = ".lock"
+CLAIM_PREFIX = ".claim-"
+CLAIM_SUFFIX = ".tmp"
+TEMP_CLAIM_MAX_AGE_S = 60.0
+
+# The fields a record must hold, with their JSON types; anything less is unparsable.
+RECORD_FIELDS: dict[str, type] = {
+    "name": str,
+    "session_id": str,
+    "token": str,
+    "host": str,
+    "port": int,
+    "pid": int,
+    "started_at": str,
+    "protocol": int,
+}
+
+# Mostly crystallographers, structural biologists and chemists. Unique ignoring case,
+# because use_session matches names case-insensitively.
+SCIENTIST_NAMES: tuple[str, ...] = (
+    "Franklin", "Pauling", "Perutz", "Hodgkin", "Lonsdale", "Yonath", "Ramachandran", "Kendrew",
+    "Bragg", "Laue", "Crick", "Wilkins", "Klug", "Henderson", "Dubochet", "Kornberg",
+    "Steitz", "Ramakrishnan", "Huber", "Deisenhofer", "Kabsch", "Rossmann", "Richardson", "Levitt",
+    "Karplus", "Warshel", "Anfinsen", "Sanger", "Corey", "Branson", "Bernal", "Astbury",
+    "Phillips", "Fersht", "Hendrickson", "Lipscomb", "Hauptman", "Karle", "Ewald", "Patterson",
+    "Harker", "Sayre", "Debye", "Scherrer", "Bijvoet", "Hoppe", "Brunger", "Terwilliger",
+    "Emsley", "Cowtan", "Sheldrick", "Wlodawer", "Moult", "Jumper", "Lehn", "Pedersen",
+    "Sharpless", "Bertozzi", "Meldal", "Curie", "Woodward", "Fukui", "Mulliken", "Langmuir",
+    "Hinshelwood", "Polanyi", "Eyring", "Onsager", "Kohn", "Pople", "Zewail", "Mullis",
+    "Doudna", "Charpentier", "Ochoa", "Chargaff", "Avery", "Hershey", "Meselson", "Nirenberg",
+    "Khorana", "Holley", "Brenner", "Monod", "Boyer", "Skou", "Agre", "MacKinnon",
+    "Lefkowitz", "Kobilka", "Stoddart", "Feringa", "Sauvage", "Betzig", "Moerner", "Shechtman",
+    "Shimomura", "Tsien", "Grubbs", "Wuthrich",
+)  # fmt: skip
+
+
+def state_dir() -> Path:
+    """The parent of ``sessions/``.
+
+    :returns: ``$PYMOL_HP_STATE_DIR``, else ``$XDG_STATE_HOME/pymol-hyperpowers``, else
+        ``~/.local/state/pymol-hyperpowers``.
+    """
+    override = os.environ.get(STATE_DIR_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "pymol-hyperpowers"
+
+
+def sessions_dir() -> Path:
+    """The registry directory, ``state_dir() / "sessions"``."""
+    return state_dir() / "sessions"
+
+
+def ensure_sessions_dir(directory: Path) -> None:
+    """Create ``directory`` and its parents, and make it private (mode 0700).
+
+    :raises OSError: When it cannot be created.
+    """
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.chmod(0o700)
+
+
+@contextlib.contextmanager
+def registry_lock(directory: Path) -> Iterator[None]:
+    """Hold the exclusive registry lock. The operating system releases it if the holder dies.
+
+    Separate ``open`` calls get separate locks, so this also excludes other threads.
+    """
+    fd = os.open(directory / LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing the descriptor releases the lock
+
+
+class FileSnapshot(NamedTuple):
+    """What identifies one version of a file that has no session ID to check."""
+
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+
+
+class RegistryEntry(NamedTuple):
+    """One ``*.json`` file in the registry as it was read."""
+
+    path: Path
+    snapshot: FileSnapshot
+    record: dict[str, Any] | None  # None when the file is unreadable or unparsable
+
+
+def _snapshot(st: os.stat_result) -> FileSnapshot:
+    return FileSnapshot(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def parse_record(data: bytes) -> dict[str, Any] | None:
+    """Parse a session record.
+
+    :returns: The record, or None when it is not UTF-8 JSON or lacks a field in ``RECORD_FIELDS``.
+    """
+    try:
+        record = json.loads(data.decode("utf-8"))
+    except ValueError:  # UnicodeDecodeError and JSONDecodeError are both ValueErrors
+        return None
+    if not isinstance(record, dict):
+        return None
+    for key, kind in RECORD_FIELDS.items():
+        value = record.get(key)
+        if not isinstance(value, kind) or isinstance(value, bool):
+            return None
+    return record
+
+
+def read_entry(path: Path) -> RegistryEntry | None:
+    """Read one registry file; its snapshot and contents come from the same open file.
+
+    :returns: The entry, or None when the file does not exist.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        # Unreadable: still an entry, judged stale and removed by its snapshot.
+        try:
+            return RegistryEntry(path, _snapshot(path.stat()), None)
+        except OSError:
+            return None
+    try:
+        st = os.fstat(fd)
+        chunks = []
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return RegistryEntry(path, _snapshot(st), parse_record(b"".join(chunks)))
+
+
+def record_path(directory: Path, name: str) -> Path:
+    """The file that holds the session named ``name``."""
+    return directory / f"{name}.json"
+
+
+def remove_if_owned_locked(path: Path, *, session_id: str | None = None, snapshot: FileSnapshot | None = None) -> bool:
+    """Remove ``path`` only if it is still the file the caller means. The caller holds the registry lock.
+
+    :param session_id: For a parsable record: remove only if it holds this session ID.
+    :param snapshot: For an unparsable file: remove only if it still has this snapshot.
+    :returns: True if the file was removed.
+    :raises ValueError: Unless exactly one of ``session_id`` and ``snapshot`` is given.
+    """
+    if (session_id is None) == (snapshot is None):
+        raise ValueError("pass exactly one of session_id and snapshot")
+    entry = read_entry(path)
+    if entry is None:
+        return False
+    if session_id is not None:
+        owned = entry.record is not None and entry.record["session_id"] == session_id
+    else:
+        owned = entry.snapshot == snapshot
+    if not owned:
+        return False
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def try_claim_locked(directory: Path, name: str, record: dict[str, Any]) -> bool:
+    """Claim ``name`` by hard-linking a complete record into place. The caller holds the registry lock.
+
+    :param record: The session record; its ``name`` field is set to ``name``.
+    :returns: True if the name was free and now holds this record; False if a file already holds it.
+    :raises OSError: When the directory cannot be written or does not support hard links.
+    """
+    data = (json.dumps({**record, "name": name}, indent=2) + "\n").encode("utf-8")
+    temp = directory / f"{CLAIM_PREFIX}{uuid.uuid4().hex}{CLAIM_SUFFIX}"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        record_path(directory, name).hardlink_to(temp)
+    except FileExistsError:
+        return False
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            temp.unlink()
+    return True
+
+
+def candidate_names(names: Sequence[str], rng: random.Random) -> Iterator[str]:
+    """Yield ``names`` in random order, then ``Name-2``, ``Name-3`` and so on, without end."""
+    order = list(names)
+    rng.shuffle(order)
+    yield from order
+    for suffix in itertools.count(2):
+        for name in order:
+            yield f"{name}-{suffix}"
+
+
+def claim_name(
+    directory: Path,
+    record: dict[str, Any],
+    names: Sequence[str] = SCIENTIST_NAMES,
+    rng: random.Random | None = None,
+) -> str:
+    """Claim the first free candidate name for ``record``.
+
+    :param directory: The sessions directory; created if missing.
+    :param record: The session record without its name.
+    :param names: Base names to draw from.
+    :param rng: Shuffles the names; defaults to ``random.SystemRandom()``.
+    :returns: The claimed name.
+    :raises ValueError: When ``names`` is empty.
+    :raises OSError: When the directory cannot be created or written.
+    """
+    if not names:
+        raise ValueError("names must not be empty")
+    ensure_sessions_dir(directory)
+    chooser = rng if rng is not None else random.SystemRandom()
+    with registry_lock(directory):
+        for name in candidate_names(names, chooser):
+            if try_claim_locked(directory, name, record):
+                return name
+    raise RuntimeError("candidate_names ended")  # it yields without end
+
+
+def remove_own_record(directory: Path, name: str, session_id: str) -> bool:
+    """Remove this session's record, leaving a file another session now owns in place.
+
+    :returns: True if a file was removed.
+    """
+    if not directory.is_dir():
+        return False
+    with registry_lock(directory):
+        return remove_if_owned_locked(record_path(directory, name), session_id=session_id)
+
+
+def check_own_record(directory: Path, name: str, session_id: str) -> str:
+    """Report whether ``name``'s file still belongs to this session.
+
+    :returns: ``"ok"``, ``"missing"`` (no file), or ``"taken"`` (another record, or unparsable).
+    """
+    entry = read_entry(record_path(directory, name))
+    if entry is None:
+        return "missing"
+    if entry.record is not None and entry.record["session_id"] == session_id:
+        return "ok"
+    return "taken"
+
+
+def is_claim_file(path: Path) -> bool:
+    """True for a claim's temporary file, ``.claim-<hex>.tmp``."""
+    return path.name.startswith(CLAIM_PREFIX) and path.name.endswith(CLAIM_SUFFIX)
+
+
+def remove_old_claim_locked(path: Path, now: float, max_age: float = TEMP_CLAIM_MAX_AGE_S) -> bool:
+    """Remove a claim's temporary file left behind by a crash. The caller holds the registry lock.
+
+    :param now: The current time, as ``time.time()``.
+    :returns: True if the file was older than ``max_age`` seconds and was removed.
+    """
+    try:
+        age = now - path.stat().st_mtime
+    except FileNotFoundError:
+        return False
+    if age <= max_age:
+        return False
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
