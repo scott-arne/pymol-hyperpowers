@@ -6593,6 +6593,23 @@ def test_use_session_during_a_call_leaves_that_calls_address_alone():
     selection.use("Pauling")
     assert in_flight.name == "Franklin"
     assert selection.resolve().name == "Pauling"
+
+
+def test_use_session_while_a_call_lists_sessions_leaves_that_calls_session_alone():
+    franklin, pauling = live("Franklin"), live("Pauling")
+    listings = []
+
+    def lister():
+        listings.append(1)
+        if len(listings) == 1:
+            # The call's listing sees only Franklin; meanwhile another call selects Pauling, just started.
+            selection.use("Pauling")
+            return [franklin]
+        return [pauling, franklin]
+
+    selection = Selection(lister)
+    assert selection.resolve() == franklin.address
+    assert selection.selected == pauling.address
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -6699,7 +6716,10 @@ class Selection:
         return session
 
     def resolve(self) -> SessionAddress:
-        """The session a tool call works with: the selection, else the only live session, which becomes the selection.
+        """The session a tool call works with: the selection, else the only live session.
+
+        The only live session becomes the selection unless another call selected one while this
+        call was listing; this call still uses the session it listed.
 
         :raises SelectionError: With no live session, one incompatible session, or several and none selected.
         """
@@ -6717,7 +6737,7 @@ class Selection:
         with self._lock:
             if self._selected is None:
                 self._selected = only.address
-            return self._selected
+        return only.address
 
     def lost(self, address: SessionAddress, detail: str) -> str:
         """Clear the selection if it still points at ``address``.
@@ -6734,7 +6754,7 @@ class Selection:
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `uv run pytest tests/unit/test_selection.py -v`
-Expected: 12 passed.
+Expected: 13 passed.
 
 - [ ] **Step 5: Run the whole suite, lint, format and type-check**
 
