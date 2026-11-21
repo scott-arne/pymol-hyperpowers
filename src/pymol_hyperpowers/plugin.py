@@ -1042,3 +1042,287 @@ def call_soon_on_main(func: Callable[[], Any]) -> bool:
     except Exception:
         return False
     return True
+
+
+# ── do: PyMOL's command language on the main thread ─────────────────────────
+# Adapted from MCPymol's _do_prefix, _literal_command, _failure_message, _new_parser and
+# _run_lines, changed to stop at the first line PyMOL rejects: the agent cannot tell which
+# later lines depended on the failed one.
+
+# "<Module>-Error:", "<Module>-Warning:", " Error:", " Warning:"; not Python's "NameError:".
+PROBLEM_LINE_RE = re.compile(r"^\s*(?:[A-Za-z][\w.]*-)?(?:Error|Warning)s?\b")
+# A selector error is followed by the offending expression and a caret.
+CARET_LINE_RE = re.compile(r"<--\s*$")
+MAX_LISTED = 20
+MAX_QUOTED_LINE = 300
+# Position of the parsing type in a cmd.keyword entry; LITERAL and above take the line whole.
+KEYWORD_PARSE_TYPE = 4
+
+
+def problem_lines(text: str) -> list[str]:
+    """The warning and error lines in ``text``, each with a following caret line folded in."""
+    found = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if PROBLEM_LINE_RE.match(line):
+            message = line.strip()
+            if i + 1 < len(lines) and CARET_LINE_RE.search(lines[i + 1]):
+                message += " " + lines[i + 1].strip()
+            found.append(message)
+    return found
+
+
+def listed(problems: list[str]) -> list[str]:
+    """``problems`` without repeats: at most ``MAX_LISTED`` of them, plus a count of the rest."""
+    unique = list(dict.fromkeys(problems))
+    if len(unique) <= MAX_LISTED:
+        return unique
+    return [*unique[:MAX_LISTED], f"... and {len(unique) - MAX_LISTED} more"]
+
+
+def quoted(line: str) -> str:
+    """A command line as an error message quotes it: whole unless longer than ``MAX_QUOTED_LINE``."""
+    if len(line) <= MAX_QUOTED_LINE:
+        return line
+    return f"{line[:MAX_QUOTED_LINE]}... [{len(line) - MAX_QUOTED_LINE} more characters]"
+
+
+def do_prefix(raw: str) -> tuple[str, str | None, bool]:
+    """Read a line as PyMOL's C ``CmdDo`` does.
+
+    ``_ cmd`` runs unechoed but logged; ``_x`` and ``cmd._x`` are internal, neither echoed nor
+    logged; a pasted ``PyMOL>`` prompt is stripped before parsing.
+
+    :returns: The line to parse, the text to echo (None for no echo), and whether to log it.
+    """
+    if raw.startswith("_"):
+        if raw[1:2] == " ":
+            return raw[2:], None, True
+        return raw, None, False
+    if raw.startswith("cmd._"):
+        return raw, None, False
+    line = raw
+    if line.startswith("PyMOL>"):
+        line = line[7:] if line[6:7] == " " else line[6:]
+    return line, raw, True
+
+
+def literal_command(line: str) -> str | None:
+    """The command name if ``line`` starts with one that takes the rest of the line literally
+    (alter, iterate, label, ...), so a ``;`` does not split it; otherwise None."""
+    word = line.strip().split(" ", 1)[0].split(",", 1)[0]
+    try:
+        from pymol import parsing
+
+        name = word
+        if name not in cmd.keyword:
+            expanded = cmd.kwhash.interpret(name)
+            if isinstance(expanded, str):
+                name = expanded
+        entry = cmd.keyword.get(name)
+        literal = bool(entry) and len(entry) > KEYWORD_PARSE_TYPE and entry[KEYWORD_PARSE_TYPE] >= parsing.LITERAL
+    except Exception:
+        return None
+    return name if literal else None
+
+
+def original_error(exc: BaseException) -> str:
+    """The error worth reporting when the parser itself raised: the root of the context chain.
+
+    parse() catches what a command raises, so what escapes it is its own error printer failing;
+    the error it was printing sits at the root of the chain.
+    """
+    seen = set()
+    while exc.__context__ is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        exc = exc.__context__
+    return f"{type(exc).__name__}: {exc}"
+
+
+def failure_message(text: str) -> str:
+    """PyMOL's account of a rejected line: what it printed, minus echoes; for a traceback,
+    only the last frame and the exception."""
+    lines = [line for line in text.splitlines() if line.strip() and not line.startswith("PyMOL>")]
+    if any(line.startswith("Traceback (most recent call last)") for line in lines):
+        frames = [i for i, line in enumerate(lines) if line.startswith("  File ")]
+        if frames:
+            lines = lines[frames[-1] :]
+            lines[0] = lines[0].strip()
+    return truncate("\n".join(lines))
+
+
+def new_parser() -> Any:
+    """A private command parser for one request, never the console's ``cmd._parser``.
+
+    The console parser's state (an open python block, a trailing-backslash continuation) is
+    shared with whatever the user types, so a request that left one open would swallow the
+    user's next command.
+    """
+    from pymol.parser import Parser
+
+    pymol_module = cmd._pymol
+    script = getattr(pymol_module, "__script__", None)
+    parser = Parser(cmd)
+    if script is not None:
+        # Parser() resets this; a script the main thread is in the middle of still owns it.
+        pymol_module.__script__ = script
+    return parser
+
+
+def run_lines(lines: list[str]) -> dict[str, Any]:
+    """Parse ``lines`` one at a time on the main thread, stopping at the first rejected line.
+
+    Does with each line what C ``CmdDo`` does (echo, log, parse) but keeps the parser's verdict
+    (1 ran, 0 rejected) and what the line printed.
+
+    :returns: ``{"output", "warnings", "failure"}``; ``failure`` is None when every line ran.
+    """
+    parser = new_parser()
+    outputs: list[str] = []
+    warnings: list[str] = []
+    failure: dict[str, Any] | None = None
+    block_start: int | None = None  # the line that opened a python/skip block still open
+    continued_from: int | None = None  # the line a trailing-backslash continuation began on
+    defer: int | None = None
+    if len(lines) > 1:
+        # As cmd.do does: no redraws between the lines of one request.
+        defer = cmd.get_setting_int("defer_updates")
+        cmd.set("defer_updates", 1)
+    try:
+        for number, raw in enumerate(lines, 1):
+            line, echo, logged = do_prefix(raw)
+            if echo is not None:
+                print("PyMOL>" + echo)
+            if logged and line.strip().split(" ", 1)[0].lower() != "quit":
+                with contextlib.suppress(Exception):
+                    cmd.log(line + "\n")
+            raised: Exception | None = None
+            with OutputCapture() as captured:
+                try:
+                    status = parser.parse(line, 0)
+                except Exception as e:
+                    status, raised = 0, e
+                    print("Error: " + original_error(e))
+            text = captured.text
+            outputs.append(text)
+            top = getattr(parser, "layer", {}).get(1)
+            if getattr(top, "embed_sentinel", None) is None:
+                block_start = None
+            elif block_start is None:
+                block_start = number
+            if not getattr(top, "cont", ""):
+                continued_from = None
+            elif continued_from is None:
+                continued_from = number
+            if status == 0:
+                message = original_error(raised) if raised is not None else failure_message(text)
+                literal = literal_command(line)
+                if literal and ";" in line:
+                    message += (
+                        f"\nNote: {literal} takes the rest of the line literally, so ';' does not start "
+                        "a new command there. Put each command on its own line."
+                    )
+                failure = {
+                    "kind": "rejected",
+                    "line": number,
+                    "command": raw,
+                    "message": message or "PyMOL gave no reason.",
+                }
+                break
+            warnings.extend(problem_lines(text))
+    finally:
+        if defer is not None:
+            cmd.set("defer_updates", defer)
+    if failure is None and block_start is not None:
+        sentinel = getattr(getattr(parser, "layer", {}).get(1), "embed_sentinel", None)
+        failure = {
+            "kind": "unclosed",
+            "line": block_start,
+            "command": lines[block_start - 1],
+            "message": f"This opens a block that is never closed (PyMOL is still waiting for '{sentinel}'), "
+            "so nothing from this line on was run.",
+        }
+    elif failure is None and continued_from is not None:
+        failure = {
+            "kind": "unclosed",
+            "line": continued_from,
+            "command": lines[continued_from - 1],
+            "message": "The text ends in a '\\' continuation with nothing after it, so this command was never run.",
+        }
+    return {"output": "".join(outputs), "warnings": warnings, "failure": failure}
+
+
+def do_failure_text(failure: dict[str, Any], total: int) -> str:
+    """The ``PyMOLCommandError`` message for a request of ``total`` lines."""
+    where = f"line {failure['line']} of {total}" if total > 1 else "the command"
+    verb = "rejected" if failure["kind"] == "rejected" else "never ran"
+    text = f"PyMOL {verb} {where}: {quoted(failure['command'])}\n{failure['message']}"
+    later = total - failure["line"]
+    if failure["kind"] == "rejected" and later > 0:
+        text += f"\nThe {later} line(s) after it were not run."
+    return text
+
+
+def handle_do(request: dict[str, Any]) -> dict[str, Any]:
+    """Run PyMOL command-language text: ``{"commands"}``.
+
+    :returns: An ok response with ``{"output", "warnings"}``, or ``PyMOLCommandError`` naming
+        the first rejected line, with the output so far as ``stdout``.
+    """
+    commands = request.get("commands")
+    if not isinstance(commands, str):
+        return error_response("BadRequest", "commands must be a string")
+    lines = [line for line in commands.splitlines() if line.strip()]
+    if not lines:
+        return ok_response({"output": "", "warnings": []})
+    try:
+        report = on_main_thread(lambda: run_lines(lines))
+    except MainThreadTimeoutError as e:
+        return error_response("MainThreadTimeout", str(e))
+    output = truncate(report["output"])
+    failure = report["failure"]
+    if failure is None:
+        return ok_response({"output": output, "warnings": listed(report["warnings"])})
+    return error_response("PyMOLCommandError", do_failure_text(failure, len(lines)), stdout=output)
+
+
+# ── exec: Python on the main thread ─────────────────────────────────────────
+
+
+def run_exec(code: str, return_expr: str | None) -> dict[str, Any]:
+    """Execute ``code`` with ``cmd``, ``pymol`` and (if importable) ``np`` in its globals.
+
+    Runs on the main thread. Unsandboxed by design; the session token is the only guard.
+
+    :returns: An ok response with the serialised value of ``return_expr`` (None without one),
+        or an error response with the traceback; both carry the captured output.
+    """
+    namespace: dict[str, Any] = {"__name__": "__pymol_hp_run__", "cmd": cmd, "pymol": sys.modules.get("pymol")}
+    numpy = _maybe_numpy()
+    if numpy is not None:
+        namespace["np"] = numpy
+    with OutputCapture() as captured:
+        try:
+            exec(compile(code, "<run>", "exec"), namespace)
+            value = eval(return_expr, namespace) if return_expr else None
+        except Exception as e:
+            response = error_response(type(e).__name__, str(e), traceback.format_exc())
+        else:
+            response = ok_response(serialize(value))
+    response["stdout"] = truncate(captured.text)
+    return response
+
+
+def handle_exec(request: dict[str, Any]) -> dict[str, Any]:
+    """Execute Python inside PyMOL: ``{"code", "return_expr"}``."""
+    code = request.get("code")
+    return_expr = request.get("return_expr")
+    if not isinstance(code, str):
+        return error_response("BadRequest", "code must be a string")
+    if return_expr is not None and not isinstance(return_expr, str):
+        return error_response("BadRequest", "return_expr must be a string or null")
+    try:
+        result: dict[str, Any] = on_main_thread(lambda: run_exec(code, return_expr or None))
+    except MainThreadTimeoutError as e:
+        return error_response("MainThreadTimeout", str(e))
+    return result
