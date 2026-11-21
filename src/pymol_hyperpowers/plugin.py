@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hmac
 import io
 import itertools
 import json
@@ -1551,3 +1552,304 @@ class AppNapGuard:
         self.enabled = False
         self._token = None
         print(f"pymol-hyperpowers: App Nap guard off; {what} failed ({type(exc).__name__}: {exc}).")
+
+
+# ── Execution lock and scoped interrupt ─────────────────────────────────────
+
+
+class ExecutionTracker:
+    """The plugin-wide execution lock, with the IDs of the request that holds it and those waiting.
+
+    ``call``, ``iterate``, ``do`` and ``exec`` run one at a time through ``run``. Knowing which
+    request runs and which wait lets ``interrupt`` stop only the request it names, so a timeout
+    in one conversation cannot stop another conversation's work. PyMOL serialises ``cmd`` calls
+    through its API lock anyway, so this lock adds no waiting PyMOL would not impose.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._running: str | None = None
+        self._interrupted = False
+        self._waiting: dict[str, bool] = {}  # request ID -> cancelled
+        self._closed = False
+
+    @property
+    def running(self) -> str | None:
+        """The ID of the request holding the lock, or None."""
+        return self._running
+
+    def is_waiting(self, request_id: str) -> bool:
+        """True while ``request_id`` waits for the lock."""
+        with self._cond:
+            return request_id in self._waiting
+
+    def run(self, request_id: str, func: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        """Run ``func`` once the lock is free.
+
+        :returns: ``func``'s response; a ``Cancelled`` error response, without running ``func``,
+            as soon as the request is cancelled while it waits (by ``interrupt`` or ``close``);
+            or ``BadRequest`` when ``request_id`` is already running or waiting.
+        """
+        with self._cond:
+            if request_id == self._running or request_id in self._waiting:
+                return error_response("BadRequest", f"request_id {request_id!r} is already in use")
+            self._waiting[request_id] = False
+            while self._running is not None and not self._waiting[request_id] and not self._closed:
+                self._cond.wait()
+            cancelled = self._waiting.pop(request_id) or self._closed
+            if cancelled:
+                return error_response("Cancelled", "The request was cancelled before it started; nothing was run.")
+            self._running = request_id
+            self._interrupted = False
+        try:
+            return func()
+        finally:
+            with self._cond:
+                if self._interrupted:
+                    clear_pymol_interrupt()
+                self._running = None
+                self._interrupted = False
+                self._cond.notify_all()
+
+    def interrupt(self, target_request_id: str) -> dict[str, bool]:
+        """Interrupt ``target_request_id`` if it runs, cancel it if it waits, otherwise do nothing.
+
+        :returns: ``{"interrupted": bool, "cancelled": bool}``.
+        """
+        with self._cond:
+            if target_request_id == self._running:
+                self._interrupted = True
+                cmd.interrupt()
+                return {"interrupted": True, "cancelled": False}
+            if target_request_id in self._waiting:
+                self._waiting[target_request_id] = True
+                self._cond.notify_all()
+                return {"interrupted": False, "cancelled": True}
+        return {"interrupted": False, "cancelled": False}
+
+    def close(self) -> None:
+        """Cancel every waiting request and refuse new ones. A running request finishes."""
+        with self._cond:
+            self._closed = True
+            for request_id in self._waiting:
+                self._waiting[request_id] = True
+            self._cond.notify_all()
+
+
+def clear_pymol_interrupt() -> None:
+    """Clear PyMOL's interrupt flag.
+
+    In PyMOL 3.1.9 the flag stays set after ``cmd.interrupt()``, and every later ray trace
+    writes a blank image until it is cleared.
+    """
+    with contextlib.suppress(Exception):
+        cmd._cmd.interrupt(cmd._COb, 0)
+
+
+# ── Listener and dispatch ───────────────────────────────────────────────────
+# Adapted from agentic-pymol's SocketServer and dispatch: one thread accepts, and each
+# connection gets its own thread that reads a request, answers it, and reads the next.
+
+LISTEN_HOST = "127.0.0.1"
+ACCEPT_POLL_S = 0.5
+HELLO_LOCK_TIMEOUT_S = 0.5
+
+
+def op_handler(op: object) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
+    """The handler for an op that takes the execution lock, or None for any other op."""
+    handlers: dict[object, Callable[[dict[str, Any]], dict[str, Any]]] = {
+        "call": handle_call,
+        "iterate": handle_iterate,
+        "do": handle_do,
+        "exec": handle_exec,
+    }
+    return handlers.get(op)
+
+
+def run_handler(handler: Callable[[dict[str, Any]], dict[str, Any]], request: dict[str, Any]) -> dict[str, Any]:
+    """Run ``handler``; an exception it lets escape becomes an error response, so the connection survives."""
+    try:
+        return handler(request)
+    except Exception as e:
+        return error_response(type(e).__name__, str(e), traceback.format_exc())
+
+
+class Listener:
+    """The session's loopback listener.
+
+    It binds when created, so its port can go into the session record before it serves;
+    ``start`` begins serving and ``stop`` revokes all access.
+    """
+
+    def __init__(self, guard: AppNapGuard | None = None) -> None:
+        self.tracker = ExecutionTracker()
+        self.guard = guard if guard is not None else AppNapGuard()
+        self.record: dict[str, Any] = {}
+        self.stopped = False
+        self._token: str | None = None
+        self._lock = threading.Lock()
+        self._connections: set[socket.socket] = set()
+        self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self._server.bind((LISTEN_HOST, 0))
+            self._server.listen(16)
+            self._server.settimeout(ACCEPT_POLL_S)
+        except OSError:
+            self._server.close()
+            raise
+        self.port: int = self._server.getsockname()[1]
+
+    def start(self, token: str, record: dict[str, Any]) -> None:
+        """Serve requests that carry ``token``.
+
+        :param record: The session record; ``hello`` reads identity from it, and sees a new
+            name when the session is renamed, because it is the same dict.
+        """
+        self._token = token
+        self.record = record
+        threading.Thread(target=self._accept_loop, daemon=True, name="pymol-hp-accept").start()
+
+    def connection_count(self) -> int:
+        """The number of connected clients."""
+        with self._lock:
+            return len(self._connections)
+
+    def stop(self) -> None:
+        """Revoke all access, in the spec's order.
+
+        Every further request gets ``SessionStopped``; waiting requests are cancelled; the
+        listening socket and every connection close; the token is discarded. A running request
+        finishes, and its response is dropped with its connection.
+        """
+        with self._lock:
+            self.stopped = True
+            connections = list(self._connections)
+        self.tracker.close()
+        with contextlib.suppress(OSError):
+            self._server.close()
+        for conn in connections:
+            # Shutdown wakes the connection's thread from recv; that thread closes the socket.
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+        self._token = None
+        self.guard.release()
+
+    def _accept_loop(self) -> None:
+        while not self.stopped:
+            try:
+                conn, _ = self._server.accept()
+            except TimeoutError:
+                self.guard.tick()
+                continue
+            except OSError:
+                if self.stopped:
+                    return
+                time.sleep(ACCEPT_POLL_S)  # out of file descriptors, say; do not spin
+                continue
+            with self._lock:
+                if self.stopped:
+                    conn.close()
+                    return
+                self._connections.add(conn)
+            conn.settimeout(None)
+            threading.Thread(target=self._serve, args=(conn,), daemon=True, name="pymol-hp-connection").start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        try:
+            while not self.stopped:
+                try:
+                    request = recv_frame(conn)
+                except FrameTooLargeError as e:
+                    # Its body was not read, so nothing after it on this connection can be framed.
+                    self._send(conn, error_response("RequestTooLarge", f"{e}; send less in one request."))
+                    return
+                except PeerClosedError:
+                    return
+                except ValueError as e:
+                    self._send(conn, error_response("BadRequest", f"the request is not a JSON object: {e}"))
+                    continue
+                self._send(conn, self.dispatch(request))
+        except OSError:
+            pass  # the client went away, or stop() shut the connection
+        finally:
+            with self._lock:
+                self._connections.discard(conn)
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def _send(self, conn: socket.socket, response: dict[str, Any]) -> None:
+        request_id = response.get("request_id")
+        try:
+            frame = encode_frame(response)
+        except FrameTooLargeError as e:
+            error = error_response("ResponseTooLarge", f"{e}; ask for less, such as a narrower selection.")
+            frame = encode_frame({**error, "request_id": request_id})
+        except (TypeError, ValueError) as e:
+            error = error_response("InternalError", f"the response could not be encoded as JSON: {e}")
+            frame = encode_frame({**error, "request_id": request_id})
+        conn.sendall(frame)
+
+    def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Answer one request. The response echoes its ``request_id``, or carries None without one."""
+        raw_id = request.get("request_id")
+        request_id = raw_id if isinstance(raw_id, str) and raw_id else None
+        try:
+            response = self._answer(request, request_id)
+        except Exception as e:
+            response = error_response("InternalError", f"{type(e).__name__}: {e}", traceback.format_exc())
+        response["request_id"] = request_id
+        return response
+
+    def _answer(self, request: dict[str, Any], request_id: str | None) -> dict[str, Any]:
+        if self.stopped:
+            return error_response("SessionStopped", "This PyMOL session was stopped with mcp_stop; nothing was run.")
+        token = self._token
+        presented = request.get("token")
+        if (
+            token is None
+            or not isinstance(presented, str)
+            or not hmac.compare_digest(presented.encode("utf-8"), token.encode("utf-8"))
+        ):
+            return error_response("Unauthorized", "missing or invalid session token")
+        op = request.get("op")
+        if op == "hello":
+            return ok_response(self.hello())
+        if request_id is None:
+            return error_response("BadRequest", "request_id must be a non-empty string")
+        if op == "interrupt":
+            target = request.get("target_request_id")
+            if not isinstance(target, str):
+                return error_response("BadRequest", "target_request_id must be a string")
+            return ok_response(self.tracker.interrupt(target))
+        handler = op_handler(op)
+        if handler is None:
+            return error_response("BadRequest", f"unknown op: {op!r}")
+        self.guard.begin()
+        try:
+            return self.tracker.run(request_id, lambda: run_handler(handler, request))
+        finally:
+            self.guard.end()
+
+    def hello(self) -> dict[str, Any]:
+        """Identity from the record without touching PyMOL, then the object names if PyMOL's
+        API lock frees up within ``HELLO_LOCK_TIMEOUT_S``; otherwise ``busy``."""
+        objects: list[str] | None = None
+        lock = getattr(cmd, "lock_api", None)
+        if lock is not None and lock.acquire(timeout=HELLO_LOCK_TIMEOUT_S):
+            try:
+                objects = [str(name) for name in cmd.get_names("objects") or []]
+            except Exception:
+                objects = None
+            finally:
+                lock.release()
+        record = self.record
+        return {
+            "session_id": record.get("session_id"),
+            "name": record.get("name"),
+            "protocol": PROTOCOL_VERSION,
+            "plugin_version": PLUGIN_VERSION,
+            "pymol_version": record.get("pymol_version"),
+            "started_at": record.get("started_at"),
+            "objects": objects,
+            "busy": objects is None,
+        }
