@@ -220,6 +220,38 @@ REGISTRY_UNDER_310 = (
 )
 
 
+def test_a_directory_named_like_a_record_is_an_unparsable_entry_that_is_not_removed(tmp_path):
+    directory = tmp_path / "sessions"
+    plugin.ensure_sessions_dir(directory)
+    path = directory / "Broken.json"
+    path.mkdir()
+    entry = plugin.read_entry(path)
+    assert entry is not None
+    assert entry.record is None
+    assert entry.snapshot is not None
+    with plugin.registry_lock(directory):
+        assert not plugin.remove_if_owned_locked(path, snapshot=entry.snapshot)
+    assert path.exists()
+
+
+def test_a_read_error_makes_an_unparsable_entry(tmp_path, monkeypatch):
+    directory = tmp_path / "sessions"
+    plugin.ensure_sessions_dir(directory)
+    path = directory / "Broken.json"
+    path.write_text('{"valid": "json"}')
+
+    # Monkeypatch os.read to raise OSError
+    def raising_read(*args, **kwargs):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(plugin.os, "read", raising_read)
+
+    entry = plugin.read_entry(path)
+    assert entry is not None
+    assert entry.record is None
+    assert entry.snapshot is not None
+
+
 def test_registry_runs_under_python_310(tmp_path):
     result = subprocess.run(
         [python310(), "-I", "-c", REGISTRY_UNDER_310, str(PLUGIN_PATH), str(tmp_path / "sessions")],

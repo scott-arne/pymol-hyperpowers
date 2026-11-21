@@ -24,6 +24,7 @@ import math
 import os
 import random
 import socket
+import stat
 import struct
 import uuid
 from collections.abc import Iterator, Sequence
@@ -355,9 +356,21 @@ def read_entry(path: Path) -> RegistryEntry | None:
             return None
     try:
         st = os.fstat(fd)
+    except OSError:
+        # Cannot stat the open file: treat as nonexistent.
+        os.close(fd)
+        return None
+    # Non-regular files are unreadable and therefore unparsable.
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        return RegistryEntry(path, _snapshot(st), None)
+    try:
         chunks = []
         while chunk := os.read(fd, 65536):
             chunks.append(chunk)
+    except OSError:
+        # Read errors make the entry unparsable but stale (by its snapshot).
+        return RegistryEntry(path, _snapshot(st), None)
     finally:
         os.close(fd)
     return RegistryEntry(path, _snapshot(st), parse_record(b"".join(chunks)))
@@ -373,7 +386,7 @@ def remove_if_owned_locked(path: Path, *, session_id: str | None = None, snapsho
 
     :param session_id: For a parsable record: remove only if it holds this session ID.
     :param snapshot: For an unparsable file: remove only if it still has this snapshot.
-    :returns: True if the file was removed.
+    :returns: True if the file was removed, False if it could not be removed or was not owned.
     :raises ValueError: Unless exactly one of ``session_id`` and ``snapshot`` is given.
     """
     if (session_id is None) == (snapshot is None):
@@ -390,6 +403,8 @@ def remove_if_owned_locked(path: Path, *, session_id: str | None = None, snapsho
     try:
         path.unlink()
     except FileNotFoundError:
+        return False
+    except OSError:
         return False
     return True
 
