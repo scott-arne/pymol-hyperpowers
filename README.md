@@ -95,7 +95,7 @@ Bump versions with `vrzn bump patch` (or `minor`, `major`); it keeps `pyproject.
 
 The live tests run headless PyMOL. Check these by hand in the GUI before a release:
 
-1. The window title shows the session name.
+1. PyMOL started normally after `install-plugin` prints its session name in the console, and the window title shows it.
 2. From an agent, `do` with a window-touching command (for example `viewport 800, 600`) and `screenshot` with `ray=False` both work while the GUI is open.
 3. A ray-traced `render` with PyMOL in the background finishes in roughly the time it takes in the foreground (the App Nap guard).
 4. Two GUI PyMOLs started seconds apart get distinct names, and both appear in `list_sessions`.
