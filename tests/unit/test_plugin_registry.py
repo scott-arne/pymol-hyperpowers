@@ -5,8 +5,10 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -250,6 +252,30 @@ def test_a_read_error_makes_an_unparsable_entry(tmp_path, monkeypatch):
     assert entry is not None
     assert entry.record is None
     assert entry.snapshot is not None
+
+
+def test_a_fifo_named_like_a_record_is_an_unparsable_entry_and_does_not_block():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        directory = Path(tmpdir)
+        plugin.ensure_sessions_dir(directory)
+        path = directory / "Blocked.json"
+        os.mkfifo(path)
+
+        result = {}
+
+        def read_fifo():
+            result["entry"] = plugin.read_entry(path)
+
+        thread = threading.Thread(target=read_fifo, daemon=True)
+        thread.start()
+        thread.join(timeout=5)
+
+        # Thread should not still be alive after 5 seconds
+        assert not thread.is_alive(), "read_entry blocked on FIFO"
+        # Should have returned an unparsable entry with a snapshot
+        assert result["entry"] is not None
+        assert result["entry"].record is None
+        assert result["entry"].snapshot is not None
 
 
 def test_registry_runs_under_python_310(tmp_path):

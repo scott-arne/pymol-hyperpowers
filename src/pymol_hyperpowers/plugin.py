@@ -345,7 +345,8 @@ def read_entry(path: Path) -> RegistryEntry | None:
     :returns: The entry, or None when the file does not exist.
     """
     try:
-        fd = os.open(path, os.O_RDONLY)
+        # O_NONBLOCK prevents FIFOs from blocking on open; the S_ISREG check below rejects them as unparsable.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     except OSError:
