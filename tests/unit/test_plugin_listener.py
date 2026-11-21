@@ -380,3 +380,96 @@ def test_stop_cancels_a_waiting_request_which_never_runs(listener, fake_cmd):
     assert fake_cmd.called("get_extent") == []
     assert listener.guard.events[-1] == "end"
     assert "release" in listener.guard.events
+
+
+# ── unauthenticated connections ──
+
+
+@pytest.fixture
+def quick_listener(fake_cmd, monkeypatch):
+    monkeypatch.setattr(plugin, "AUTH_DEADLINE_S", 0.4)
+    monkeypatch.setattr(plugin, "ACCEPT_POLL_S", 0.02)
+    monkeypatch.setattr(plugin, "MAX_UNAUTHENTICATED", 3)
+    listener = plugin.Listener(RecordingGuard())
+    listener.start(TOKEN, dict(RECORD))
+    yield listener
+    listener.stop()
+
+
+def is_closed_by_listener(sock, within=3.0):
+    sock.settimeout(within)
+    try:
+        return sock.recv(1) == b""
+    except ConnectionResetError:
+        return True
+    except TimeoutError:
+        return False
+
+
+def test_a_silent_peer_is_closed_at_the_deadline_and_no_longer_counted(quick_listener):
+    sock = connect(quick_listener)
+    with sock:
+        assert wait_until(lambda: quick_listener.connection_count() == 1)
+        assert is_closed_by_listener(sock)
+    assert wait_until(lambda: quick_listener.connection_count() == 0)
+
+
+def test_a_peer_trickling_a_frame_a_byte_at_a_time_is_still_closed_at_the_deadline(quick_listener):
+    body = b'{"op":"hello","token":"' + TOKEN.encode() + b'"}'
+    frame = plugin.LENGTH_HEADER.pack(len(body)) + body
+    with connect(quick_listener) as sock:
+        started = time.monotonic()
+        closed = False
+        for byte in frame:
+            try:
+                sock.sendall(bytes([byte]))
+            except OSError:
+                closed = True
+                break
+            time.sleep(0.1)
+        assert closed or is_closed_by_listener(sock)
+        assert time.monotonic() - started < 2.5
+    assert wait_until(lambda: quick_listener.connection_count() == 0)
+
+
+def test_a_wrong_token_does_not_authenticate_the_connection(quick_listener):
+    with connect(quick_listener) as sock:
+        assert exchange(sock, request("hello", token="nope"))["error"]["type"] == "Unauthorized"
+        assert is_closed_by_listener(sock)
+
+
+def test_connections_beyond_the_cap_are_closed_and_a_valid_client_gets_in_once_they_clear(quick_listener):
+    idlers = [connect(quick_listener) for _ in range(3)]
+    try:
+        assert wait_until(lambda: quick_listener.connection_count() == 3)
+        excess = connect(quick_listener)
+        with excess:
+            assert is_closed_by_listener(excess, within=0.3)
+        assert quick_listener.connection_count() <= 3
+        assert all(is_closed_by_listener(sock) for sock in idlers)
+        assert wait_until(lambda: quick_listener.connection_count() == 0)
+        with connect(quick_listener) as sock:
+            assert exchange(sock, request("hello"))["ok"] is True
+    finally:
+        for sock in idlers:
+            sock.close()
+
+
+def test_an_authenticated_connection_stays_open_and_served_past_the_deadline(quick_listener):
+    with connect(quick_listener) as sock:
+        assert exchange(sock, request("hello"))["ok"] is True
+        time.sleep(plugin.AUTH_DEADLINE_S * 3)
+        assert exchange(sock, request("call", fn="get_extent", args=[], kwargs={}))["ok"] is True
+        assert quick_listener.connection_count() == 1
+
+
+def test_authenticated_connections_do_not_count_toward_the_cap(quick_listener):
+    socks = []
+    try:
+        for _ in range(5):
+            socks.append(connect(quick_listener))
+            assert exchange(socks[-1], request("hello"))["ok"] is True
+        assert wait_until(lambda: quick_listener.connection_count() == 5)
+    finally:
+        for sock in socks:
+            sock.close()

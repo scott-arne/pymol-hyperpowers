@@ -1653,6 +1653,14 @@ def clear_pymol_interrupt() -> None:
 LISTEN_HOST = "127.0.0.1"
 ACCEPT_POLL_S = 0.5
 HELLO_LOCK_TIMEOUT_S = 0.5
+# A connection must present the valid token within this many seconds of being accepted, or it is
+# closed. It is a total bound, so a peer that trickles bytes cannot hold a connection open. The
+# client's hello arrives within milliseconds, so this leaves room only for a slow start.
+AUTH_DEADLINE_S = 5.0
+# Connections that have not yet authenticated are capped, so a peer without the token cannot use
+# up file descriptors or threads. Real clients authenticate at once, so the cap is only ever
+# reached by a flood.
+MAX_UNAUTHENTICATED = 16
 
 
 def op_handler(op: object) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
@@ -1689,6 +1697,8 @@ class Listener:
         self._token: str | None = None
         self._lock = threading.Lock()
         self._connections: set[socket.socket] = set()
+        # Connections that have not authenticated yet, each with its monotonic deadline.
+        self._unauthenticated: dict[socket.socket, float] = {}
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             self._server.bind((LISTEN_HOST, 0))
@@ -1740,6 +1750,8 @@ class Listener:
                 conn, _ = self._server.accept()
             except TimeoutError:
                 self.guard.tick()
+                with self._lock:
+                    self._expire_unauthenticated()
                 continue
             except OSError:
                 if self.stopped:
@@ -1750,9 +1762,26 @@ class Listener:
                 if self.stopped:
                     conn.close()
                     return
+                self._expire_unauthenticated()
+                if len(self._unauthenticated) >= MAX_UNAUTHENTICATED:
+                    conn.close()  # never entered _connections, so no thread owns it
+                    continue
                 self._connections.add(conn)
+                self._unauthenticated[conn] = time.monotonic() + AUTH_DEADLINE_S
             conn.settimeout(None)
             threading.Thread(target=self._serve, args=(conn,), daemon=True, name="pymol-hp-connection").start()
+
+    def _expire_unauthenticated(self) -> None:
+        """Shut down connections past their authentication deadline. The caller holds ``_lock``.
+
+        Shutdown wakes the connection's thread from ``recv``; that thread closes the socket and
+        removes it from ``_connections``, as in ``stop``.
+        """
+        now = time.monotonic()
+        for conn in [c for c, deadline in self._unauthenticated.items() if deadline <= now]:
+            del self._unauthenticated[conn]
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
 
     def _serve(self, conn: socket.socket) -> None:
         try:
@@ -1768,12 +1797,16 @@ class Listener:
                 except ValueError as e:
                     self._send(conn, error_response("BadRequest", f"the request is not a JSON object: {e}"))
                     continue
+                if self._has_valid_token(request):
+                    with self._lock:
+                        self._unauthenticated.pop(conn, None)
                 self._send(conn, self.dispatch(request))
         except OSError:
             pass  # the client went away, or stop() shut the connection
         finally:
             with self._lock:
                 self._connections.discard(conn)
+                self._unauthenticated.pop(conn, None)
             with contextlib.suppress(OSError):
                 conn.close()
 
@@ -1800,16 +1833,19 @@ class Listener:
         response["request_id"] = request_id
         return response
 
+    def _has_valid_token(self, request: dict[str, Any]) -> bool:
+        token = self._token
+        presented = request.get("token")
+        return (
+            token is not None
+            and isinstance(presented, str)
+            and hmac.compare_digest(presented.encode("utf-8"), token.encode("utf-8"))
+        )
+
     def _answer(self, request: dict[str, Any], request_id: str | None) -> dict[str, Any]:
         if self.stopped:
             return error_response("SessionStopped", "This PyMOL session was stopped with mcp_stop; nothing was run.")
-        token = self._token
-        presented = request.get("token")
-        if (
-            token is None
-            or not isinstance(presented, str)
-            or not hmac.compare_digest(presented.encode("utf-8"), token.encode("utf-8"))
-        ):
+        if not self._has_valid_token(request):
             return error_response("Unauthorized", "missing or invalid session token")
         op = request.get("op")
         if op == "hello":
