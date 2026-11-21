@@ -1289,6 +1289,18 @@ def handle_do(request: dict[str, Any]) -> dict[str, Any]:
 # ── exec: Python on the main thread ─────────────────────────────────────────
 
 
+def exception_text(e: BaseException) -> str:
+    """Format an exception message safely, handling exceptions whose __str__ raises.
+
+    Agent code can define exceptions with a broken ``__str__`` method; use a fallback
+    when ``str(e)`` raises to prevent losing the error response.
+    """
+    try:
+        return str(e)
+    except BaseException:
+        return f"<{type(e).__name__} message unavailable: its __str__ raised>"
+
+
 def run_exec(code: str, return_expr: str | None) -> dict[str, Any]:
     """Execute ``code`` with ``cmd``, ``pymol`` and (if importable) ``np`` in its globals.
 
@@ -1307,7 +1319,7 @@ def run_exec(code: str, return_expr: str | None) -> dict[str, Any]:
             value = eval(return_expr, namespace) if return_expr else None
             response = ok_response(serialize(value))
         except BaseException as e:
-            response = error_response(type(e).__name__, str(e), traceback.format_exc())
+            response = error_response(type(e).__name__, exception_text(e), traceback.format_exc())
     response["stdout"] = truncate(captured.text)
     return response
 

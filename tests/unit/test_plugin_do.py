@@ -186,3 +186,19 @@ x = BadRepr()
     assert response["ok"] is False
     assert response["error"]["type"] == "RuntimeError"
     assert response["stdout"] == ""
+
+
+def test_exec_catches_exception_with_failing_str(fake_cmd):
+    code = """
+class BadStrException(Exception):
+    def __str__(self):
+        raise RuntimeError("str failed")
+print('before')
+raise BadStrException('original message')
+"""
+    response = run(code)
+    assert response["ok"] is False
+    assert response["error"]["type"] == "BadStrException"
+    assert response["error"]["message"] == "<BadStrException message unavailable: its __str__ raised>"
+    assert "Traceback" in response["error"]["traceback"]
+    assert response["stdout"] == "before\n"
