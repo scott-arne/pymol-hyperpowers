@@ -120,7 +120,6 @@ def register(server: MCPServer[Any], ctx: ToolContext) -> None:
             "public_objects",
             "public_selections",
             "public_nongroup_objects",
-            "public_objects_all_states",
         ] = "objects",
         enabled_only: bool = False,
     ) -> list[str]:

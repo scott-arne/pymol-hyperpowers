@@ -255,7 +255,7 @@ Tools that share a name with agentic-pymol keep its parameters, defaults and ret
 | | `get_fastastr` | `(selection: str = "all", state: int = -1) -> str` | `get_fastastr` |
 | | `get_coords` | `(selection: str = "all", state: int = 1) -> list[list[float]]` (`[]` for an empty selection) | `get_coords` |
 | | `get_chains` | `(selection: str = "all") -> list[str]` | `get_chains` |
-| | `get_names` | `(type: Literal["objects", "selections", "all", "public_objects", "public_selections", "public_nongroup_objects", "public_objects_all_states"] = "objects", enabled_only: bool = False) -> list[str]` | `get_names` |
+| | `get_names` | `(type: Literal["objects", "selections", "all", "public_objects", "public_selections", "public_nongroup_objects"] = "objects", enabled_only: bool = False) -> list[str]` | `get_names` |
 | | `get_object_list` | `(selection: str = "(all)") -> list[str]` | `get_object_list` |
 | | `count_atoms` | `(selection: str = "all", state: int = -1) -> int` | `count_atoms` |
 | | `count_states` | `(selection: str = "all") -> int` | `count_states` |

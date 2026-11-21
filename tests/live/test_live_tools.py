@@ -5,7 +5,7 @@ import pytest
 
 from pymol_hyperpowers import app, plugin
 from support.live import HeadlessPymol, pymol_executable, wait_for_sessions
-from support.mcp_client import call_tool, error_text, tool_error, tool_value
+from support.mcp_client import call_tool, error_text, list_tools, tool_error, tool_value
 
 pytestmark = pytest.mark.live
 
@@ -68,6 +68,13 @@ def test_query_tools(server):
     extent = tool_value(server, "get_extent", {"selection": "peptide"})
     assert len(extent["min"]) == len(extent["max"]) == 3
     assert tool_value(server, "select", {"name": "cas", "selection": "peptide and name CA"}) == 12
+
+
+def test_get_names_offers_only_types_pymol_accepts(server):
+    [tool] = [tool for tool in list_tools(server) if tool.name == "get_names"]
+    offered = tool.input_schema["properties"]["type"]["enum"]
+    rejected = [kind for kind in offered if call_tool(server, "get_names", {"type": kind}).is_error]
+    assert rejected == []
 
 
 def test_geometry_tools(server):
