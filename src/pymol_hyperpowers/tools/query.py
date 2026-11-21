@@ -117,13 +117,21 @@ def register(server: MCPServer[Any], ctx: ToolContext) -> None:
             "objects",
             "selections",
             "all",
+            "public",
             "public_objects",
             "public_selections",
             "public_nongroup_objects",
+            "public_group_objects",
+            "nongroup_objects",
+            "group_objects",
         ] = "objects",
         enabled_only: bool = False,
     ) -> list[str]:
-        """Names by category: objects, named selections, or all; enabled_only keeps the enabled (visible) ones."""
+        """Names by category: objects, named selections, or all; enabled_only keeps the enabled (visible) ones.
+
+        The public types leave out names that start with an underscore, and the group types split group objects from
+        the rest.
+        """
         kwargs = {"enabled_only": int(enabled_only)}
         return names(ctx.run(lambda client: client.call("get_names", [type], kwargs)))
 

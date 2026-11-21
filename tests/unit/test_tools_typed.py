@@ -75,6 +75,16 @@ def test_get_names_refuses_a_type_outside_its_list(server):
     assert tool_error(server, "get_names", {"type": "everything"})
 
 
+def test_get_names_offers_every_type_pymol_accepts(server):
+    # The modes cmd.get_names accepts in PyMOL 3.1 (pymol/querying.py); the live tests check each one.
+    pymol_types = {
+        "objects", "selections", "all", "public", "public_objects", "public_selections",
+        "public_nongroup_objects", "public_group_objects", "nongroup_objects", "group_objects",
+    }  # fmt: skip
+    [tool] = [tool for tool in list_tools(server) if tool.name == "get_names"]
+    assert set(tool.input_schema["properties"]["type"]["enum"]) == pymol_types
+
+
 def test_count_atoms_and_states(server, fake_cmd):
     assert tool_value(server, "count_atoms", {"selection": "chain A"}) == 2
     assert last_call(fake_cmd, "count_atoms") == ("count_atoms", ("chain A",), {"state": -1})
