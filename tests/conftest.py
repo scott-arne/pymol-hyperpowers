@@ -1,11 +1,14 @@
-"""Shared pytest configuration: the opt-in network marker and the fake PyMOL fixture."""
+"""Shared pytest configuration: the opt-in network marker, the fake PyMOL, and in-process plugin sessions."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
 
 import pytest
 
+from pymol_hyperpowers import plugin
 from support.fake_pymol import FakeCmd, install_fake_pymol
 
 
@@ -34,3 +37,33 @@ def fake_cmd(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeCmd]:
     if session is not None:
         session.stop()
     fake.stop_main_thread()
+
+
+@pytest.fixture
+def state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A private ``PYMOL_HP_STATE_DIR``, seen by the plugin and the server alike."""
+    directory = tmp_path / "state"
+    monkeypatch.setenv(plugin.STATE_DIR_ENV, str(directory))
+    return directory
+
+
+@pytest.fixture
+def start_session(fake_cmd: FakeCmd, state_dir: Path) -> Iterator[Callable[..., plugin.PluginSession]]:
+    """Start in-process plugin sessions on the fake PyMOL; each one is stopped afterwards."""
+    started: list[plugin.PluginSession] = []
+
+    def start(**kwargs: Any) -> plugin.PluginSession:
+        session = plugin.PluginSession(**kwargs)
+        assert session.start()
+        started.append(session)
+        return session
+
+    yield start
+    for session in started:
+        session.stop()
+
+
+@pytest.fixture
+def plugin_session(start_session: Callable[..., plugin.PluginSession]) -> plugin.PluginSession:
+    """One in-process plugin session on the fake PyMOL."""
+    return start_session()

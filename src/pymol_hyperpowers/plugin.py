@@ -16,7 +16,9 @@ never starts a listener; see the autostart block at the end of the file.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
+import datetime as dt
 import fcntl
 import hmac
 import io
@@ -27,6 +29,7 @@ import math
 import os
 import random
 import re
+import secrets
 import socket
 import stat
 import struct
@@ -1889,3 +1892,296 @@ class Listener:
             "objects": objects,
             "busy": objects is None,
         }
+
+
+# ── Session lifecycle ───────────────────────────────────────────────────────
+
+SESSION_ATTR = "_pymol_hp_session"
+REPAIR_INTERVAL_S = 30.0
+# PyMOL's session_file setting; PyMOL's own callback for it rewrites the window title.
+TITLE_SETTING_INDEX = 440
+TITLE_NAME_ATTR = "_pymol_hp_title_name"
+TITLE_HOOK_ATTR = "_pymol_hp_title_hooked"
+
+
+def utc_timestamp() -> str:
+    """The current time in ISO 8601 UTC with milliseconds, such as ``2026-11-20T10:42:07.512Z``."""
+    now = dt.datetime.now(dt.timezone.utc)
+    return f"{now:%Y-%m-%dT%H:%M:%S}.{now.microsecond // 1000:03d}Z"
+
+
+def pymol_version() -> str:
+    """PyMOL's version, such as ``3.1.9``."""
+    try:
+        return str(cmd.get_version()[0])
+    except Exception:
+        return "unknown"
+
+
+def _retitled(title: str, old: str | None, new: str | None) -> str:
+    """``title`` with the ``old`` name prefix replaced by ``new``; None means no prefix."""
+    if old and title.startswith(f"{old} - "):
+        title = title[len(old) + 3 :]
+    return f"{new} - {title}" if new else title
+
+
+def _reapply_title(window: Any) -> None:
+    name = getattr(window, TITLE_NAME_ATTR, None)
+    if name:
+        window.setWindowTitle(_retitled(window.windowTitle(), name, name))
+
+
+def apply_window_title(name: str | None) -> None:
+    """On the main thread: prefix the Qt window's title with ``name``, or remove the prefix for None."""
+    window = qt_window()
+    if window is None:
+        return
+    old = getattr(window, TITLE_NAME_ATTR, None)
+    setattr(window, TITLE_NAME_ATTR, name)
+    window.setWindowTitle(_retitled(window.windowTitle(), old, name))
+    if not getattr(window, TITLE_HOOK_ATTR, False):
+        # Runs after PyMOL's callback, which sets "PyMOL (<file>)", and puts the name back.
+        window.setting_callbacks[TITLE_SETTING_INDEX].append(lambda _value: _reapply_title(window))
+        setattr(window, TITLE_HOOK_ATTR, True)
+
+
+def set_window_title(name: str | None) -> None:
+    """Queue ``apply_window_title`` for the main thread, which owns the window; best effort.
+
+    Queued even from the main thread, so a session started from ~/.pymolrc.py titles the
+    window once PyMOL has created it.
+    """
+    call_soon_on_main(lambda: apply_window_title(name))
+
+
+class PluginSession:
+    """One listening session: its listener, its registry record, and the thread that repairs the record."""
+
+    def __init__(
+        self,
+        directory: Path | None = None,
+        names: Sequence[str] = SCIENTIST_NAMES,
+        rng: random.Random | None = None,
+        guard: AppNapGuard | None = None,
+    ) -> None:
+        self.directory = directory if directory is not None else sessions_dir()
+        self._names = names
+        self._rng = rng if rng is not None else random.SystemRandom()
+        self._guard = guard
+        self.listener: Listener | None = None
+        self.record: dict[str, Any] = {}
+        self.listening = False
+        self._repair_wake = threading.Event()
+
+    @property
+    def name(self) -> str:
+        """The claimed name; it changes if another session takes it and this one is renamed."""
+        return str(self.record.get("name", ""))
+
+    @property
+    def session_id(self) -> str:
+        """The session ID (a UUID4 string)."""
+        return str(self.record.get("session_id", ""))
+
+    @property
+    def token(self) -> str:
+        """The token every request must carry."""
+        return str(self.record.get("token", ""))
+
+    @property
+    def port(self) -> int:
+        """The loopback port."""
+        return int(self.record.get("port", 0))
+
+    @property
+    def record_file(self) -> Path:
+        """The file that holds this session's record."""
+        return record_path(self.directory, self.name)
+
+    def start(self) -> bool:
+        """Listen and claim a name: the spec's plugin startup steps 1 to 6, 8 and 9.
+
+        :returns: False, after printing why, when no loopback port can be opened or the
+            registry cannot be written.
+        """
+        try:
+            listener = Listener(self._guard)
+        except OSError as e:
+            print(f"pymol-hyperpowers: not listening; no loopback port could be opened ({e}).")
+            return False
+        record: dict[str, Any] = {
+            "name": "",
+            "session_id": str(uuid.uuid4()),
+            "token": secrets.token_urlsafe(32),
+            "host": LISTEN_HOST,
+            "port": listener.port,
+            "pid": os.getpid(),
+            "started_at": utc_timestamp(),
+            "protocol": PROTOCOL_VERSION,
+            "plugin_version": PLUGIN_VERSION,
+            "pymol_version": pymol_version(),
+        }
+        try:
+            record["name"] = claim_name(self.directory, record, self._names, self._rng)
+        except OSError as e:
+            listener.stop()
+            print(f"pymol-hyperpowers: not listening; the session registry {self.directory} cannot be written ({e}).")
+            return False
+        self.record = record
+        self.listener = listener
+        self.listening = True
+        print(f'pymol-hyperpowers: this session is "{self.name}" ({LISTEN_HOST}:{self.port})')
+        set_window_title(self.name)
+        listener.start(record["token"], record)
+        atexit.register(self.remove_record)
+        threading.Thread(target=self._repair_loop, daemon=True, name="pymol-hp-repair").start()
+        return True
+
+    def stop(self) -> None:
+        """Revoke all agent access (``mcp_stop``), in the spec's order; then remove the record and print."""
+        if not self.listening or self.listener is None:
+            return
+        self.listening = False  # the repair thread checks this under the registry lock
+        self.listener.stop()
+        self._repair_wake.set()
+        self.remove_record()
+        atexit.unregister(self.remove_record)
+        set_window_title(None)
+        print(f'pymol-hyperpowers: session "{self.name}" stopped')
+
+    def remove_record(self) -> bool:
+        """Remove this session's record if it still holds this session's ID. Also the ``atexit`` handler.
+
+        :returns: True if a file was removed.
+        """
+        if not self.record:
+            return False
+        try:
+            if not self.directory.is_dir():
+                return False
+            with registry_lock(self.directory):
+                return remove_if_owned_locked(record_path(self.directory, self.name), session_id=self.session_id)
+        except OSError:
+            return False
+
+    def _repair_loop(self) -> None:
+        while not self._repair_wake.wait(REPAIR_INTERVAL_S):
+            self.repair_once()
+
+    def repair_once(self) -> str:
+        """Re-claim the record if it is missing, or claim a new name if another session owns it.
+
+        Works only while listening, checked under the registry lock, so it never recreates a
+        record after ``mcp_stop``; and it only ever creates files, so it never overwrites
+        another session's record.
+
+        :returns: ``"ok"``, ``"reclaimed"``, ``"renamed"``, ``"stopped"``, or ``"failed"``
+            when the registry cannot be written.
+        """
+        if not self.listening:
+            return "stopped"
+        if check_own_record(self.directory, self.name, self.session_id) == "ok":
+            return "ok"
+        old = self.name
+        try:
+            ensure_sessions_dir(self.directory)
+            with registry_lock(self.directory):
+                if not self.listening:
+                    return "stopped"
+                status = check_own_record(self.directory, old, self.session_id)
+                if status == "ok":
+                    return "ok"
+                if status == "missing" and try_claim_locked(self.directory, old, self.record):
+                    return "reclaimed"
+                for name in candidate_names(self._names, self._rng):
+                    if try_claim_locked(self.directory, name, self.record):
+                        self.record["name"] = name  # hello sees it too: the listener shares this dict
+                        break
+        except OSError:
+            return "failed"
+        print(f'pymol-hyperpowers: this session is "{self.name}" ({LISTEN_HOST}:{self.port}); "{old}" was taken')
+        set_window_title(self.name)
+        return "renamed"
+
+    def status_text(self) -> str:
+        """What ``mcp_status`` prints."""
+        if not self.listening or self.listener is None:
+            return "pymol-hyperpowers: not listening; mcp_start starts it."
+        return (
+            f'pymol-hyperpowers: session "{self.name}" on {LISTEN_HOST}:{self.port}, state file {self.record_file}, '
+            f"{self.listener.connection_count()} connected client(s)"
+        )
+
+
+# ── PyMOL commands ──────────────────────────────────────────────────────────
+
+
+def current_session() -> Any:
+    """The session kept on ``cmd``, or None.
+
+    Kept on ``cmd`` so a re-run of this file finds it; typed loosely because a re-run defines
+    a new ``PluginSession`` class.
+    """
+    return getattr(cmd, SESSION_ATTR, None)
+
+
+def mcp_start() -> None:
+    """PyMOL command ``mcp_start``: listen with a new session ID, token and name."""
+    session = current_session()
+    if session is not None and session.listening:
+        print(f'pymol-hyperpowers: already listening as "{session.name}" ({LISTEN_HOST}:{session.port})')
+        return
+    session = PluginSession()
+    if session.start():
+        setattr(cmd, SESSION_ATTR, session)
+
+
+def mcp_stop() -> None:
+    """PyMOL command ``mcp_stop``: revoke all agent access to this PyMOL."""
+    session = current_session()
+    if session is None or not session.listening:
+        print("pymol-hyperpowers: not listening.")
+        return
+    session.stop()
+
+
+def mcp_status() -> None:
+    """PyMOL command ``mcp_status``: print the name, port, state file and connected clients."""
+    session = current_session()
+    if session is None:
+        print("pymol-hyperpowers: not listening; mcp_start starts it.")
+        return
+    print(session.status_text())
+
+
+def register_commands() -> None:
+    """Add ``mcp_status``, ``mcp_stop`` and ``mcp_start`` to PyMOL's command language."""
+    cmd.extend("mcp_status", mcp_status)
+    cmd.extend("mcp_stop", mcp_stop)
+    cmd.extend("mcp_start", mcp_start)
+
+
+# ── Autostart ───────────────────────────────────────────────────────────────
+# Keep this section last in the file. It runs only when PyMOL executes the file as a script
+# (pymol -r, run, or the ~/.pymolrc.py block); importing the module never starts a listener.
+
+
+def main() -> None:
+    """Register the PyMOL commands, then listen unless ``PYMOL_HP_AUTOSTART=0``."""
+    if cmd is None:
+        print("pymol-hyperpowers: not running inside PyMOL; nothing to do.")
+        return
+    if sys.version_info < (3, 10):  # noqa: UP036 - PyMOL may embed an older Python than ruff's target
+        print(
+            f"pymol-hyperpowers: not listening; it needs Python 3.10 or newer, and PyMOL runs {sys.version.split()[0]}."
+        )
+        return
+    register_commands()
+    if os.environ.get("PYMOL_HP_AUTOSTART", "1").strip() == "0":
+        print("pymol-hyperpowers: loaded without listening (PYMOL_HP_AUTOSTART=0); mcp_start starts it.")
+        return
+    mcp_start()
+
+
+if __name__ == "__main__":
+    main()
