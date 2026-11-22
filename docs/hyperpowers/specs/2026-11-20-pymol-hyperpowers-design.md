@@ -246,7 +246,7 @@ Tools that share a name with agentic-pymol keep its parameters, defaults and ret
 |---|---|---|---|
 | Sessions | `list_sessions` | `() -> list[SessionInfo]`, newest first | registry only |
 | | `use_session` | `(name: str) -> SessionInfo` | registry only |
-| | `status` | `() -> Status` | `get_object_list("all")`, `get_names("selections")`, `get_frame()`, `get_state()` |
+| | `status` | `() -> Status` | `get_object_list("all")`, `get_names("public_selections")`, `get_frame()`, `get_state()` |
 | Escape hatches | `do` | `(command: str) -> DoResult` | `do` op |
 | | `run` | `(code: str, return_expr: str = "") -> RunResult` | `exec` op |
 | Query | `iterate` | `(selection: str, properties: list[str], state: int = -1) -> list[dict[str, Any]]` | `iterate` op |

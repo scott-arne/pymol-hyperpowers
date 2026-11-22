@@ -68,13 +68,17 @@ def register(server: MCPServer[Any], ctx: ToolContext) -> None:
 
     @server.tool()
     def status() -> Status:
-        """Snapshot of the selected PyMOL session: its name, objects, named selections, frame and state."""
+        """Snapshot of the selected PyMOL session: its name, objects, named selections, frame and state.
+
+        Selections whose names start with an underscore, which PyMOL keeps for itself, are left out.
+        """
 
         def read(client: SessionClient) -> Status:
             return Status(
                 session=client.address.name,
                 objects=names(client.call("get_object_list", ["all"])),
-                selections=names(client.call("get_names", ["selections"])),
+                # PyMOL's own selections (_pkbase1 from editing, say) start with an underscore.
+                selections=names(client.call("get_names", ["public_selections"])),
                 frame=int(client.call("get_frame")),
                 state=int(client.call("get_state")),
             )

@@ -42,6 +42,13 @@ def test_session_tools(server):
     assert "peptide" in status["objects"]
 
 
+def test_status_leaves_out_pymols_internal_selections(server):
+    tool_value(server, "do", {"command": "select mine, peptide and resi 1\nselect _internal, peptide and resi 2"})
+    selections = tool_value(server, "status")["selections"]
+    assert "mine" in selections
+    assert "_internal" not in selections
+
+
 def test_do_and_run(server):
     result = tool_value(server, "do", {"command": "hide everything\nshow cartoon, peptide\ncolor red, resi 1"})
     assert result["warnings"] == []

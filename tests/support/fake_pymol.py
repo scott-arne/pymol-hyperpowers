@@ -195,7 +195,7 @@ class FakeCmd:
 
     def get_names(self, type="objects", enabled_only=0):
         self._record("get_names", type, enabled_only=enabled_only)
-        if type == "selections":
+        if type in ("selections", "public_selections"):
             return ["sele"]
         return list(self.objects)
 
