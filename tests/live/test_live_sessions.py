@@ -1,7 +1,9 @@
+import time
+
 import pytest
 
 from pymol_hyperpowers import app, cli
-from support.live import HeadlessPymol, pymol_executable, wait_for_sessions
+from support.live import STARTUP_TIMEOUT_S, HeadlessPymol, pymol_executable, wait_for_sessions
 from support.mcp_client import tool_error, tool_value
 
 pytestmark = pytest.mark.live
@@ -39,6 +41,23 @@ def test_pymol_started_with_the_installed_rc_block_names_its_session(state_dir, 
     finally:
         pymol.quit()
     assert f'pymol-hyperpowers: this session is "{session.address.name}"' in log.read_text()
+
+
+def test_a_pymol_that_cannot_listen_says_why_while_it_runs(tmp_path):
+    blocked = tmp_path / "state"
+    blocked.write_text("")  # a file where the registry directory has to go
+    log = tmp_path / "pymol.log"
+    pymol = HeadlessPymol(pymol_executable(), blocked, log)
+    try:
+        # The reason must reach the log while PyMOL keeps running, not only when it exits.
+        deadline = time.monotonic() + STARTUP_TIMEOUT_S
+        while "not listening" not in log.read_text() and time.monotonic() < deadline:
+            assert pymol.process.poll() is None, log.read_text()
+            time.sleep(0.2)
+        text = log.read_text()
+    finally:
+        pymol.quit()
+    assert f"pymol-hyperpowers: not listening; the session registry {blocked / 'sessions'} cannot be written" in text
 
 
 def test_two_sessions_get_distinct_names_and_list_newest_first(two_pymols, state_dir):

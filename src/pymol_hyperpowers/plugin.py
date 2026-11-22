@@ -2001,13 +2001,17 @@ class PluginSession:
     def start(self) -> bool:
         """Listen and claim a name: the spec's plugin startup steps 1 to 6, 8 and 9.
 
+        Every message here is flushed: stdout sent to a file or pipe is block-buffered, and PyMOL's
+        quit exits without flushing Python's buffer, so a scripted PyMOL's log would otherwise show
+        them late or never.
+
         :returns: False, after printing why, when no loopback port can be opened or the
             registry cannot be written.
         """
         try:
             listener = Listener(self._guard)
         except OSError as e:
-            print(f"pymol-hyperpowers: not listening; no loopback port could be opened ({e}).")
+            print(f"pymol-hyperpowers: not listening; no loopback port could be opened ({e}).", flush=True)
             return False
         record: dict[str, Any] = {
             "name": "",
@@ -2025,13 +2029,14 @@ class PluginSession:
             record["name"] = claim_name(self.directory, record, self._names, self._rng)
         except OSError as e:
             listener.stop()
-            print(f"pymol-hyperpowers: not listening; the session registry {self.directory} cannot be written ({e}).")
+            print(
+                f"pymol-hyperpowers: not listening; the session registry {self.directory} cannot be written ({e}).",
+                flush=True,
+            )
             return False
         self.record = record
         self.listener = listener
         self.listening = True
-        # Flushed because stdout sent to a file or pipe is block-buffered, and PyMOL's quit exits without
-        # flushing Python's buffer, so a scripted PyMOL's log would show the name late or never.
         print(f'pymol-hyperpowers: this session is "{self.name}" ({LISTEN_HOST}:{self.port})', flush=True)
         set_window_title(self.name)
         listener.start(record["token"], record)
