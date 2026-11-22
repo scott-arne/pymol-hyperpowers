@@ -227,6 +227,18 @@ def test_hello_that_gets_no_reply_is_a_transport_error_not_a_lost_session():
     with RawServer(lambda request: time.sleep(1) or None) as server, pytest.raises(client.TransportError) as caught:
         client.hello(server.address(), timeout=0.2)
     assert not isinstance(caught.value, client.SessionGoneError)
+    assert isinstance(caught.value, client.HelloTimeoutError)
+
+
+def test_hello_that_cannot_connect_for_another_reason_is_not_a_timeout(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise PermissionError(1, "Operation not permitted")  # what a sandbox forbidding loopback raises
+
+    monkeypatch.setattr(client.socket, "create_connection", forbidden)
+    with pytest.raises(client.TransportError) as caught:
+        client.hello(client.SessionAddress("Franklin", "sid", "127.0.0.1", 9, "token"))
+    assert not isinstance(caught.value, client.HelloTimeoutError | client.SessionGoneError)
+    assert "Operation not permitted" in str(caught.value)
 
 
 def test_requests_carry_the_token_and_a_fresh_request_id():

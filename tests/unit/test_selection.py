@@ -15,7 +15,14 @@ REASON = "plugin speaks protocol 2, this server speaks 1; restart PyMOL so it lo
 
 
 def live(
-    name, session_id=None, *, compatible=True, objects=("1ubq",), busy=False, started_at="2026-11-20T10:42:07.512Z"
+    name,
+    session_id=None,
+    *,
+    compatible=True,
+    objects=("1ubq",),
+    busy=False,
+    unreachable_reason=None,
+    started_at="2026-11-20T10:42:07.512Z",
 ):
     address = SessionAddress(name, session_id or f"{name}-sid", "127.0.0.1", 1000, "token")
     return LiveSession(
@@ -23,6 +30,8 @@ def live(
         started_at,
         None if objects is None else list(objects),
         busy,
+        unreachable_reason is None,
+        unreachable_reason,
         compatible,
         None if compatible else REASON,
         "3.1.9",
@@ -78,6 +87,13 @@ def test_two_sessions_and_no_selection_ask_which_one():
 
 def test_a_busy_session_is_described_as_busy():
     assert "busy" in describe(live("Franklin", objects=None, busy=True))
+
+
+def test_an_unreachable_session_is_described_with_the_reason():
+    franklin = live("Franklin", objects=None, unreachable_reason="[Errno 1] Operation not permitted")
+    assert describe(franklin) == (
+        f"Franklin (started {started_clock(franklin.started_at)}, unreachable: [Errno 1] Operation not permitted)"
+    )
 
 
 def test_use_session_matches_names_ignoring_case():

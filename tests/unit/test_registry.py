@@ -5,7 +5,7 @@ import subprocess
 import sys
 import time
 
-from pymol_hyperpowers import plugin, registry
+from pymol_hyperpowers import client, plugin, registry
 from support.raw_server import RawServer
 
 
@@ -73,6 +73,8 @@ def test_a_live_session_is_listed_with_its_objects(plugin_session):
     assert live.address.port == plugin_session.port
     assert live.objects == ["1ubq"]
     assert live.busy is False
+    assert live.reachable is True
+    assert live.unreachable_reason is None
     assert live.compatible is True
     assert live.incompatible_reason is None
     assert live.pymol_version == "3.1.9"
@@ -154,6 +156,24 @@ def test_a_hello_timeout_on_a_running_pid_is_listed_busy_and_kept(state_dir):
         [live] = registry.list_sessions(timeout=0.3)
     assert live.name == "Hodgkin"
     assert live.busy is True
+    assert live.reachable is True
+    assert live.unreachable_reason is None
+    assert live.objects is None
+    assert live.compatible is True
+    assert path.exists()
+
+
+def test_a_hello_the_os_forbids_on_a_running_pid_is_listed_unreachable_and_kept(state_dir, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise PermissionError(1, "Operation not permitted")  # what a sandbox forbidding loopback raises
+
+    monkeypatch.setattr(client.socket, "create_connection", forbidden)
+    path = write_record(state_dir / "sessions", "Lonsdale")
+    [live] = registry.list_sessions()
+    assert live.name == "Lonsdale"
+    assert live.busy is False
+    assert live.reachable is False
+    assert live.unreachable_reason == "[Errno 1] Operation not permitted"
     assert live.objects is None
     assert live.compatible is True
     assert path.exists()

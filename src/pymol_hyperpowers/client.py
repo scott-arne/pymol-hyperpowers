@@ -100,6 +100,10 @@ class SessionGoneError(TransportError):
         self.reason = reason
 
 
+class HelloTimeoutError(TransportError):
+    """``hello`` got no reply in time: the session accepted the connection but did not answer."""
+
+
 class ConnectionDroppedError(TransportError):
     """The connection broke after the request was sent; it may or may not have run."""
 
@@ -169,12 +173,15 @@ def hello(address: SessionAddress, timeout: float = HELLO_TIMEOUT_S) -> dict[str
 
     :returns: The plugin's hello value.
     :raises SessionGoneError: When the connection is refused, or the token rejected or the session stopped.
-    :raises TransportError: For anything else, including no reply within ``timeout``.
+    :raises HelloTimeoutError: When no reply arrives within ``timeout``.
+    :raises TransportError: For anything else, such as a sandbox that forbids the connection.
     """
     try:
         response = _one_shot(address, {"op": "hello", "token": address.token}, timeout)
     except ConnectionRefusedError as e:
         raise SessionGoneError(address.name, "connection refused") from e
+    except TimeoutError as e:
+        raise HelloTimeoutError(f'hello to PyMOL session "{address.name}" got no reply within {timeout:g} s') from e
     except (OSError, ValueError) as e:
         raise TransportError(f'hello to PyMOL session "{address.name}" failed: {e}') from e
     if response.get("ok") is not True:

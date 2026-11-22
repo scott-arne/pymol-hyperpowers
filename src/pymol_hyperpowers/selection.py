@@ -29,7 +29,9 @@ def started_clock(started_at: str) -> str:
 
 def describe(session: LiveSession) -> str:
     """One session as error messages list it, such as ``Franklin (started 10:42, objects: 1ubq)``."""
-    if session.busy:
+    if not session.reachable:
+        contents = f"unreachable: {session.unreachable_reason}"
+    elif session.busy:
         contents = "busy"
     elif session.objects:
         contents = "objects: " + ", ".join(session.objects)

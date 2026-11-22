@@ -16,8 +16,10 @@ class SessionInfo:
 
     name: str
     started_at: str  # ISO 8601 UTC
-    objects: list[str] | None  # None when the session is busy
+    objects: list[str] | None  # None when the session is busy or unreachable
     busy: bool
+    reachable: bool
+    unreachable_reason: str | None
     compatible: bool
     incompatible_reason: str | None
     pymol_version: str

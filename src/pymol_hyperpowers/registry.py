@@ -13,6 +13,7 @@ from pathlib import Path
 from pymol_hyperpowers import plugin
 from pymol_hyperpowers.client import (
     HELLO_TIMEOUT_S,
+    HelloTimeoutError,
     PluginError,
     SessionAddress,
     SessionGoneError,
@@ -26,12 +27,18 @@ MAX_PARALLEL_HELLOS = 16
 
 @dataclass(frozen=True)
 class LiveSession:
-    """A session that answered its ``hello``, or is alive but too busy to answer."""
+    """A session that answered its ``hello``, or whose process is alive though its ``hello`` failed.
+
+    ``busy`` means PyMOL is occupied: the plugin said so, or ``hello`` timed out. ``reachable`` is
+    False when ``hello`` failed for another reason, which ``unreachable_reason`` gives.
+    """
 
     address: SessionAddress
     started_at: str
-    objects: list[str] | None  # None when busy
+    objects: list[str] | None  # None when busy or unreachable
     busy: bool
+    reachable: bool
+    unreachable_reason: str | None
     compatible: bool
     incompatible_reason: str | None
     pymol_version: str
@@ -106,14 +113,19 @@ def confirm(entry: plugin.RegistryEntry, timeout: float) -> LiveSession | None:
         reply = hello(address, timeout)
     except SessionGoneError:
         return None
-    except (TransportError, PluginError):
-        # Alive but not answering in time (a long ray trace, say): listed as busy, file kept.
+    except (TransportError, PluginError) as e:
+        # The PID is alive, so the file is kept. A timeout means PyMOL is occupied (a long ray trace,
+        # say); any other failure, such as a sandbox forbidding loopback connections, is reported
+        # as it is, because calling the session busy would send the user to look at PyMOL.
+        timed_out = isinstance(e, HelloTimeoutError)
         reason = incompatibility(record["protocol"])
         return LiveSession(
             address,
             started_at,
             objects=None,
-            busy=True,
+            busy=timed_out,
+            reachable=timed_out,
+            unreachable_reason=None if timed_out else str(e.__cause__ or e),
             compatible=reason is None,
             incompatible_reason=reason,
             pymol_version=str(record.get("pymol_version") or "unknown"),
@@ -129,6 +141,8 @@ def confirm(entry: plugin.RegistryEntry, timeout: float) -> LiveSession | None:
         started_at,
         objects=names,
         busy=names is None or bool(reply.get("busy")),
+        reachable=True,
+        unreachable_reason=None,
         compatible=reason is None,
         incompatible_reason=reason,
         pymol_version=str(reply.get("pymol_version") or record.get("pymol_version") or "unknown"),

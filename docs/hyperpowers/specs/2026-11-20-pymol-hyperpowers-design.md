@@ -136,9 +136,9 @@ Every removal re-reads the target under the lock and removes it only if it is st
 1. Read every `*.json` file in the directory, recording each file's `stat` snapshot. Note `.claim-*.tmp` files older than 60 seconds for removal.
 2. For each parsable record, connect to its port and send `hello` with its token, with a 2-second timeout. The reply carries the session ID, protocol version, plugin and PyMOL versions, and the loaded object names. The plugin answers identity fields without touching PyMOL; for the object names it tries `cmd.lock_api` for at most 0.5 s and reports `objects: null, busy: true` if PyMOL holds the lock (a long ray trace, for example).
 3. The entry is stale when the record does not parse, the record's PID is not running (`os.kill(pid, 0)` raises `ProcessLookupError`), the connection is refused, the token is rejected, or the session ID in the reply differs from the record.
-4. A `hello` that times out on a running PID is not stale: the session is listed as busy with unknown objects and its file is kept.
+4. A `hello` that fails on a running PID for any other reason is not stale either, and its file is kept. A timeout lists the session as busy with unknown objects. Any other failure (a sandbox that forbids loopback connections raises `Operation not permitted`, for example) lists it as unreachable, with unknown objects and the error as `unreachable_reason`, because calling it busy would send the user to look at PyMOL.
 5. After all hellos finish, take the registry lock once and remove the stale entries and old temp files under the ownership rule.
-6. Return live sessions (including busy ones) sorted by parsed `started_at`, newest first.
+6. Return live sessions (including busy and unreachable ones) sorted by parsed `started_at`, newest first.
 
 Hellos to different sessions run concurrently so a listing stays fast with several sessions open.
 
@@ -280,7 +280,7 @@ Tools that share a name with agentic-pymol keep its parameters, defaults and ret
 
 | Type | Fields |
 |---|---|
-| `SessionInfo` | `name: str`, `started_at: str` (ISO 8601 UTC), `objects: list[str] \| None` (None when busy), `busy: bool`, `compatible: bool`, `incompatible_reason: str \| None`, `pymol_version: str`, `plugin_version: str`, `selected: bool` |
+| `SessionInfo` | `name: str`, `started_at: str` (ISO 8601 UTC), `objects: list[str] \| None` (None when busy or unreachable), `busy: bool`, `reachable: bool`, `unreachable_reason: str \| None`, `compatible: bool`, `incompatible_reason: str \| None`, `pymol_version: str`, `plugin_version: str`, `selected: bool` |
 | `Status` | `session: str`, `objects: list[str]`, `selections: list[str]`, `frame: int`, `state: int` |
 | `DoResult` | `output: str`, `warnings: list[str]` |
 | `RunResult` | `stdout: str`, `value: Any` |
@@ -346,7 +346,7 @@ Coexistence with agentic-pymol: the plugins use different rc files, ports and st
 
 ### Unit tests (default run, no PyMOL)
 
-- Registry: concurrent name claims from several threads and processes in a temp directory produce distinct names; a stale entry is pruned only when its session ID (or, unparsable, its stat snapshot) still matches under the lock, and a file replaced between read and prune survives; temp-file cleanup; newest-first ordering; a dead PID is pruned; a `hello` timeout on a running PID is listed as busy and not pruned; an incompatible protocol is listed, not pruned.
+- Registry: concurrent name claims from several threads and processes in a temp directory produce distinct names; a stale entry is pruned only when its session ID (or, unparsable, its stat snapshot) still matches under the lock, and a file replaced between read and prune survives; temp-file cleanup; newest-first ordering; a dead PID is pruned; a `hello` timeout on a running PID is listed as busy and not pruned; a `hello` the OS forbids on a running PID is listed as unreachable with the error and not pruned; an incompatible protocol is listed, not pruned.
 - Plugin session-file lifecycle: after `mcp_stop`, a client that was already connected gets `SessionStopped` or a closed connection for its next request and nothing runs; a request that was waiting for the execution lock when `mcp_stop` ran never runs (the fake `cmd` records no call), whichever of `Cancelled` or a closed connection its client sees; `mcp_stop` and the exit handler remove only their own file and leave a file owned by another session in place; the 30-second repair re-claims a deleted file while listening, claims a new name when another session owns its old one, and does nothing after `mcp_stop`.
 - Selection: zero, one and several sessions; one incompatible session (error, nothing selected); `use_session` on an incompatible or unknown session leaves the previous selection unchanged; selected session disappearing; restarted session with the same name not inheriting the selection; case-insensitive `use_session`; a `use_session` issued while a call is in flight does not change that call's target.
 - Plugin dispatch with a fake `pymol.cmd` installed in `sys.modules`: `call` attribute restrictions, `iterate` validation and row cap, serialisation, crash-guard prechecks, token rejection, `request_id` echoed.

@@ -42,6 +42,8 @@ def test_list_sessions_reports_each_session_and_which_one_is_selected(server, pl
         "started_at": plugin_session.record["started_at"],
         "objects": ["1ubq"],
         "busy": False,
+        "reachable": True,
+        "unreachable_reason": None,
         "compatible": True,
         "incompatible_reason": None,
         "pymol_version": "3.1.9",
