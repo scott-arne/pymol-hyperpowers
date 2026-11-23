@@ -362,3 +362,45 @@ def test_registry_runs_under_python_310(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+# A child forked without exec gets copies of the parent's descriptors, and with them a share of
+# the record's lock. It runs under Python 3.10, as in PyMOL, in a process with no other threads.
+FORK_UNDER_310 = (
+    "import importlib.util, os, sys\n"
+    "from pathlib import Path\n"
+    "spec = importlib.util.spec_from_file_location('pymol_hyperpowers.plugin', sys.argv[1])\n"
+    "module = importlib.util.module_from_spec(spec)\n"
+    "sys.modules[spec.name] = module\n"
+    "spec.loader.exec_module(module)\n"
+    "directory = Path(sys.argv[2])\n"
+    "record = {'session_id': 'sid', 'token': 't', 'host': '127.0.0.1', 'port': 1, 'pid': os.getpid(),\n"
+    "          'started_at': '2026-11-20T10:42:07.512Z', 'protocol': 1}\n"
+    "claim = module.claim_name(directory, record)\n"
+    "path = module.record_path(directory, claim.name)\n"
+    "release, hold = os.pipe()\n"
+    "child = os.fork()\n"
+    "if child == 0:\n"
+    "    os.close(hold)\n"
+    "    os.read(release, 1)  # lives until the parent has probed\n"
+    "    os._exit(0)\n"
+    "os.close(release)\n"
+    "held_with_child = not module.lock_free(path)\n"
+    "module.release_record_lock(claim.fd)\n"
+    "freed = module.lock_free(path)\n"
+    "os.close(hold)\n"
+    "os.waitpid(child, 0)\n"
+    "print(held_with_child, freed)\n"
+)
+
+
+def test_a_forked_child_does_not_keep_the_records_lock_after_the_session_releases_it(tmp_path):
+    result = subprocess.run(
+        [python310(), "-I", "-c", FORK_UNDER_310, str(PLUGIN_PATH), str(tmp_path / "sessions")],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["True", "True"]

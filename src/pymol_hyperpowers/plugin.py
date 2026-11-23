@@ -438,21 +438,46 @@ def try_claim_locked(directory: Path, name: str, record: dict[str, Any]) -> int 
     data = (json.dumps({**record, "name": name, LOCK_FIELD: True}, indent=2) + "\n").encode("utf-8")
     temp = directory / f"{CLAIM_PREFIX}{uuid.uuid4().hex}{CLAIM_SUFFIX}"
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    _RECORD_LOCK_FDS.add(fd)
     try:
         with open(fd, "wb", closefd=False) as handle:
             handle.write(data)
         fcntl.flock(fd, fcntl.LOCK_EX)
         record_path(directory, name).hardlink_to(temp)
     except FileExistsError:
-        os.close(fd)
+        release_record_lock(fd)
         return None
     except BaseException:
-        os.close(fd)
+        release_record_lock(fd)
         raise
     finally:
         with contextlib.suppress(FileNotFoundError):
             temp.unlink()
     return fd
+
+
+def release_record_lock(fd: int) -> None:
+    """Close ``fd``, a descriptor ``try_claim_locked`` returned, releasing its record's lock."""
+    _RECORD_LOCK_FDS.discard(fd)
+    os.close(fd)
+
+
+# Descriptors that hold or are about to hold a record's lock in this process. A child forked
+# without exec shares their locks, and would keep a session that quit looking alive for as long
+# as the child runs, so the child closes its copies; the parent's locks are unaffected. Exec'd
+# children never see them: Python opens descriptors close-on-exec. C code that calls fork()
+# directly skips this handler.
+_RECORD_LOCK_FDS: set[int] = set()
+
+
+def _close_record_locks_in_child() -> None:
+    for fd in _RECORD_LOCK_FDS:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    _RECORD_LOCK_FDS.clear()
+
+
+os.register_at_fork(after_in_child=_close_record_locks_in_child)
 
 
 class Claim(NamedTuple):
@@ -2165,7 +2190,7 @@ class PluginSession:
         """Keep ``fd`` as the descriptor holding the record's lock, closing the one it replaces."""
         old, self._record_lock_fd = self._record_lock_fd, fd
         if old is not None:
-            os.close(old)
+            release_record_lock(old)
 
     def _repair_loop(self) -> None:
         while not self._repair_wake.wait(REPAIR_INTERVAL_S):
