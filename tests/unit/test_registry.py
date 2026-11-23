@@ -98,6 +98,28 @@ def test_a_dead_pid_is_pruned_without_a_hello(state_dir):
     assert not path.exists()
 
 
+def test_a_free_lock_is_pruned_without_a_hello_even_while_its_pid_runs(state_dir):
+    # The PID now belongs to another process and something answers on the port; the free lock still
+    # shows that the session ended.
+    with RawServer(hello_reply("Ghost-sid")) as server:
+        path = write_record(state_dir / "sessions", "Ghost", port=server.port, holds_lock=True)
+        assert registry.list_sessions() == []
+    assert server.requests == []
+    assert not path.exists()
+
+
+def test_a_held_lock_is_confirmed_by_hello(state_dir):
+    with RawServer(hello_reply("Held-sid")) as server:
+        path = write_record(state_dir / "sessions", "Held", port=server.port, holds_lock=True)
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            plugin.fcntl.flock(fd, plugin.fcntl.LOCK_EX)
+            assert names(registry.list_sessions()) == ["Held"]
+        finally:
+            os.close(fd)
+    assert len(server.requests) == 1
+
+
 def test_a_refused_connection_is_pruned(state_dir):
     path = write_record(state_dir / "sessions", "Pauling", port=free_port())
     assert registry.list_sessions() == []
@@ -215,9 +237,9 @@ def test_hellos_run_concurrently(state_dir):
 
 
 def test_pid_running():
-    assert registry.pid_running(os.getpid())
-    assert not registry.pid_running(dead_pid())
-    assert not registry.pid_running(0)
+    assert plugin.pid_running(os.getpid())
+    assert not plugin.pid_running(dead_pid())
+    assert not plugin.pid_running(0)
 
 
 def test_started_key_orders_unreadable_times_last():
@@ -232,4 +254,4 @@ def test_an_out_of_range_pid_is_pruned_and_does_not_hide_a_live_session(plugin_s
 
 
 def test_an_out_of_range_pid_is_not_running():
-    assert not registry.pid_running(10**100)
+    assert not plugin.pid_running(10**100)

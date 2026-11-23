@@ -43,24 +43,92 @@ def test_state_dir_prefers_the_override_then_xdg_then_home(monkeypatch, tmp_path
     assert plugin.state_dir() == tmp_path / "home" / ".local" / "state" / "pymol-hyperpowers"
 
 
+def write_record(directory, name, **fields):
+    """A record written without a claim, so no descriptor holds its lock."""
+    plugin.ensure_sessions_dir(directory)
+    path = directory / f"{name}.json"
+    path.write_text(json.dumps({**make_record(f"{name}-sid"), "name": name, **fields}))
+    return path
+
+
+def exited_pid():
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait()
+    return process.pid
+
+
 def test_claim_writes_a_complete_private_record_and_leaves_no_temp_file(tmp_path):
     directory = tmp_path / "sessions"
-    assert plugin.claim_name(directory, make_record(), names=("Franklin",)) == "Franklin"
+    assert plugin.claim_name(directory, make_record(), names=("Franklin",)).name == "Franklin"
     path = directory / "Franklin.json"
-    assert json.loads(path.read_text()) == {**make_record(), "name": "Franklin"}
+    assert json.loads(path.read_text()) == {**make_record(), "name": "Franklin", "holds_lock": True}
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
     assert sorted(p.name for p in directory.iterdir()) == [".lock", "Franklin.json"]
 
 
+def test_a_claimed_record_is_locked_until_its_descriptor_closes(tmp_path):
+    directory = tmp_path / "sessions"
+    claim = plugin.claim_name(directory, make_record(), names=("Franklin",))
+    assert not plugin.session_exited(plugin.read_entry(directory / "Franklin.json"))
+    os.close(claim.fd)
+    assert plugin.session_exited(plugin.read_entry(directory / "Franklin.json"))
+
+
 def test_taken_names_fall_through_to_suffixes(tmp_path):
     directory = tmp_path / "sessions"
     names = ("Franklin", "Pauling")
-    first = plugin.claim_name(directory, make_record("a"), names=names)
-    second = plugin.claim_name(directory, make_record("b"), names=names)
-    third = plugin.claim_name(directory, make_record("c"), names=names, rng=random.Random(0))
+    first = plugin.claim_name(directory, make_record("a"), names=names).name
+    second = plugin.claim_name(directory, make_record("b"), names=names).name
+    third = plugin.claim_name(directory, make_record("c"), names=names, rng=random.Random(0)).name
     assert {first, second} == {"Franklin", "Pauling"}
     assert third in {"Franklin-2", "Pauling-2"}
+
+
+def test_claim_removes_records_without_the_lock_field_whose_process_has_exited(tmp_path):
+    # Records from plugins that hold no lock fall back to the PID check.
+    directory = tmp_path / "sessions"
+    write_record(directory, "Franklin", pid=exited_pid())
+    write_record(directory, "Pauling", pid=exited_pid())
+    write_record(directory, "Hodgkin")
+    assert plugin.claim_name(directory, make_record("new"), names=("Franklin",)).name == "Franklin"
+    assert json.loads((directory / "Franklin.json").read_text())["session_id"] == "new"
+    assert sorted(p.name for p in directory.glob("*.json")) == ["Franklin.json", "Hodgkin.json"]
+
+
+def test_claim_removes_a_record_whose_lock_is_free_even_while_its_pid_runs(tmp_path):
+    # A free lock means the owner died, whatever process now has its PID.
+    directory = tmp_path / "sessions"
+    write_record(directory, "Franklin", holds_lock=True)
+    assert plugin.claim_name(directory, make_record("new"), names=("Franklin",)).name == "Franklin"
+    assert json.loads((directory / "Franklin.json").read_text())["session_id"] == "new"
+
+
+def test_claim_keeps_a_record_whose_lock_is_held_even_if_its_pid_is_gone(tmp_path):
+    directory = tmp_path / "sessions"
+    path = write_record(directory, "Franklin", holds_lock=True, pid=exited_pid())
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        plugin.fcntl.flock(fd, plugin.fcntl.LOCK_EX)
+        assert plugin.claim_name(directory, make_record("new"), names=("Franklin",)).name == "Franklin-2"
+    finally:
+        os.close(fd)
+    assert json.loads(path.read_text())["session_id"] == "Franklin-sid"
+
+
+def test_claim_removes_old_claim_files_and_keeps_young_ones(tmp_path):
+    # A PyMOL killed mid-claim leaves its temp file behind.
+    directory = tmp_path / "sessions"
+    plugin.ensure_sessions_dir(directory)
+    old = directory / ".claim-old.tmp"
+    young = directory / ".claim-young.tmp"
+    old.write_text("{}")
+    young.write_text("{}")
+    long_ago = time.time() - 120
+    os.utime(old, (long_ago, long_ago))
+    plugin.claim_name(directory, make_record(), names=("Franklin",))
+    assert not old.exists()
+    assert young.exists()
 
 
 def test_claim_refuses_an_empty_name_list(tmp_path):
@@ -74,7 +142,7 @@ def test_concurrent_claims_from_threads_get_distinct_names(tmp_path):
     lock = threading.Lock()
 
     def claim(i):
-        name = plugin.claim_name(directory, make_record(f"sid-{i}"))
+        name = plugin.claim_name(directory, make_record(f"sid-{i}")).name
         with lock:
             names.append(name)
 
@@ -94,7 +162,8 @@ CLAIM_IN_CHILD = (
     "from pymol_hyperpowers import plugin\n"
     "record = {'session_id': sys.argv[2], 'token': 't', 'host': '127.0.0.1', 'port': 1, 'pid': 1,\n"
     "          'started_at': '2026-11-20T10:42:07.512Z', 'protocol': 1}\n"
-    "print(plugin.claim_name(Path(sys.argv[1]), record, names=('Franklin', 'Pauling', 'Perutz')))\n"
+    "print(plugin.claim_name(Path(sys.argv[1]), record, names=('Franklin', 'Pauling', 'Perutz')).name, flush=True)\n"
+    "sys.stdin.read()  # hold the record's lock until the parent has every name\n"
 )
 
 
@@ -102,11 +171,16 @@ def test_concurrent_claims_from_processes_get_distinct_names(tmp_path):
     directory = tmp_path / "sessions"
     children = [
         subprocess.Popen(
-            [sys.executable, "-c", CLAIM_IN_CHILD, str(directory), f"sid-{i}"], stdout=subprocess.PIPE, text=True
+            [sys.executable, "-c", CLAIM_IN_CHILD, str(directory), f"sid-{i}"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
         )
         for i in range(6)
     ]
-    names = [child.communicate(timeout=60)[0].strip() for child in children]
+    names = [child.stdout.readline().strip() for child in children]
+    for child in children:
+        child.communicate(timeout=60)
     assert len(set(names)) == 6
     assert sum(name.endswith("-2") for name in names) == 3
 
@@ -215,7 +289,7 @@ REGISTRY_UNDER_310 = (
     "directory = Path(sys.argv[2])\n"
     "record = {'session_id': 'sid', 'token': 't', 'host': '127.0.0.1', 'port': 1, 'pid': 1,\n"
     "          'started_at': '2026-11-20T10:42:07.512Z', 'protocol': 1}\n"
-    "name = module.claim_name(directory, record)\n"
+    "name = module.claim_name(directory, record).name\n"
     "assert module.check_own_record(directory, name, 'sid') == 'ok'\n"
     "assert module.remove_own_record(directory, name, 'sid')\n"
     "print('ok')\n"

@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from pymol_hyperpowers import app, cli
+from pymol_hyperpowers import app, cli, plugin
 from support.live import STARTUP_TIMEOUT_S, HeadlessPymol, pymol_executable, wait_for_sessions
 from support.mcp_client import tool_error, tool_value
 
@@ -99,3 +99,37 @@ def test_a_session_that_quit_is_pruned_at_the_next_listing(two_pymols, state_dir
     pymols[0].quit()
     assert first not in [session.address.name for session in wait_for_sessions(state_dir, 1)]
     assert not (state_dir / "sessions" / f"{first}.json").exists()
+
+
+def test_a_running_session_holds_its_records_lock_and_a_killed_one_does_not(state_dir, tmp_path):
+    pymol = HeadlessPymol(pymol_executable(), state_dir, tmp_path / "pymol.log")
+    try:
+        [session] = wait_for_sessions(state_dir, 1)
+        path = state_dir / "sessions" / f"{session.address.name}.json"
+        assert not plugin.session_exited(plugin.read_entry(path))
+    finally:
+        pymol.kill()
+    assert plugin.session_exited(plugin.read_entry(path))
+
+
+def test_a_starting_session_removes_the_record_of_one_that_quit(state_dir, tmp_path):
+    # Without any listing in between, records of quit sessions would pile up until an agent lists.
+    executable = pymol_executable()
+    first = HeadlessPymol(executable, state_dir, tmp_path / "first.log")
+    try:
+        [session] = wait_for_sessions(state_dir, 1)
+    finally:
+        first.quit()
+    stale = state_dir / "sessions" / f"{session.address.name}.json"
+    assert stale.exists()  # PyMOL's quit skipped the atexit handler
+    log = tmp_path / "second.log"
+    second = HeadlessPymol(executable, state_dir, log)
+    try:
+        deadline = time.monotonic() + STARTUP_TIMEOUT_S
+        while "this session is" not in log.read_text() and time.monotonic() < deadline:
+            assert second.process.poll() is None, log.read_text()
+            time.sleep(0.2)
+        assert "this session is" in log.read_text()
+        assert not stale.exists()
+    finally:
+        second.quit()

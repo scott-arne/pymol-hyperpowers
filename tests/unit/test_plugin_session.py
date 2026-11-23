@@ -77,6 +77,7 @@ def test_start_claims_a_private_record_and_prints_the_name_but_never_the_token(s
         "protocol": plugin.PROTOCOL_VERSION,
         "plugin_version": plugin.PLUGIN_VERSION,
         "pymol_version": "3.1.9",
+        "holds_lock": True,
     }
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", record["started_at"])
     assert session.name in plugin.SCIENTIST_NAMES
@@ -123,6 +124,22 @@ def test_stop_removes_its_own_record(plugin_session):
     assert not path.exists()
 
 
+def record_exited(session):
+    return plugin.session_exited(plugin.read_entry(session.record_file))
+
+
+def test_a_listening_session_holds_its_records_lock(plugin_session):
+    assert not record_exited(plugin_session)
+
+
+def test_stop_releases_the_records_lock(plugin_session, tmp_path):
+    # A second link to the record's file outlives the removal, so its lock can still be probed.
+    witness = tmp_path / "witness.json"
+    os.link(plugin_session.record_file, witness)
+    plugin_session.stop()
+    assert plugin.lock_free(witness)
+
+
 def test_stop_and_the_exit_handler_leave_a_record_another_session_owns(plugin_session):
     path = plugin_session.record_file
     owned_by_someone_else(path)
@@ -149,6 +166,15 @@ def test_repair_reclaims_a_deleted_record_while_listening(plugin_session):
     plugin_session.record_file.unlink()
     assert plugin_session.repair_once() == "reclaimed"
     assert json.loads(plugin_session.record_file.read_text())["session_id"] == plugin_session.session_id
+    assert not record_exited(plugin_session)
+
+
+def test_repair_releases_the_lock_on_the_record_it_replaced(plugin_session, tmp_path):
+    witness = tmp_path / "witness.json"
+    os.link(plugin_session.record_file, witness)
+    plugin_session.record_file.unlink()
+    assert plugin_session.repair_once() == "reclaimed"
+    assert plugin.lock_free(witness)
 
 
 def test_repair_claims_a_new_name_when_another_session_owns_the_old_one(plugin_session, capsys):
@@ -160,6 +186,7 @@ def test_repair_claims_a_new_name_when_another_session_owns_the_old_one(plugin_s
     assert plugin_session.name != old_name
     assert json.loads(old_path.read_text())["session_id"] == "someone-else"
     assert json.loads(plugin_session.record_file.read_text())["session_id"] == plugin_session.session_id
+    assert not record_exited(plugin_session)
     assert f'this session is "{plugin_session.name}"' in capsys.readouterr().out
     assert hello(plugin_session)["value"]["name"] == plugin_session.name
 

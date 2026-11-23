@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import os
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -55,21 +54,6 @@ class LiveSession:
         return self.address.session_id
 
 
-def pid_running(pid: int) -> bool:
-    """True if a process with ``pid`` exists."""
-    if pid <= 0:
-        return False  # os.kill(0, ...) would signal this process group
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # it exists, under another user
-    except OverflowError:
-        return False  # a PID beyond the platform's PID type cannot belong to a process
-    return True
-
-
 def incompatibility(protocol: object) -> str | None:
     """Why a plugin speaking ``protocol`` cannot be used, or None when it can."""
     if protocol == PROTOCOL_VERSION:
@@ -101,11 +85,12 @@ def read_entries(directory: Path) -> tuple[list[plugin.RegistryEntry], list[Path
 def confirm(entry: plugin.RegistryEntry, timeout: float) -> LiveSession | None:
     """Judge one entry.
 
-    :returns: The live session, or None when the entry is stale: unparsable, its PID gone, its
-        connection refused, its token rejected, or its reply naming another session ID.
+    :returns: The live session, or None when the entry is stale: unparsable, its session ended
+        (``plugin.session_exited``), its connection refused, its token rejected, or its reply
+        naming another session ID.
     """
     record = entry.record
-    if record is None or not pid_running(record["pid"]):
+    if record is None or plugin.session_exited(entry):
         return None
     address = SessionAddress.from_record(record)
     started_at = str(record["started_at"])

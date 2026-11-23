@@ -96,19 +96,28 @@ Every removal re-reads the target under the lock and removes it only if it is st
 
 `FileNotFoundError` during removal is ignored. `fcntl` limits the registry to POSIX systems (macOS and Linux), which matches the platform constraint above.
 
+### Session liveness
+
+A plugin holds an exclusive `fcntl.flock` on its own record file for as long as it listens: it locks the claim's temp file before linking it into place, keeps that descriptor open, and closes it after `mcp_stop` removes the record. The kernel releases the lock however the process ends (quit, kill or crash), and a process that later reuses the PID cannot hold it. Records written this way carry `"holds_lock": true`. A record's session has ended when:
+
+- it carries `holds_lock` and a non-blocking shared `flock` on it succeeds (shared, so two checkers probing at once do not mistake each other for the owner); or
+- it lacks the field (a plugin that holds no lock wrote it) and its PID is not running (`os.kill(pid, 0)` raises `ProcessLookupError`, or the PID is out of range).
+
+The probe needs only to open the file, so it works in a sandbox that forbids signalling other processes. A process forked from PyMOL without `exec` shares the lock, so its record looks alive until that child exits too; the server's `hello` checks still apply to it.
+
 ### Plugin startup
 
 1. Bind a listening socket on `127.0.0.1:0` and read back the assigned port.
 2. Generate a session ID (UUID4) and a token (`secrets.token_urlsafe(32)`).
-3. Claim a name, under the registry lock. Candidates are drawn in random order from a built-in list of scientists' surnames (at least 80; single capitalised ASCII words; mostly crystallographers, structural biologists and chemists, for example Franklin, Pauling, Perutz, Hodgkin, Lonsdale, Yonath, Ramachandran). For each candidate: write the full session record to a temp file `.claim-<uuid>.tmp` in the directory with mode 0600, then `os.link` it to `<Name>.json`. `FileExistsError` means the name is taken (live or stale); try the next candidate. After success, unlink the temp file. If every name is taken, append `-2`, `-3`, and so on to names from the list.
+3. Claim a name, under the registry lock. First remove, under the ownership rule, every parsable record whose session has ended (see Session liveness), and every `.claim-*.tmp` file older than 60 seconds (left by a PyMOL killed mid-claim); unparsable files and records of live sessions are left to the server's listing. Without this, the records of sessions that quit (step 8) would pile up while no agent lists sessions. Candidates are drawn in random order from a built-in list of scientists' surnames (at least 80; single capitalised ASCII words; mostly crystallographers, structural biologists and chemists, for example Franklin, Pauling, Perutz, Hodgkin, Lonsdale, Yonath, Ramachandran). For each candidate: write the full session record to a temp file `.claim-<uuid>.tmp` in the directory with mode 0600, take an exclusive `flock` on its descriptor, then `os.link` it to `<Name>.json`; keep the descriptor open while listening. `FileExistsError` means the name is taken (live or stale); try the next candidate. After success, unlink the temp file. If every name is taken, append `-2`, `-3`, and so on to names from the list.
 4. Print `pymol-hyperpowers: this session is "Franklin" (127.0.0.1:53817)`. Never print the token.
 5. Where a Qt main window exists, prefix the window title with the name (`Franklin - PyMOL`), on the main thread, best effort.
 6. Start the accept loop on a daemon thread.
 7. Register PyMOL commands: `mcp_status` (prints name, port, state file, number of connected clients), `mcp_stop` (revokes the session as described below), `mcp_start` (starts again with a new session ID and token, claiming a new name).
 
-`mcp_stop` revokes all agent access to this PyMOL, in this order: mark the session stopped, so dispatch answers every further request on any connection with a `SessionStopped` error; mark every request waiting for the execution lock cancelled, so none of them runs when it would acquire the lock; close the listening socket and every accepted connection; discard the token; remove its own session file under the ownership rule; print `pymol-hyperpowers: session "Franklin" stopped`. A request already running is not interrupted; it finishes, and its response is dropped because its connection is closed. A client whose request was waiting sees either a `Cancelled` error or a closed connection, depending on timing; in both cases that request did not run. Clients that reconnect find nothing listening, and after `mcp_start` the old token no longer matches.
-8. Register an `atexit` handler that removes the session file under the ownership rule.
-9. While listening, every 30 seconds, check the session file. If it is missing, re-claim the same name (under the lock, through the same temp-file-and-hard-link step). If that link fails, or the file holds a different session ID, another session owns the name: claim a new name, print the new console line, and update the window title. The check stops when listening stops, so it never recreates a file after `mcp_stop`, and it never overwrites another session's file.
+`mcp_stop` revokes all agent access to this PyMOL, in this order: mark the session stopped, so dispatch answers every further request on any connection with a `SessionStopped` error; mark every request waiting for the execution lock cancelled, so none of them runs when it would acquire the lock; close the listening socket and every accepted connection; discard the token; remove its own session file under the ownership rule, then close the descriptor that holds its lock; print `pymol-hyperpowers: session "Franklin" stopped`. A request already running is not interrupted; it finishes, and its response is dropped because its connection is closed. A client whose request was waiting sees either a `Cancelled` error or a closed connection, depending on timing; in both cases that request did not run. Clients that reconnect find nothing listening, and after `mcp_start` the old token no longer matches.
+8. Register an `atexit` handler that removes the session file under the ownership rule. It runs only when Python shuts down normally, as when a headless PyMOL run ends without `-p`. PyMOL's `quit` (the command, closing the GUI window, and the end of stdin under `-p`) exits from C without running `atexit` handlers, so a session that quit leaves its file; the next listing (server side) or the next plugin startup (step 3) removes it.
+9. While listening, every 30 seconds, check the session file. If it is missing, re-claim the same name (under the lock, through the same temp-file-and-hard-link step). If that link fails, or the file holds a different session ID, another session owns the name: claim a new name, print the new console line, and update the window title. Either way the new file's descriptor now holds the session's lock, and the old descriptor is closed. The check stops when listening stops, so it never recreates a file after `mcp_stop`, and it never overwrites another session's file.
 
 `PYMOL_HP_AUTOSTART=0` loads the plugin and registers the commands without listening; `mcp_start` then starts it. If the state directory cannot be created or written, or the interpreter is older than Python 3.10, the plugin prints why and does not listen.
 
@@ -125,7 +134,8 @@ Every removal re-reads the target under the lock and removes it only if it is st
   "started_at": "2026-11-20T10:42:07.512Z",
   "protocol": 1,
   "plugin_version": "0.1.0",
-  "pymol_version": "3.1.9"
+  "pymol_version": "3.1.9",
+  "holds_lock": true
 }
 ```
 
@@ -135,8 +145,8 @@ Every removal re-reads the target under the lock and removes it only if it is st
 
 1. Read every `*.json` file in the directory, recording each file's `stat` snapshot. Note `.claim-*.tmp` files older than 60 seconds for removal.
 2. For each parsable record, connect to its port and send `hello` with its token, with a 2-second timeout. The reply carries the session ID, protocol version, plugin and PyMOL versions, and the loaded object names. The plugin answers identity fields without touching PyMOL; for the object names it tries `cmd.lock_api` for at most 0.5 s and reports `objects: null, busy: true` if PyMOL holds the lock (a long ray trace, for example).
-3. The entry is stale when the record does not parse, the record's PID is not running (`os.kill(pid, 0)` raises `ProcessLookupError`), the connection is refused, the token is rejected, or the session ID in the reply differs from the record.
-4. A `hello` that fails on a running PID for any other reason is not stale either, and its file is kept. A timeout lists the session as busy with unknown objects. Any other failure (a sandbox that forbids loopback connections raises `Operation not permitted`, for example) lists it as unreachable, with unknown objects and the error as `unreachable_reason`, because calling it busy would send the user to look at PyMOL.
+3. The entry is stale when the record does not parse, the record's session has ended (see Session liveness; no `hello` is sent), the connection is refused, the token is rejected, or the session ID in the reply differs from the record.
+4. A `hello` that fails on a live session for any other reason is not stale either, and its file is kept. A timeout lists the session as busy with unknown objects. Any other failure (a sandbox that forbids loopback connections raises `Operation not permitted`, for example) lists it as unreachable, with unknown objects and the error as `unreachable_reason`, because calling it busy would send the user to look at PyMOL.
 5. After all hellos finish, take the registry lock once and remove the stale entries and old temp files under the ownership rule.
 6. Return live sessions (including busy and unreachable ones) sorted by parsed `started_at`, newest first.
 
@@ -346,7 +356,7 @@ Coexistence with agentic-pymol: the plugins use different rc files, ports and st
 
 ### Unit tests (default run, no PyMOL)
 
-- Registry: concurrent name claims from several threads and processes in a temp directory produce distinct names; a stale entry is pruned only when its session ID (or, unparsable, its stat snapshot) still matches under the lock, and a file replaced between read and prune survives; temp-file cleanup; newest-first ordering; a dead PID is pruned; a `hello` timeout on a running PID is listed as busy and not pruned; a `hello` the OS forbids on a running PID is listed as unreachable with the error and not pruned; an incompatible protocol is listed, not pruned.
+- Registry: concurrent name claims from several threads and processes in a temp directory produce distinct names; a stale entry is pruned only when its session ID (or, unparsable, its stat snapshot) still matches under the lock, and a file replaced between read and prune survives; temp-file cleanup; newest-first ordering; a dead PID is pruned; a `hello` timeout on a running PID is listed as busy and not pruned; a `hello` the OS forbids on a running PID is listed as unreachable with the error and not pruned; an incompatible protocol is listed, not pruned; a name claim first removes records whose session ended and claim files older than 60 seconds; a record whose lock is free is stale even while its PID runs, a record whose lock is held is kept even if its PID is gone, and a record without `holds_lock` falls back to the PID check; a session holds its record's lock while listening, moves it to a reclaimed or renamed record, and releases it on `mcp_stop`.
 - Plugin session-file lifecycle: after `mcp_stop`, a client that was already connected gets `SessionStopped` or a closed connection for its next request and nothing runs; a request that was waiting for the execution lock when `mcp_stop` ran never runs (the fake `cmd` records no call), whichever of `Cancelled` or a closed connection its client sees; `mcp_stop` and the exit handler remove only their own file and leave a file owned by another session in place; the 30-second repair re-claims a deleted file while listening, claims a new name when another session owns its old one, and does nothing after `mcp_stop`.
 - Selection: zero, one and several sessions; one incompatible session (error, nothing selected); `use_session` on an incompatible or unknown session leaves the previous selection unchanged; selected session disappearing; restarted session with the same name not inheriting the selection; case-insensitive `use_session`; a `use_session` issued while a call is in flight does not change that call's target.
 - Plugin dispatch with a fake `pymol.cmd` installed in `sys.modules`: `call` attribute restrictions, `iterate` validation and row cap, serialisation, crash-guard prechecks, token rejection, `request_id` echoed.
@@ -360,7 +370,7 @@ Coexistence with agentic-pymol: the plugins use different rc files, ports and st
 
 ### Live tests (`pytest -m live`, opt-in)
 
-- Start two headless PyMOLs (`$PYMOL_HP_PYMOL -cqk` running `plugin.py`) with a temp `PYMOL_HP_STATE_DIR`. Check distinct names, newest-first listing, the ambiguity error, `use_session`, and pruning after one PyMOL is killed.
+- Start two headless PyMOLs (`$PYMOL_HP_PYMOL -cqk` running `plugin.py`) with a temp `PYMOL_HP_STATE_DIR`. Check distinct names, newest-first listing, the ambiguity error, `use_session`, pruning after one PyMOL is killed, a running PyMOL holding its record's lock and a killed one not, and a starting PyMOL removing the file of one that quit, with no listing in between.
 - Call every tool once against a real session (fetching from RCSB is replaced by loading a small structure file shipped in `tests/data`; one `fetch` test is additionally marked `network`).
 - Requesting `-m live` with no live test passing is a failure, not a run of skips.
 

@@ -238,6 +238,8 @@ LOCK_NAME = ".lock"
 CLAIM_PREFIX = ".claim-"
 CLAIM_SUFFIX = ".tmp"
 TEMP_CLAIM_MAX_AGE_S = 60.0
+# Set in records whose session holds a lock on the record file for its lifetime; see session_exited.
+LOCK_FIELD = "holds_lock"
 
 # The fields a record must hold, with their JSON types; anything less is unparsable.
 RECORD_FIELDS: dict[str, type] = {
@@ -422,26 +424,106 @@ def remove_if_owned_locked(path: Path, *, session_id: str | None = None, snapsho
     return True
 
 
-def try_claim_locked(directory: Path, name: str, record: dict[str, Any]) -> bool:
-    """Claim ``name`` by hard-linking a complete record into place. The caller holds the registry lock.
+def try_claim_locked(directory: Path, name: str, record: dict[str, Any]) -> int | None:
+    """Claim ``name`` by hard-linking a complete, locked record into place. The caller holds the registry lock.
+
+    The record carries ``holds_lock`` and is locked before it is linked, so no one ever sees it
+    unlocked while its session lives; see ``session_exited``.
 
     :param record: The session record; its ``name`` field is set to ``name``.
-    :returns: True if the name was free and now holds this record; False if a file already holds it.
+    :returns: The descriptor that holds the record's lock, to keep open for the session's lifetime;
+        or None when a file already holds ``name``.
     :raises OSError: When the directory cannot be written or does not support hard links.
     """
-    data = (json.dumps({**record, "name": name}, indent=2) + "\n").encode("utf-8")
+    data = (json.dumps({**record, "name": name, LOCK_FIELD: True}, indent=2) + "\n").encode("utf-8")
     temp = directory / f"{CLAIM_PREFIX}{uuid.uuid4().hex}{CLAIM_SUFFIX}"
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(fd, "wb") as handle:
+        with open(fd, "wb", closefd=False) as handle:
             handle.write(data)
+        fcntl.flock(fd, fcntl.LOCK_EX)
         record_path(directory, name).hardlink_to(temp)
     except FileExistsError:
-        return False
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
     finally:
         with contextlib.suppress(FileNotFoundError):
             temp.unlink()
+    return fd
+
+
+class Claim(NamedTuple):
+    """A claimed name and the descriptor that holds its record's lock."""
+
+    name: str
+    fd: int
+
+
+def pid_running(pid: int) -> bool:
+    """True if a process with ``pid`` exists."""
+    if pid <= 0:
+        return False  # os.kill(0, ...) would signal this process group
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # it exists, under another user
+    except OverflowError:
+        return False  # a PID beyond the platform's PID type cannot belong to a process
     return True
+
+
+def lock_free(path: Path) -> bool:
+    """True when no one holds a lock on ``path``; False when someone does or it cannot be opened."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        # Shared, so two checkers probing at once do not mistake each other for the owner.
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)  # also releases the probe's lock
+    return True
+
+
+def session_exited(entry: RegistryEntry) -> bool:
+    """True when the session that wrote this record has certainly ended; False for an unparsable entry.
+
+    A record with ``holds_lock`` ended when its lock is free: the kernel releases the lock however
+    the owner dies, and a process that reused the PID cannot hold it. A record without the field
+    comes from a plugin that holds no lock, and ended when its PID is not running.
+    """
+    record = entry.record
+    if record is None:
+        return False
+    if record.get(LOCK_FIELD) is True:
+        return lock_free(entry.path)
+    return not pid_running(record["pid"])
+
+
+def remove_leftovers_locked(directory: Path, now: float | None = None) -> None:
+    """Remove the records of ended sessions and old claim files. The caller holds the registry lock.
+
+    PyMOL's ``quit`` exits from C without running ``atexit`` handlers, so a session that quit
+    leaves its record behind, and one killed mid-claim leaves its claim file. Removing those here
+    keeps them from piling up while no agent lists sessions (the server prunes when it lists).
+    Unparsable files and unreachable sessions are left to the server's fuller check.
+    """
+    moment = time.time() if now is None else now
+    for path in directory.iterdir():
+        if is_claim_file(path):
+            remove_old_claim_locked(path, moment)
+        elif path.suffix == ".json":
+            entry = read_entry(path)
+            if entry is not None and entry.record is not None and session_exited(entry):
+                remove_if_owned_locked(path, session_id=entry.record["session_id"])
 
 
 def candidate_names(names: Sequence[str], rng: random.Random) -> Iterator[str]:
@@ -459,14 +541,14 @@ def claim_name(
     record: dict[str, Any],
     names: Sequence[str] = SCIENTIST_NAMES,
     rng: random.Random | None = None,
-) -> str:
-    """Claim the first free candidate name for ``record``.
+) -> Claim:
+    """Claim the first free candidate name for ``record``, first removing what ended sessions left.
 
     :param directory: The sessions directory; created if missing.
     :param record: The session record without its name.
     :param names: Base names to draw from.
     :param rng: Shuffles the names; defaults to ``random.SystemRandom()``.
-    :returns: The claimed name.
+    :returns: The claimed name and the descriptor holding its record's lock.
     :raises ValueError: When ``names`` is empty.
     :raises OSError: When the directory cannot be created or written.
     """
@@ -475,9 +557,11 @@ def claim_name(
     ensure_sessions_dir(directory)
     chooser = rng if rng is not None else random.SystemRandom()
     with registry_lock(directory):
+        remove_leftovers_locked(directory)
         for name in candidate_names(names, chooser):
-            if try_claim_locked(directory, name, record):
-                return name
+            fd = try_claim_locked(directory, name, record)
+            if fd is not None:
+                return Claim(name, fd)
     raise RuntimeError("candidate_names ended")  # it yields without end
 
 
@@ -1972,6 +2056,7 @@ class PluginSession:
         self.record: dict[str, Any] = {}
         self.listening = False
         self._repair_wake = threading.Event()
+        self._record_lock_fd: int | None = None  # holds the record's lock while listening
 
     @property
     def name(self) -> str:
@@ -2026,7 +2111,7 @@ class PluginSession:
             "pymol_version": pymol_version(),
         }
         try:
-            record["name"] = claim_name(self.directory, record, self._names, self._rng)
+            record["name"], self._record_lock_fd = claim_name(self.directory, record, self._names, self._rng)
         except OSError as e:
             listener.stop()
             print(
@@ -2052,12 +2137,17 @@ class PluginSession:
         self.listener.stop()
         self._repair_wake.set()
         self.remove_record()
+        self._hold_record_lock(None)  # after the removal, so the record is never seen unlocked
         atexit.unregister(self.remove_record)
         set_window_title(None)
         print(f'pymol-hyperpowers: session "{self.name}" stopped')
 
     def remove_record(self) -> bool:
         """Remove this session's record if it still holds this session's ID. Also the ``atexit`` handler.
+
+        PyMOL's ``quit`` exits from C without running ``atexit`` handlers, so as the handler this
+        runs only when Python shuts down normally; ``remove_leftovers_locked`` and the server's
+        pruning remove the records of sessions that quit.
 
         :returns: True if a file was removed.
         """
@@ -2070,6 +2160,12 @@ class PluginSession:
                 return remove_if_owned_locked(record_path(self.directory, self.name), session_id=self.session_id)
         except OSError:
             return False
+
+    def _hold_record_lock(self, fd: int | None) -> None:
+        """Keep ``fd`` as the descriptor holding the record's lock, closing the one it replaces."""
+        old, self._record_lock_fd = self._record_lock_fd, fd
+        if old is not None:
+            os.close(old)
 
     def _repair_loop(self) -> None:
         while not self._repair_wake.wait(REPAIR_INTERVAL_S):
@@ -2098,10 +2194,15 @@ class PluginSession:
                 status = check_own_record(self.directory, old, self.session_id)
                 if status == "ok":
                     return "ok"
-                if status == "missing" and try_claim_locked(self.directory, old, self.record):
-                    return "reclaimed"
+                if status == "missing":
+                    fd = try_claim_locked(self.directory, old, self.record)
+                    if fd is not None:
+                        self._hold_record_lock(fd)
+                        return "reclaimed"
                 for name in candidate_names(self._names, self._rng):
-                    if try_claim_locked(self.directory, name, self.record):
+                    fd = try_claim_locked(self.directory, name, self.record)
+                    if fd is not None:
+                        self._hold_record_lock(fd)
                         self.record["name"] = name  # hello sees it too: the listener shares this dict
                         break
         except OSError:
