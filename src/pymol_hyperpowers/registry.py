@@ -26,7 +26,7 @@ MAX_PARALLEL_HELLOS = 16
 
 @dataclass(frozen=True)
 class LiveSession:
-    """A session that answered its ``hello``, or whose process is alive though its ``hello`` failed.
+    """A session that answered its ``hello``, or that has not exited though its ``hello`` failed.
 
     ``busy`` means PyMOL is occupied: the plugin said so, or ``hello`` timed out. ``reachable`` is
     False when ``hello`` failed for another reason, which ``unreachable_reason`` gives.
@@ -99,7 +99,8 @@ def confirm(entry: plugin.RegistryEntry, timeout: float) -> LiveSession | None:
     except SessionGoneError:
         return None
     except (TransportError, PluginError) as e:
-        # The PID is alive, so the file is kept. A timeout means PyMOL is occupied (a long ray trace,
+        # The session has not exited (its lock is held, or for an older plugin its PID runs), so
+        # the file is kept. A timeout means PyMOL is occupied (a long ray trace,
         # say); any other failure, such as a sandbox forbidding loopback connections, is reported
         # as it is, because calling the session busy would send the user to look at PyMOL.
         timed_out = isinstance(e, HelloTimeoutError)

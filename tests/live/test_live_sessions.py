@@ -93,7 +93,7 @@ def test_a_killed_session_is_pruned(two_pymols, state_dir):
 
 def test_a_session_that_quit_is_pruned_at_the_next_listing(two_pymols, state_dir):
     # PyMOL's quit exits without running Python's atexit handlers, so the plugin cannot remove
-    # its own file; the next listing finds the PID gone and prunes it.
+    # its own file; the next listing finds the record's lock free and prunes it.
     pymols, first = two_pymols
     wait_for_sessions(state_dir, 2)
     pymols[0].quit()
