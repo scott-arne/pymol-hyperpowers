@@ -44,7 +44,7 @@ agy mcp add pymol ~/.local/bin/pymol-hyperpowers
 `codex exec` and `agy -p` cannot ask you to approve a tool call, so a pymol tool that needs approval fails instead of running. Approve the pymol tools beforehand. This includes `run`, which executes arbitrary Python inside PyMOL with your permissions.
 
 - Codex: add `default_tools_approval_mode = "approve"` under `[mcp_servers.pymol]` in `~/.codex/config.toml`, or pass it for one run with `codex exec -c 'mcp_servers.pymol.default_tools_approval_mode="approve"' ...`. To approve only some tools, set `mcp_servers.pymol.tools.<tool>.approval_mode = "approve"` for each.
-- Antigravity: add `"mcp(pymol/*)"` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`, and remove any `permissions.ask` rule that matches the pymol tools. An ask rule wins over an allow rule, including one passed with `--settings`, and `agy -p` cannot answer it.
+- Antigravity: add `"mcp(pymol/*)"` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`, and remove any `permissions.ask` rule that matches the pymol tools. An ask rule wins over an allow rule, and `agy -p` cannot answer it. For one run, pass `agy --settings '{"permissions":{"allow":["mcp(pymol/*)"],"ask":[]}}' -p ...`: each list given there replaces the saved one, so the empty `ask` list lifts every saved ask rule for that run, not only the pymol ones.
 
 ### Coexistence with agentic-pymol
 
