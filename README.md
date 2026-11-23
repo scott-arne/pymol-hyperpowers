@@ -25,6 +25,10 @@ pymol-hyperpowers install-plugin
 
 To start the plugin in one PyMOL without the rc block, run `pymol -r "$(pymol-hyperpowers plugin-path)"`.
 
+### After updating
+
+Restart PyMOL so it loads the new plugin, and restart your agent sessions so their servers load the new code. `list_sessions` and `pymol-hyperpowers sessions` add a note to any session whose plugin version differs from the server's, saying which of the two to restart. With the editable install, `pymol-hyperpowers --version` keeps reporting the version from install time; the notes use the version in the checkout.
+
 ## Register the server with your agent
 
 ```bash
@@ -34,6 +38,13 @@ agy mcp add pymol ~/.local/bin/pymol-hyperpowers
 ```
 
 `pymol-hyperpowers sessions` prints the sessions the server can see, newest first, for checking from a terminal.
+
+### Agents running without prompts
+
+`codex exec` and `agy -p` cannot ask you to approve a tool call, so a pymol tool that needs approval fails instead of running. Approve the pymol tools beforehand. This includes `run`, which executes arbitrary Python inside PyMOL with your permissions.
+
+- Codex: add `default_tools_approval_mode = "approve"` under `[mcp_servers.pymol]` in `~/.codex/config.toml`, or pass it for one run with `codex exec -c 'mcp_servers.pymol.default_tools_approval_mode="approve"' ...`. To approve only some tools, set `mcp_servers.pymol.tools.<tool>.approval_mode = "approve"` for each.
+- Antigravity: add `"mcp(pymol/*)"` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`, and remove any `permissions.ask` rule that matches the pymol tools. An ask rule wins over an allow rule, including one passed with `--settings`, and `agy -p` cannot answer it.
 
 ### Coexistence with agentic-pymol
 
@@ -89,7 +100,7 @@ uv run ruff format src tests && uv run ruff check src tests && uv run mypy
 
 `pytest -m live` fails when no live test passed, so a run that found no PyMOL does not look like a pass.
 
-Bump versions with `vrzn bump patch` (or `minor`, `major`); it keeps `pyproject.toml` and the plugin's `PLUGIN_VERSION` in step. Change `PROTOCOL_VERSION` (in both `protocol.py` and `plugin.py`) only when the wire format changes.
+Bump versions with `vrzn bump patch` (or `minor`, `major`); it keeps `pyproject.toml` and the plugin's `PLUGIN_VERSION` in step. Bump whenever the plugin's behaviour changes: the server compares its `PLUGIN_VERSION` with each session's to tell users which side to restart, and an unbumped change goes unnoticed. Change `PROTOCOL_VERSION` (in both `protocol.py` and `plugin.py`) only when the wire format changes.
 
 ### Manual GUI checklist
 
