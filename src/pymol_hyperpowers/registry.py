@@ -30,6 +30,8 @@ class LiveSession:
 
     ``busy`` means PyMOL is occupied: the plugin said so, or ``hello`` timed out. ``reachable`` is
     False when ``hello`` failed for another reason, which ``unreachable_reason`` gives.
+    ``version_note`` is set when the session's plugin version differs from this server's, and
+    says which of the two to restart.
     """
 
     address: SessionAddress
@@ -42,6 +44,7 @@ class LiveSession:
     incompatible_reason: str | None
     pymol_version: str
     plugin_version: str
+    version_note: str | None = None
 
     @property
     def name(self) -> str:
@@ -58,9 +61,38 @@ def incompatibility(protocol: object) -> str | None:
     """Why a plugin speaking ``protocol`` cannot be used, or None when it can."""
     if protocol == PROTOCOL_VERSION:
         return None
+    mismatch = f"plugin speaks protocol {protocol}, this server speaks {PROTOCOL_VERSION}"
+    if isinstance(protocol, int) and protocol > PROTOCOL_VERSION:
+        # PyMOL started after an update that this server, started earlier, predates.
+        return f"{mismatch}; restart the agent session so it loads the installed server"
+    return f"{mismatch}; restart PyMOL so it loads the installed plugin"
+
+
+def _version_key(version: str) -> tuple[int, ...] | None:
+    try:
+        return tuple(int(part) for part in version.split("."))
+    except ValueError:
+        return None
+
+
+def version_note(plugin_version: str, server_version: str = plugin.PLUGIN_VERSION) -> str | None:
+    """Which side to restart when a session's plugin version differs from this server's, or None.
+
+    The server's version is the plugin module it loaded at startup, which an editable install reads
+    from the checkout; the package metadata would keep the version from install time. A version
+    that cannot be read counts as older.
+    """
+    if plugin_version == server_version:
+        return None
+    theirs, ours = _version_key(plugin_version), _version_key(server_version)
+    if theirs is not None and ours is not None and theirs > ours:
+        return (
+            f"runs plugin {plugin_version}, newer than this server's {server_version}; "
+            "restart the agent session to load the newer server"
+        )
     return (
-        f"plugin speaks protocol {protocol}, this server speaks {PROTOCOL_VERSION}; "
-        "restart PyMOL so it loads the installed plugin"
+        f"runs plugin {plugin_version}, older than this server's {server_version}; "
+        "restart PyMOL to load the newer plugin"
     )
 
 
@@ -105,6 +137,7 @@ def confirm(entry: plugin.RegistryEntry, timeout: float) -> LiveSession | None:
         # as it is, because calling the session busy would send the user to look at PyMOL.
         timed_out = isinstance(e, HelloTimeoutError)
         reason = incompatibility(record["protocol"])
+        recorded_version = str(record.get("plugin_version") or "unknown")
         return LiveSession(
             address,
             started_at,
@@ -115,13 +148,15 @@ def confirm(entry: plugin.RegistryEntry, timeout: float) -> LiveSession | None:
             compatible=reason is None,
             incompatible_reason=reason,
             pymol_version=str(record.get("pymol_version") or "unknown"),
-            plugin_version=str(record.get("plugin_version") or "unknown"),
+            plugin_version=recorded_version,
+            version_note=version_note(recorded_version),
         )
     if reply.get("session_id") != record["session_id"]:
         return None
     reason = incompatibility(reply.get("protocol"))
     objects = reply.get("objects")
     names = [str(name) for name in objects] if isinstance(objects, list) else None
+    reported_version = str(reply.get("plugin_version") or record.get("plugin_version") or "unknown")
     return LiveSession(
         address,
         started_at,
@@ -132,7 +167,8 @@ def confirm(entry: plugin.RegistryEntry, timeout: float) -> LiveSession | None:
         compatible=reason is None,
         incompatible_reason=reason,
         pymol_version=str(reply.get("pymol_version") or record.get("pymol_version") or "unknown"),
-        plugin_version=str(reply.get("plugin_version") or record.get("plugin_version") or "unknown"),
+        plugin_version=reported_version,
+        version_note=version_note(reported_version),
     )
 
 

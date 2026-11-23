@@ -48,6 +48,7 @@ def test_list_sessions_reports_each_session_and_which_one_is_selected(server, pl
         "incompatible_reason": None,
         "pymol_version": "3.1.9",
         "plugin_version": plugin.PLUGIN_VERSION,
+        "version_note": None,
         "selected": False,
     }
     chosen = tool_value(server, "use_session", {"name": plugin_session.name.upper()})

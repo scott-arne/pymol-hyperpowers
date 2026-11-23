@@ -37,7 +37,12 @@ def describe(session: LiveSession) -> str:
         contents = "objects: " + ", ".join(session.objects)
     else:
         contents = "no objects"
-    extra = "" if session.compatible else f"; incompatible: {session.incompatible_reason}"
+    if not session.compatible:
+        extra = f"; incompatible: {session.incompatible_reason}"
+    elif session.version_note:
+        extra = f"; {session.version_note}"
+    else:
+        extra = ""
     return f"{session.name} (started {started_clock(session.started_at)}, {contents}{extra})"
 
 

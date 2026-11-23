@@ -133,7 +133,7 @@ The probe needs only to open the file, so it works in a sandbox that forbids sig
   "pid": 41233,
   "started_at": "2026-11-20T10:42:07.512Z",
   "protocol": 1,
-  "plugin_version": "0.1.0",
+  "plugin_version": "0.2.0",
   "pymol_version": "3.1.9",
   "holds_lock": true
 }
@@ -152,7 +152,9 @@ The probe needs only to open the file, so it works in a sandbox that forbids sig
 
 Hellos to different sessions run concurrently so a listing stays fast with several sessions open.
 
-The `hello` request and response shapes are frozen across protocol versions, so a server can always read a plugin's protocol version. A live session whose protocol differs from the server's is listed with `compatible: false` and a reason ("plugin speaks protocol 2, this server speaks 1; restart PyMOL so it loads the installed plugin"), and is never pruned for that reason.
+The `hello` request and response shapes are frozen across protocol versions, so a server can always read a plugin's protocol version. A live session whose protocol differs from the server's is listed with `compatible: false` and a reason that names the side to restart: an older protocol gives "plugin speaks protocol 0, this server speaks 1; restart PyMOL so it loads the installed plugin", and a newer one, from a PyMOL started after an update this server predates, says to restart the agent session instead. Such a session is never pruned for that reason.
+
+A session on the same protocol whose plugin version differs from the server's gets a `version_note` saying which side to restart: "runs plugin 0.1.0, older than this server's 0.2.0; restart PyMOL to load the newer plugin", or, for a newer plugin, "restart the agent session to load the newer server". The server's version is the `PLUGIN_VERSION` of the plugin module it imported at startup; with the editable install that module comes from the checkout, while the package metadata keeps the version from install time. Versions compare as dotted integers, and one that cannot be read counts as older. The session stays usable. Error messages that list sessions append the note to compatible sessions; an incompatible session already carries a restart instruction in its reason.
 
 ### Selection
 
@@ -290,7 +292,7 @@ Tools that share a name with agentic-pymol keep its parameters, defaults and ret
 
 | Type | Fields |
 |---|---|
-| `SessionInfo` | `name: str`, `started_at: str` (ISO 8601 UTC), `objects: list[str] \| None` (None when busy or unreachable), `busy: bool`, `reachable: bool`, `unreachable_reason: str \| None`, `compatible: bool`, `incompatible_reason: str \| None`, `pymol_version: str`, `plugin_version: str`, `selected: bool` |
+| `SessionInfo` | `name: str`, `started_at: str` (ISO 8601 UTC), `objects: list[str] \| None` (None when busy or unreachable), `busy: bool`, `reachable: bool`, `unreachable_reason: str \| None`, `compatible: bool`, `incompatible_reason: str \| None`, `pymol_version: str`, `plugin_version: str`, `version_note: str \| None` (which side to restart when `plugin_version` differs from the server's), `selected: bool` |
 | `Status` | `session: str`, `objects: list[str]`, `selections: list[str]`, `frame: int`, `state: int` |
 | `DoResult` | `output: str`, `warnings: list[str]` |
 | `RunResult` | `stdout: str`, `value: Any` |
@@ -344,7 +346,7 @@ Coexistence with agentic-pymol: the plugins use different rc files, ports and st
 - Connection refused on the selected session: clear the selection; error names the lost session and lists live ones.
 - Timeout: interrupt as above; error says the command may still be running.
 - Connection dropped mid-call: error, no automatic retry, because `alter`, `do` and `run` are not idempotent. The next call reconnects.
-- Protocol mismatch in `hello`: the session is listed with `compatible: false` and cannot be selected, explicitly or automatically (see Selection); the reason tells the user to restart PyMOL so it loads the installed plugin. A plugin-version difference with the same protocol is shown in `list_sessions` and is not an error.
+- Protocol mismatch in `hello`: the session is listed with `compatible: false` and cannot be selected, explicitly or automatically (see Selection); the reason tells the user to restart PyMOL, or the agent session when the plugin's protocol is newer. A plugin-version difference with the same protocol is shown in `list_sessions` as a `version_note` and is not an error.
 - Response with the wrong `request_id`: transport error; the connection is closed.
 - Request cancelled before it started: after a timeout's interrupt, a `Cancelled` error; after `mcp_stop`, a `Cancelled` error or a closed connection. Either way nothing was run.
 - Request to a stopped session: `SessionStopped` error, or a closed connection; the server clears the selection if it still points at that session and lists the live ones.
@@ -356,7 +358,7 @@ Coexistence with agentic-pymol: the plugins use different rc files, ports and st
 
 ### Unit tests (default run, no PyMOL)
 
-- Registry: concurrent name claims from several threads and processes in a temp directory produce distinct names; a stale entry is pruned only when its session ID (or, unparsable, its stat snapshot) still matches under the lock, and a file replaced between read and prune survives; temp-file cleanup; newest-first ordering; a dead PID is pruned; a `hello` timeout on a running PID is listed as busy and not pruned; a `hello` the OS forbids on a running PID is listed as unreachable with the error and not pruned; an incompatible protocol is listed, not pruned; a name claim first removes records whose session ended and claim files older than 60 seconds; a record whose lock is free is stale even while its PID runs, a record whose lock is held is kept even if its PID is gone, and a record without `holds_lock` falls back to the PID check; a session holds its record's lock while listening, moves it to a reclaimed or renamed record, and releases it on `mcp_stop`. Under Python 3.10, a child forked while a record is locked does not keep the lock once the session releases it.
+- Registry: concurrent name claims from several threads and processes in a temp directory produce distinct names; a stale entry is pruned only when its session ID (or, unparsable, its stat snapshot) still matches under the lock, and a file replaced between read and prune survives; temp-file cleanup; newest-first ordering; a dead PID is pruned; a `hello` timeout on a running PID is listed as busy and not pruned; a `hello` the OS forbids on a running PID is listed as unreachable with the error and not pruned; an incompatible protocol is listed, not pruned, and its reason says to restart PyMOL for an older protocol and the agent session for a newer one; a plugin version older than the server's gets a note to restart PyMOL, a newer one a note to restart the agent session (compared as numbers, an unreadable version counting as older), and the same version no note; a name claim first removes records whose session ended and claim files older than 60 seconds; a record whose lock is free is stale even while its PID runs, a record whose lock is held is kept even if its PID is gone, and a record without `holds_lock` falls back to the PID check; a session holds its record's lock while listening, moves it to a reclaimed or renamed record, and releases it on `mcp_stop`. Under Python 3.10, a child forked while a record is locked does not keep the lock once the session releases it.
 - Plugin session-file lifecycle: after `mcp_stop`, a client that was already connected gets `SessionStopped` or a closed connection for its next request and nothing runs; a request that was waiting for the execution lock when `mcp_stop` ran never runs (the fake `cmd` records no call), whichever of `Cancelled` or a closed connection its client sees; `mcp_stop` and the exit handler remove only their own file and leave a file owned by another session in place; the 30-second repair re-claims a deleted file while listening, claims a new name when another session owns its old one, and does nothing after `mcp_stop`.
 - Selection: zero, one and several sessions; one incompatible session (error, nothing selected); `use_session` on an incompatible or unknown session leaves the previous selection unchanged; selected session disappearing; restarted session with the same name not inheriting the selection; case-insensitive `use_session`; a `use_session` issued while a call is in flight does not change that call's target.
 - Plugin dispatch with a fake `pymol.cmd` installed in `sys.modules`: `call` attribute restrictions, `iterate` validation and row cap, serialisation, crash-guard prechecks, token rejection, `request_id` echoed.

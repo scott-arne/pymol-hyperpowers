@@ -30,6 +30,7 @@ def session_info(session: LiveSession, selected: SessionAddress | None) -> Sessi
         incompatible_reason=session.incompatible_reason,
         pymol_version=session.pymol_version,
         plugin_version=session.plugin_version,
+        version_note=session.version_note,
         selected=selected is not None and selected.session_id == session.session_id,
     )
 
@@ -47,9 +48,12 @@ def register(server: MCPServer[Any], ctx: ToolContext) -> None:
         """List the PyMOL sessions running the plugin, newest first, with each session's loaded objects.
 
         Call it when it is unclear which PyMOL the user means, then select one with use_session.
-        A session marked incompatible runs another plugin version and cannot be selected until
-        PyMOL is restarted. A session marked unreachable is running, but this server could not
-        connect to it; "Operation not permitted" usually means a sandbox forbids the connection.
+        A session marked incompatible speaks another protocol and cannot be selected until the
+        side its reason names is restarted. A version_note means the session's plugin version
+        differs from this server's; the session still works, and the note says whether PyMOL or
+        the agent session needs a restart to pick up the update. A session marked unreachable is
+        running, but this server could not connect to it; "Operation not permitted" usually means
+        a sandbox forbids the connection.
         """
         selected = ctx.selection.selected
         return [session_info(each, selected) for each in ctx.selection.sessions()]

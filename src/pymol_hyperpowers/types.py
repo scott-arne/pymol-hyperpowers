@@ -24,6 +24,7 @@ class SessionInfo:
     incompatible_reason: str | None
     pymol_version: str
     plugin_version: str
+    version_note: str | None  # which side to restart when plugin_version differs from the server's
     selected: bool
 
 

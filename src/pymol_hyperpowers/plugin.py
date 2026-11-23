@@ -45,7 +45,7 @@ from typing import IO, Any, ClassVar, NamedTuple
 
 # ── Versions and wire format ────────────────────────────────────────────────
 
-PLUGIN_VERSION = "0.1.0"
+PLUGIN_VERSION = "0.2.0"
 PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 LENGTH_HEADER = struct.Struct(">I")

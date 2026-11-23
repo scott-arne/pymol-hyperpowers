@@ -23,6 +23,7 @@ def live(
     busy=False,
     unreachable_reason=None,
     started_at="2026-11-20T10:42:07.512Z",
+    version_note=None,
 ):
     address = SessionAddress(name, session_id or f"{name}-sid", "127.0.0.1", 1000, "token")
     return LiveSession(
@@ -36,6 +37,7 @@ def live(
         None if compatible else REASON,
         "3.1.9",
         "0.1.0",
+        version_note,
     )
 
 
@@ -94,6 +96,20 @@ def test_an_unreachable_session_is_described_with_the_reason():
     assert describe(franklin) == (
         f"Franklin (started {started_clock(franklin.started_at)}, unreachable: [Errno 1] Operation not permitted)"
     )
+
+
+NOTE = "runs plugin 0.1.0, older than this server's 0.2.0; restart PyMOL to load the newer plugin"
+
+
+def test_a_session_on_another_plugin_version_is_described_with_its_note():
+    franklin = live("Franklin", version_note=NOTE)
+    assert describe(franklin) == f"Franklin (started {started_clock(franklin.started_at)}, objects: 1ubq; {NOTE})"
+
+
+def test_an_incompatible_session_is_described_without_a_second_restart_note():
+    franklin = live("Franklin", compatible=False, version_note=NOTE)
+    assert NOTE not in describe(franklin)
+    assert REASON in describe(franklin)
 
 
 def test_use_session_matches_names_ignoring_case():

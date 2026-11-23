@@ -41,13 +41,13 @@ def dead_pid():
     return process.pid
 
 
-def hello_reply(session_id, protocol=plugin.PROTOCOL_VERSION):
+def hello_reply(session_id, protocol=plugin.PROTOCOL_VERSION, plugin_version="9.9.9"):
     def handler(request):
         value = {
             "session_id": session_id,
             "name": "Raw",
             "protocol": protocol,
-            "plugin_version": "9.9.9",
+            "plugin_version": plugin_version,
             "pymol_version": "3.1.9",
             "started_at": "2026-11-20T10:00:00.000Z",
             "objects": [],
@@ -201,14 +201,71 @@ def test_a_hello_the_os_forbids_on_a_running_pid_is_listed_unreachable_and_kept(
     assert path.exists()
 
 
-def test_an_incompatible_protocol_is_listed_with_a_reason_and_kept(state_dir):
-    with RawServer(hello_reply("Yonath-sid", protocol=plugin.PROTOCOL_VERSION + 1)) as server:
+def test_an_older_protocol_is_listed_with_a_reason_and_kept(state_dir):
+    with RawServer(hello_reply("Yonath-sid", protocol=plugin.PROTOCOL_VERSION - 1)) as server:
         path = write_record(state_dir / "sessions", "Yonath", port=server.port)
         [live] = registry.list_sessions()
     assert live.compatible is False
-    assert f"protocol {plugin.PROTOCOL_VERSION + 1}" in live.incompatible_reason
+    assert f"protocol {plugin.PROTOCOL_VERSION - 1}" in live.incompatible_reason
     assert "restart PyMOL" in live.incompatible_reason
     assert path.exists()
+
+
+def test_a_newer_protocol_says_to_restart_the_agent_session(state_dir):
+    # PyMOL started after an update this server predates; restarting PyMOL would not help.
+    with RawServer(hello_reply("Yonath-sid", protocol=plugin.PROTOCOL_VERSION + 1)) as server:
+        write_record(state_dir / "sessions", "Yonath", port=server.port)
+        [live] = registry.list_sessions()
+    assert live.compatible is False
+    assert f"protocol {plugin.PROTOCOL_VERSION + 1}" in live.incompatible_reason
+    assert "restart the agent session" in live.incompatible_reason
+    assert "restart PyMOL" not in live.incompatible_reason
+
+
+def test_a_session_on_the_servers_plugin_version_has_no_version_note(plugin_session):
+    [live] = registry.list_sessions()
+    assert live.version_note is None
+
+
+def test_a_session_on_an_older_plugin_is_told_to_restart_pymol(state_dir):
+    with RawServer(hello_reply("Old-sid", plugin_version="0.0.9")) as server:
+        write_record(state_dir / "sessions", "Old", port=server.port)
+        [live] = registry.list_sessions()
+    assert live.compatible is True
+    assert live.version_note == (
+        f"runs plugin 0.0.9, older than this server's {plugin.PLUGIN_VERSION}; restart PyMOL to load the newer plugin"
+    )
+
+
+def test_a_session_on_a_newer_plugin_is_told_to_restart_the_agent_session(state_dir):
+    with RawServer(hello_reply("New-sid", plugin_version="99.0.0")) as server:
+        write_record(state_dir / "sessions", "New", port=server.port)
+        [live] = registry.list_sessions()
+    assert live.compatible is True
+    assert live.version_note == (
+        f"runs plugin 99.0.0, newer than this server's {plugin.PLUGIN_VERSION}; "
+        "restart the agent session to load the newer server"
+    )
+
+
+def test_an_unreachable_session_gets_its_version_note_from_its_record(state_dir, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(client.socket, "create_connection", forbidden)
+    write_record(state_dir / "sessions", "Lonsdale", plugin_version="0.0.9")
+    [live] = registry.list_sessions()
+    assert "restart PyMOL" in live.version_note
+
+
+def test_version_notes_compare_versions_as_numbers():
+    assert "newer" in registry.version_note("0.10.0", "0.9.0")
+    assert "older" in registry.version_note("0.9.0", "0.10.0")
+    assert registry.version_note("0.2.0", "0.2.0") is None
+
+
+def test_an_unreadable_plugin_version_is_told_to_restart_pymol():
+    assert "restart PyMOL" in registry.version_note("unknown", "0.2.0")
 
 
 def test_old_claim_files_are_removed_and_young_ones_kept(state_dir):
