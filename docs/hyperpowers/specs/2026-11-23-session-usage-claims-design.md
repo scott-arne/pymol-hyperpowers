@@ -114,7 +114,7 @@ A server holds at most one claim, because it has at most one selection. Under `S
 
 1. If the server holds a claim for a different session, release it (see Releasing). Re-selecting the session the server already claims keeps the existing claim and stops here.
 2. Remove ended claims (see Reading and removal).
-3. Write the record to `claims/.claim-<uuid4>.tmp` (mode 0600), take an exclusive `flock` on its descriptor, and `os.rename` it to its final name. Keep the descriptor open and record it for the fork handler. The rename moves the locked inode into place in one step, so a final claim file is never unlocked or partially written while its owner lives.
+3. Open `claims/.claim-<uuid4>.tmp` (mode 0600) and add its descriptor to the fork-tracked set in the same step (see Forked children), then write the record, take an exclusive `flock` on the descriptor, and `os.rename` it to its final name. Keep the descriptor open. The rename moves the locked inode into place in one step, so a final claim file is never unlocked or partially written while its owner lives.
 
 If any step fails, the server holds no claim, prints the diagnostic (see Diagnostics), removes its temp file if one exists, and the selection is stored anyway.
 
@@ -132,7 +132,13 @@ The owner always removes its file before closing the descriptor, so an existing 
 
 ### Forked children
 
-A child forked without `exec` would inherit the claim descriptor and keep the lock after the server ends. `claims.py` registers `os.register_at_fork(after_in_child=...)` once, which closes every claim descriptor in the child (the held one and any temp descriptor being claimed) without removing files. Children run with `exec` never inherit them, since Python opens descriptors close-on-exec.
+A child forked without `exec` would inherit the claim descriptor and keep the lock after the server ends. `claims.py` keeps a set of claim descriptors (the held one and any temp descriptor being claimed) guarded by a module lock. The lock is held from just before a temp file is opened until its descriptor is in the set, and while a descriptor is removed from the set and closed, so no claim descriptor exists outside the set while a fork can happen. `claims.py` registers once:
+
+```python
+os.register_at_fork(before=_fork_lock.acquire, after_in_parent=_fork_lock.release, after_in_child=_close_in_child)
+```
+
+`_close_in_child` closes every descriptor in the set without removing any file, clears the set and the inherited claim bookkeeping (so the child's exit handler, `lost` and refresh never touch the parent's claim), and replaces the module lock with a new one. Children run with `exec` never inherit claim descriptors, since Python opens descriptors close-on-exec.
 
 ### Reading and removal
 
@@ -199,7 +205,7 @@ Default run, no PyMOL, temp state directories:
 
 - Lifecycle: a claim is created on selection, seen by another reader and not by its owner, removed on switching, on `lost` and by the exit handler; re-selecting the claimed session keeps the claim; after a switch there is never a moment with two claims from one server.
 - A failed claim write during a switch leaves no claim for either session and the new selection stored.
-- A subprocess that creates a claim and is killed with SIGKILL leaves a file that the next read removes. A server that forks a child without `exec` and then exits leaves a claim whose lock is free while the child still runs.
+- A subprocess that creates a claim and is killed with SIGKILL leaves a file that the next read removes. A server that forks a child without `exec` and then exits leaves a claim whose lock is free while the child still runs; the same holds for a fork made while claim creation is paused between opening the temp file and the rename, and the child's exit removes no claim file.
 - Refresh changes the mtime; a deleted claim file is re-created at the next refresh; a refresh failure prints the shared diagnostic once.
 - Records: unparsable, wrong types, and `session_id` or `server_id` differing from the filename, each with the lock held, are reported as unreadable under the filename's session; with the lock free they are removed. A `.claim-*.tmp` older than 60 s with its lock free is removed and a younger one is kept.
 - Unwritable `claims/`: the selection succeeds, no claim exists, one stderr line across several selections. Unlistable `claims/`: `users` is `None` and automatic selection still selects.
