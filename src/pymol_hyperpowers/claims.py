@@ -9,14 +9,19 @@ docs/hyperpowers/specs/2026-11-23-session-usage-claims-design.md.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import datetime as dt
 import fcntl
 import json
 import os
 import re
+import sys
+import threading
 import time
-from collections.abc import Iterator, Sequence
+import uuid
+import weakref
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -298,3 +303,248 @@ def in_use_message(name: str, users: Sequence[SessionUser], now: float | None = 
         + " and ".join(parts)
         + f'. Call use_session("{name}") to share it, or ask the user.'
     )
+
+
+SERVER_ID = str(uuid.uuid4())
+
+# Test seam: called after the temp claim is written and locked, just before it is renamed into place.
+before_rename: Callable[[], None] | None = None
+
+
+class Diagnostics:
+    """One stderr line per process for all claim failures; later failures print nothing."""
+
+    def __init__(self) -> None:
+        self.printed = False
+        self._lock = threading.Lock()
+
+    def warn(self, label: str, error: BaseException) -> None:
+        """Print the claim-failure line for session ``label`` unless one was printed already."""
+        with self._lock:
+            if self.printed:
+                return
+            self.printed = True
+        sys.stderr.write(
+            f'pymol-hyperpowers: could not record this conversation\'s use of PyMOL session "{label}" '
+            f"({error}); other conversations may not see it\n"
+        )
+        sys.stderr.flush()
+
+
+DIAGNOSTICS = Diagnostics()
+
+# Claim descriptors in this process (held, or being claimed). A child forked without exec would
+# share their locks and keep an ended server's claim looking alive, so the child closes its copies.
+# _fork_lock is held from just before a temp file is opened until its descriptor is in the set, and
+# while one is removed and closed, so no claim descriptor exists outside the set while a fork runs.
+_fork_lock = threading.Lock()
+_tracked_fds: set[int] = set()
+_keepers: weakref.WeakSet[ClaimKeeper] = weakref.WeakSet()
+
+
+def _close_tracked(fd: int) -> None:
+    with _fork_lock:
+        _tracked_fds.discard(fd)
+        os.close(fd)
+
+
+def _before_fork() -> None:
+    _fork_lock.acquire()
+
+
+def _after_fork_in_parent() -> None:
+    _fork_lock.release()
+
+
+def _after_fork_in_child() -> None:
+    global _fork_lock  # noqa: PLW0603 - the inherited lock is held by the parent's forking thread
+    for fd in _tracked_fds:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    _tracked_fds.clear()
+    for keeper in list(_keepers):
+        keeper._forget_in_child()  # noqa: SLF001 - module-private protocol between the handler and keepers
+    _fork_lock = threading.Lock()
+
+
+os.register_at_fork(before=_before_fork, after_in_parent=_after_fork_in_parent, after_in_child=_after_fork_in_child)
+
+
+def _release_all() -> None:
+    """Remove every claim this process holds; run at normal exit."""
+    for keeper in list(_keepers):
+        keeper.release()
+
+
+atexit.register(_release_all)
+
+
+class ClaimKeeper:
+    """This server's claim: at most one, for the session it has selected.
+
+    ``Selection`` calls it under its own lock, so selection and claim change together; the
+    keeper's lock guards its state against the exit handler.
+    """
+
+    def __init__(
+        self, directory: Path | None = None, server_id: str = SERVER_ID, diagnostics: Diagnostics | None = None
+    ) -> None:
+        self._directory = directory
+        self.server_id = server_id
+        self.client: str | None = None
+        self._diagnostics = DIAGNOSTICS if diagnostics is None else diagnostics
+        self._lock = threading.Lock()
+        self._fd: int | None = None
+        self._path: Path | None = None
+        self._session_id: str | None = None  # the session to claim; kept after a failure for retries
+        self._session_name = ""
+        _keepers.add(self)
+
+    @property
+    def directory(self) -> Path:
+        """The claims directory, resolved when used so a changed state directory is followed."""
+        return claims_dir() if self._directory is None else self._directory
+
+    @property
+    def session_id(self) -> str | None:
+        """The session this keeper claims, held or waiting for a retry."""
+        return self._session_id
+
+    @property
+    def holds_claim(self) -> bool:
+        """Whether a claim file is held now."""
+        return self._fd is not None
+
+    def users(self) -> dict[str, list[SessionUser]] | None:
+        """The other servers' live claims, by session ID; see ``read_users``."""
+        return read_users(self.server_id, self.directory)
+
+    @contextlib.contextmanager
+    def exclusive(self, name: str) -> Iterator[bool]:
+        """Hold the registry lock (``sessions/.lock``), which serialises automatic selection.
+
+        :param name: The session being selected, for the diagnostic line.
+        :returns: (yields) Whether the lock is held. When it is not, the caller must not write a
+            claim: another server could be checking at the same moment.
+        """
+        sessions = self.directory.parent / "sessions"
+        with contextlib.ExitStack() as stack:
+            try:
+                plugin.ensure_sessions_dir(sessions)
+                stack.enter_context(plugin.registry_lock(sessions))
+            except OSError as e:
+                self._diagnostics.warn(name, e)
+                locked = False
+            else:
+                locked = True
+            yield locked
+
+    def claim(self, session_id: str, name: str) -> bool:
+        """Claim ``session_id``, releasing a claim for another session first.
+
+        :param name: The session's name, for the diagnostic line.
+        :returns: Whether a claim is held afterwards.
+        """
+        with self._lock:
+            if self._session_id == session_id and self._fd is not None:
+                return True
+            self._release_locked()
+            self._session_id, self._session_name = session_id, name
+            return self._create_or_warn_locked()
+
+    def refresh(self) -> None:
+        """Mark the claim active now; re-create it if its file was deleted or a claim is pending."""
+        with self._lock:
+            if self._session_id is None:
+                return
+            fd = self._fd
+            if fd is None:
+                self._create_or_warn_locked()
+                return
+            try:
+                if os.fstat(fd).st_nlink == 0:  # someone deleted the file
+                    self._fd = self._path = None
+                    try:
+                        self._create_or_warn_locked()
+                    finally:
+                        _close_tracked(fd)
+                else:
+                    os.utime(fd)
+            except OSError as e:
+                self._diagnostics.warn(self._session_name, e)
+
+    def release(self, session_id: str | None = None) -> None:
+        """Remove the claim, only if it is for ``session_id`` when one is given, then close it."""
+        with self._lock:
+            if session_id is not None and self._session_id != session_id:
+                return
+            self._release_locked()
+            self._session_id, self._session_name = None, ""
+
+    def _create_or_warn_locked(self) -> bool:
+        session_id = self._session_id
+        if session_id is None:
+            return False
+        try:
+            self._create_locked(session_id)
+        except (OSError, ValueError) as e:
+            self._diagnostics.warn(self._session_name, e)
+            return False
+        return True
+
+    def _create_locked(self, session_id: str) -> None:
+        if not (ID_RE.match(session_id) and ID_RE.match(self.server_id)):
+            raise ValueError(f"session ID {session_id!r} or server ID {self.server_id!r} is not a UUID4")
+        directory = self.directory
+        if not directory.is_dir():
+            # Only a new directory is made private: ensure_sessions_dir also chmods, and an
+            # existing directory's mode is its owner's choice (and a test's setup).
+            plugin.ensure_sessions_dir(directory)
+        read_users(self.server_id, directory)  # removes ended claims first, which bounds the directory
+        record = {
+            "session_id": session_id,
+            "server_id": self.server_id,
+            "client": self.client,
+            "directory": str(Path.cwd()),
+            "pid": os.getpid(),
+            "selected_at": plugin.utc_timestamp(),
+        }
+        data = (json.dumps(record, indent=2) + "\n").encode("utf-8")
+        temp = directory / f"{TEMP_PREFIX}{uuid.uuid4()}{TEMP_SUFFIX}"
+        final = claim_path(directory, session_id, self.server_id)
+        with _fork_lock:
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            _tracked_fds.add(fd)
+        try:
+            with open(fd, "wb", closefd=False) as handle:  # writes through the held descriptor
+                handle.write(data)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if before_rename is not None:
+                before_rename()
+            temp.rename(final)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                temp.unlink()
+            _close_tracked(fd)
+            raise
+        self._fd, self._path = fd, final
+
+    def _release_locked(self) -> None:
+        fd, path = self._fd, self._path
+        self._fd = self._path = None
+        if fd is None or path is None:
+            return
+        try:
+            unlink_if_same(path, fd)  # never removes a file at our path that is not ours
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self._diagnostics.warn(self._session_name, e)
+        finally:
+            _close_tracked(fd)
+
+    def _forget_in_child(self) -> None:
+        """In a forked child: drop the inherited claim without touching the parent's file."""
+        self._fd = self._path = None
+        self._session_id, self._session_name = None, ""
+        self._lock = threading.Lock()
