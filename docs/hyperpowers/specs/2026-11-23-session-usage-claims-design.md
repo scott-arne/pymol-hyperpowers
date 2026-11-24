@@ -1,5 +1,7 @@
 # Session usage claims design
 
+**Outcome:** implemented 2026-11-24 (2026-11-23-session-usage-claims.md); 8 decisions under docs/hyperpowers/decisions/.
+
 Date: 2026-11-23
 Status: approved design, pending spec review
 
