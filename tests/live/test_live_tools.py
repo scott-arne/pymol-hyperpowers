@@ -13,6 +13,11 @@ PEPTIDE = Path(__file__).resolve().parents[1] / "data" / "peptide.pdb"  # 12 res
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
+@pytest.fixture(autouse=True)
+def private_state_dir():
+    """Override the conftest fixture: the module-scoped ``server`` fixture sets the state directory here."""
+
+
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
     """One headless PyMOL for the module, with the peptide loaded, behind an in-process MCP server."""
