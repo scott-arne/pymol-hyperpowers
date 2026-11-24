@@ -203,6 +203,9 @@ def print_sessions() -> int:
     for session in sessions:
         users = [] if usage is None else usage.get(session.session_id, [])
         print(describe(session, users, pid=True))
+    if usage is None and sessions:
+        # None means unknown, not free: the lines above cannot claim a session is unused.
+        print("Could not read which conversations use these sessions.")
     return 0
 
 

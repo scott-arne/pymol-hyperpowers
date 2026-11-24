@@ -69,6 +69,17 @@ def test_each_call_refreshes_the_claim(server, context, plugin_session):
     assert path.stat().st_mtime > 1
 
 
+def test_the_claim_is_refreshed_before_the_action_runs(server, context, plugin_session):
+    tool_value(server, "status")
+    path = claims.claim_path(
+        claims.claims_dir(), plugin_session.record["session_id"], context.selection.keeper.server_id
+    )
+    os.utime(path, (1, 1))
+    seen = []
+    context.run(lambda client: seen.append(path.stat().st_mtime))
+    assert seen[0] > 1  # a hung call shows when it began only if the refresh precedes the action
+
+
 def test_client_name_reads_the_sdks_initialize_params():
     params = InitializeRequestParams(
         protocol_version="2025-06-18",

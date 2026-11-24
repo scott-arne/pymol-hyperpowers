@@ -366,6 +366,29 @@ def test_a_forked_child_claims_under_its_own_server_id(directory):
         proc.wait(timeout=10)
 
 
+FORK_HOLDING_CLAIM = """
+    import os, sys
+    from pathlib import Path
+    from pymol_hyperpowers import claims
+    directory = Path(sys.argv[1])
+    keeper = claims.ClaimKeeper(directory)
+    assert keeper.claim(sys.argv[2], "Franklin")
+    child = os.fork()
+    if child == 0:
+        sys.exit(0)  # a normal exit, so the child's atexit handlers run
+    os.waitpid(child, 0)
+    path = claims.claim_path(directory, sys.argv[2], keeper.server_id)
+    print(path.exists(), len(claims.read_users("another-server", directory)), flush=True)
+"""
+
+
+def test_a_child_of_a_process_holding_a_claim_exits_without_releasing_it(directory):
+    proc = run_script(FORK_HOLDING_CLAIM, directory, SID)
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, err
+    assert out.split() == ["True", "1"]
+
+
 def test_the_next_claim_removes_every_dead_claim(directory, keeper):
     # All three start before any is killed: each new claim removes the dead claims it finds.
     procs = [run_script(HOLD, directory, SID) for _ in range(3)]

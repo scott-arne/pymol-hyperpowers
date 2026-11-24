@@ -199,6 +199,14 @@ def test_sessions_prints_who_uses_each_session_with_their_pid(plugin_session, ca
     assert f", in use by claude-code in {claims.home_relative(str(Path.cwd()))} (pid {os.getpid()})" in out
 
 
+def test_sessions_says_when_who_uses_them_cannot_be_read(plugin_session, monkeypatch, capsys):
+    monkeypatch.setattr(claims, "read_users", lambda *args, **kwargs: None)
+    assert cli.main(["sessions"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith(plugin_session.name + " (started ")
+    assert lines[1:] == ["Could not read which conversations use these sessions."]
+
+
 def test_sessions_with_none_running_says_how_to_start_one(state_dir, capsys):
     assert cli.main(["sessions"]) == 0
     assert capsys.readouterr().out.strip() == NO_SESSIONS
