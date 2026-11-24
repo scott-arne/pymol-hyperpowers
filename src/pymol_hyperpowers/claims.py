@@ -336,6 +336,13 @@ class Diagnostics:
         except (OSError, ValueError, AttributeError):
             pass
 
+    def _reset_in_child(self) -> None:
+        """In a forked child: start a new one-line budget behind a lock no other thread holds."""
+        # The child is a new process with its own budget. The inherited lock may be held by a thread
+        # that does not exist in the child, which would block every later warning forever.
+        self.printed = False
+        self._lock = threading.Lock()
+
 
 DIAGNOSTICS = Diagnostics()
 
@@ -376,6 +383,8 @@ def _after_fork_in_child() -> None:
         if keeper.server_id == inherited_id:
             keeper.server_id = SERVER_ID
         keeper._forget_in_child()  # noqa: SLF001 - module-private protocol between the handler and keepers
+        keeper._diagnostics._reset_in_child()  # noqa: SLF001 - same protocol; a shared instance is reset twice
+    DIAGNOSTICS._reset_in_child()  # noqa: SLF001 - same protocol
     _fork_lock = threading.Lock()
 
 

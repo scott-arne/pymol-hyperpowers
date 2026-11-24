@@ -377,3 +377,58 @@ def test_the_next_claim_removes_every_dead_claim(directory, keeper):
     assert len(list(directory.iterdir())) == 3
     keeper.claim(SID, "Franklin")
     assert [p.name for p in directory.iterdir()] == [claims.claim_path(directory, SID, keeper.server_id).name]
+
+
+FORK_WITH_DIAGNOSTICS_STATE = """
+    import io, os, signal, sys, threading, time
+    from pymol_hyperpowers import claims
+    mode = sys.argv[1]
+    release = threading.Event()
+    if mode == "held":
+        held = threading.Event()
+
+        def hold():
+            with claims.DIAGNOSTICS._lock:
+                held.set()
+                release.wait()
+
+        threading.Thread(target=hold, daemon=True).start()
+        held.wait()
+    else:
+        sys.stderr = io.StringIO()
+        claims.DIAGNOSTICS.warn("Parent", OSError("parent failure"))  # spends the parent's line
+        sys.stderr = sys.__stderr__
+    read_fd, write_fd = os.pipe()
+    child = os.fork()
+    if child == 0:
+        signal.alarm(5)  # a deadlocked warn() ends the child by signal instead of hanging the suite
+        captured = io.StringIO()
+        sys.stderr = captured
+        claims.DIAGNOSTICS.warn("Child", OSError("child failure"))
+        os.write(write_fd, captured.getvalue().encode())
+        os._exit(0)
+    os.close(write_fd)
+    deadline = time.monotonic() + 10
+    status = None
+    while status is None and time.monotonic() < deadline:
+        pid, status = os.waitpid(child, os.WNOHANG)
+        if pid == 0:
+            status = None
+            time.sleep(0.05)
+    release.set()
+    if status is None:
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+        sys.exit("child did not finish")
+    print(os.waitstatus_to_exitcode(status), os.read(read_fd, 1000).decode().strip(), flush=True)
+"""
+
+
+@pytest.mark.parametrize("mode", ["held", "printed"])
+def test_a_forked_child_has_its_own_diagnostic_lock_and_line(mode):
+    proc = run_script(FORK_WITH_DIAGNOSTICS_STATE, mode)
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0, err
+    exit_code, _, line = out.partition(" ")
+    assert exit_code == "0"
+    assert 'session "Child"' in line  # the child prints its own line, whatever the parent did
