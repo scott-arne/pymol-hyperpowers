@@ -54,7 +54,7 @@
 - Consumes: `plugin.state_dir() -> Path`.
 - Produces (used by Tasks 2-5):
   - `types.SessionUser(client: str | None, directory: str | None, last_active_at: str | None, pid: int | None)` (frozen dataclass).
-  - `claims.CLAIMS_DIR_NAME = "claims"`, `claims.TEMP_PREFIX = ".claim-"`, `claims.TEMP_SUFFIX = ".tmp"`, `claims.TEMP_MAX_AGE_S = 60.0`, `claims.ID_RE` (session IDs a claim name accepts).
+  - `claims.CLAIMS_DIR_NAME = "claims"`, `claims.TEMP_PREFIX = ".claim-"`, `claims.TEMP_SUFFIX = ".tmp"`, `claims.TEMP_MAX_AGE_S = 60.0`, `claims.ID_RE` (a lowercase UUID4 string, the form both IDs in a claim name take).
   - `claims.claims_dir() -> Path`, `claims.claim_path(directory: Path, session_id: str, server_id: str) -> Path`.
   - `claims.iso_utc(timestamp: float) -> str`, `claims.home_relative(directory: str) -> str`.
   - `claims.probe(path: Path)` context manager yielding `claims.Probe(state: str, fd: int | None)` with `state` in `"free" | "held" | "error"`.
@@ -159,6 +159,12 @@ def test_the_readers_own_claim_is_skipped_and_kept(directory):
         os.close(fd)
 
 
+def test_the_readers_own_claim_is_removed_when_its_lock_is_free(directory):
+    path, _ = write_claim(directory, server_id=OWN, lock=False)  # a release that closed but did not unlink
+    assert claims.read_users(OWN, directory) == {}
+    assert not path.exists()
+
+
 def test_a_claim_whose_lock_is_free_is_removed(directory):
     path, _ = write_claim(directory, lock=False)
     assert claims.read_users(OWN, directory) == {}
@@ -222,11 +228,19 @@ def test_old_free_temp_files_are_removed_and_young_or_locked_ones_kept(directory
         os.close(fd)
 
 
-def test_other_names_are_ignored(directory):
+def test_names_that_are_not_two_uuid4s_are_never_touched(directory):
     directory.mkdir()
-    (directory / "notes.txt").write_text("keep me")
+    keep = [
+        directory / "notes.txt",
+        directory / f"notes.{OTHER}.json",
+        directory / f"{SID}.not-a-uuid.json",
+        directory / f"{SID.upper()}.{OTHER}.json",
+        directory / f"{uuid.uuid1()}.{OTHER}.json",  # a UUID, but not version 4
+    ]
+    for path in keep:
+        path.write_text("{}")  # unlocked: a claim name would be removed
     assert claims.read_users(OWN, directory) == {}
-    assert (directory / "notes.txt").exists()
+    assert all(path.exists() for path in keep)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can list any directory")
@@ -348,12 +362,12 @@ TEMP_SUFFIX = ".tmp"
 TEMP_MAX_AGE_S = 60.0
 MAX_RECORD_BYTES = 65536
 
-_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-# Session IDs are UUID4 strings from the plugin; anything without a dot or a path separator is
-# accepted so the claim name splits unambiguously at its first dot.
-ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
-CLAIM_NAME_RE = re.compile(rf"^([0-9A-Za-z_-]{{1,64}})\.({_UUID})\.json$")
-TEMP_NAME_RE = re.compile(rf"^{re.escape(TEMP_PREFIX)}{_UUID}{re.escape(TEMP_SUFFIX)}$")
+# Session IDs (from the plugin) and server IDs are both str(uuid.uuid4()); any other name in the
+# directory is not a claim and is never touched.
+_UUID4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+ID_RE = re.compile(rf"^{_UUID4}$")
+CLAIM_NAME_RE = re.compile(rf"^({_UUID4})\.({_UUID4})\.json$")
+TEMP_NAME_RE = re.compile(rf"^{re.escape(TEMP_PREFIX)}{_UUID4}{re.escape(TEMP_SUFFIX)}$")
 
 UNREADABLE = "another conversation (details unreadable)"
 MINUTE_S = 60
@@ -498,25 +512,31 @@ def user_from(name: ClaimName, record: dict[str, Any] | None, mtime: float | Non
     )
 
 
-def _read_claim(path: Path, name: ClaimName) -> SessionUser | None:
-    """A live claim's user, or None for an ended claim, which is removed on the way."""
+def _read_claim(path: Path, name: ClaimName, *, own: bool) -> SessionUser | None:
+    """A live claim's user; None for an ended claim, which is removed, or a live claim of this server.
+
+    Every claim is probed first, this server's own included, so an own claim whose release
+    failed to unlink it (its lock is free) is removed like any other ended claim.
+    """
     for _attempt in range(2):
         try:
             with probe(path) as probed:
-                if probed.fd is None:
-                    return user_from(name, None, None)
-                if probed.state == "free":
+                if probed.state == "free" and probed.fd is not None:
                     if unlink_if_same(path, probed.fd):
                         return None
                     continue  # its owner re-created it after the probe opened the old file
+                if own:
+                    return None
+                if probed.fd is None:
+                    return user_from(name, None, None)
                 record = read_record(probed.fd) if probed.state == "held" else None
                 return user_from(name, record, os.fstat(probed.fd).st_mtime)
         except FileNotFoundError:
             return None
         except OSError:
-            return user_from(name, None, None)
+            return None if own else user_from(name, None, None)
     # Re-created again during the second probe: its owner is alive.
-    return user_from(name, None, None)
+    return None if own else user_from(name, None, None)
 
 
 def _remove_old_temp(path: Path, now: float) -> None:
@@ -536,7 +556,7 @@ def read_users(
 ) -> dict[str, list[SessionUser]] | None:
     """The other servers' live claims, by session ID, removing ended claims and old temp files.
 
-    :param own_server_id: This server's ID; its own claims are skipped.
+    :param own_server_id: This server's ID; its own live claims are not reported.
     :param directory: The claims directory; defaults to ``claims_dir()``.
     :param now: The time to judge temp-file age by; defaults to the current time.
     :returns: An empty dict when the directory does not exist; None when it cannot be listed.
@@ -553,9 +573,7 @@ def read_users(
     for entry in entries:
         name = parse_claim_name(entry)
         if name is not None:
-            if name.server_id == own_server_id:
-                continue
-            user = _read_claim(where / entry, name)
+            user = _read_claim(where / entry, name, own=name.server_id == own_server_id)
             if user is not None:
                 users.setdefault(name.session_id, []).append(user)
         elif TEMP_NAME_RE.match(entry):
@@ -653,7 +671,7 @@ git commit -m "Add the claim reader: probe, remove ended claims, report other co
     - attributes `server_id: str`, `client: str | None` (set by Task 4);
     - property `directory -> Path`, property `session_id -> str | None` (the session the claim is for, held or pending retry), property `holds_claim -> bool`;
     - `users() -> dict[str, list[SessionUser]] | None`;
-    - `exclusive()` context manager holding the registry lock when it can be taken;
+    - `exclusive(name: str)` context manager yielding `bool`: True while it holds the registry lock; False (after the shared diagnostic for session `name`) when the lock cannot be taken;
     - `claim(session_id: str, name: str) -> bool`;
     - `refresh() -> None`;
     - `release(session_id: str | None = None) -> None`.
@@ -680,10 +698,10 @@ import uuid
 
 import pytest
 
-from pymol_hyperpowers import claims
+from pymol_hyperpowers import claims, plugin
 
-SID = "Franklin-sid"
-OTHER_SID = "Pauling-sid"
+SID = str(uuid.uuid4())
+OTHER_SID = str(uuid.uuid4())
 
 
 @pytest.fixture
@@ -822,9 +840,34 @@ def test_a_failed_claim_is_retried_at_the_next_refresh(keeper, directory, monkey
     assert claims.claim_path(directory, SID, keeper.server_id).exists()
 
 
+def test_a_refresh_failure_prints_the_diagnostic_once(keeper, monkeypatch, capsys):
+    keeper.claim(SID, "Franklin")
+
+    def fail(*args, **kwargs):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(claims.os, "utime", fail)
+    keeper.refresh()
+    keeper.refresh()
+    err = capsys.readouterr().err
+    assert err.count('could not record this conversation\'s use of PyMOL session "Franklin"') == 1
+    assert "read-only file system" in err
+
+
+def test_exclusive_reports_a_registry_lock_it_cannot_take(keeper, monkeypatch, capsys):
+    def fail(directory):
+        raise PermissionError("no lock for you")
+
+    monkeypatch.setattr(plugin, "registry_lock", fail)
+    with keeper.exclusive("Franklin") as locked:
+        assert locked is False
+    assert '"Franklin"' in capsys.readouterr().err
+
+
 def test_exclusive_holds_the_registry_lock(keeper, directory):
     lock = directory.parent / "sessions" / ".lock"
-    with keeper.exclusive():
+    with keeper.exclusive("Franklin") as locked:
+        assert locked is True
         fd = os.open(lock, os.O_RDWR)
         try:
             with pytest.raises(BlockingIOError):
@@ -847,14 +890,14 @@ HOLD = """
     from pathlib import Path
     from pymol_hyperpowers import claims
     keeper = claims.ClaimKeeper(Path(sys.argv[1]))
-    assert keeper.claim("Franklin-sid", "Franklin")
+    assert keeper.claim(sys.argv[2], "Franklin")
     print("ready", flush=True)
     time.sleep(60)
 """
 
 
 def test_a_killed_owner_leaves_a_claim_the_next_read_removes(directory):
-    proc = run_script(HOLD, directory)
+    proc = run_script(HOLD, directory, SID)
     try:
         assert proc.stdout.readline().strip() == "ready"
         assert list(reader_view(directory)) == [SID]
@@ -865,12 +908,30 @@ def test_a_killed_owner_leaves_a_claim_the_next_read_removes(directory):
     assert list(directory.iterdir()) == []
 
 
+EXIT_NORMALLY = """
+    import sys
+    from pathlib import Path
+    from pymol_hyperpowers import claims
+    keeper = claims.ClaimKeeper(Path(sys.argv[1]))
+    assert keeper.claim(sys.argv[2], "Franklin")
+    print(keeper.holds_claim, flush=True)
+"""
+
+
+def test_a_normal_exit_removes_the_claim(directory):
+    proc = run_script(EXIT_NORMALLY, directory, SID)
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0, err
+    assert out.strip() == "True"
+    assert list(directory.iterdir()) == []  # the exit handler removed it; no reader ran
+
+
 FORK_AFTER_CLAIM = """
     import os, sys, time
     from pathlib import Path
     from pymol_hyperpowers import claims
     keeper = claims.ClaimKeeper(Path(sys.argv[1]))
-    assert keeper.claim("Franklin-sid", "Franklin")
+    assert keeper.claim(sys.argv[2], "Franklin")
     child = os.fork()
     if child == 0:
         time.sleep(60)
@@ -881,7 +942,7 @@ FORK_AFTER_CLAIM = """
 
 
 def test_a_forked_child_does_not_keep_an_ended_servers_claim(directory):
-    proc = run_script(FORK_AFTER_CLAIM, directory)
+    proc = run_script(FORK_AFTER_CLAIM, directory, SID)
     child = int(proc.stdout.readline())
     proc.wait(timeout=10)
     try:
@@ -910,8 +971,8 @@ FORK_DURING_CLAIM = """
         children.append(child)
 
     claims.before_rename = fork_once
-    assert keeper.claim("Franklin-sid", "Franklin")
-    path = claims.claim_path(directory, "Franklin-sid", keeper.server_id)
+    assert keeper.claim(sys.argv[2], "Franklin")
+    path = claims.claim_path(directory, sys.argv[2], keeper.server_id)
     time.sleep(0.5)  # the child has run its exit handler by now
     print(children[0], path.exists(), flush=True)
     os._exit(0)
@@ -919,7 +980,7 @@ FORK_DURING_CLAIM = """
 
 
 def test_a_fork_during_claim_creation_neither_keeps_nor_removes_the_claim(directory):
-    proc = run_script(FORK_DURING_CLAIM, directory)
+    proc = run_script(FORK_DURING_CLAIM, directory, SID)
     child_text, exists = proc.stdout.readline().split()
     proc.wait(timeout=10)
     try:
@@ -931,7 +992,7 @@ def test_a_fork_during_claim_creation_neither_keeps_nor_removes_the_claim(direct
 
 def test_the_next_claim_removes_every_dead_claim(directory, keeper):
     for _ in range(3):
-        proc = run_script(HOLD, directory)
+        proc = run_script(HOLD, directory, SID)
         assert proc.stdout.readline().strip() == "ready"
         proc.send_signal(signal.SIGKILL)
         proc.wait(timeout=10)
@@ -1065,16 +1126,24 @@ class ClaimKeeper:
         return read_users(self.server_id, self.directory)
 
     @contextlib.contextmanager
-    def exclusive(self) -> Iterator[None]:
-        """Hold the registry lock (``sessions/.lock``) when it can be taken; otherwise run without it."""
+    def exclusive(self, name: str) -> Iterator[bool]:
+        """Hold the registry lock (``sessions/.lock``), which serialises automatic selection.
+
+        :param name: The session being selected, for the diagnostic line.
+        :returns: (yields) Whether the lock is held. When it is not, the caller must not write a
+            claim: another server could be checking at the same moment.
+        """
         sessions = self.directory.parent / "sessions"
         with contextlib.ExitStack() as stack:
             try:
                 plugin.ensure_sessions_dir(sessions)
                 stack.enter_context(plugin.registry_lock(sessions))
-            except OSError:
-                pass  # a registry this server cannot write: claims cannot be written either
-            yield
+            except OSError as e:
+                self._diagnostics.warn(name, e)
+                locked = False
+            else:
+                locked = True
+            yield locked
 
     def claim(self, session_id: str, name: str) -> bool:
         """Claim ``session_id``, releasing a claim for another session first.
@@ -1130,8 +1199,8 @@ class ClaimKeeper:
         return True
 
     def _create_locked(self, session_id: str) -> None:
-        if not ID_RE.match(session_id):
-            raise ValueError(f"unusable session ID {session_id!r}")
+        if not (ID_RE.match(session_id) and ID_RE.match(self.server_id)):
+            raise ValueError(f"session ID {session_id!r} or server ID {self.server_id!r} is not a UUID4")
         directory = self.directory
         if not directory.is_dir():
             # Only a new directory is made private: ensure_sessions_dir also chmods, and an
@@ -1217,11 +1286,11 @@ git commit -m "Add the claim writer, with fork and exit handling and one diagnos
 **Files:**
 - Modify: `src/pymol_hyperpowers/selection.py`
 - Modify: `tests/conftest.py` (autouse private state directory)
-- Modify: `tests/unit/test_selection.py`
+- Modify: `tests/unit/test_selection.py` (UUID4 session IDs for the fakes)
 - Test: `tests/unit/test_selection_claims.py`
 
 **Interfaces:**
-- Consumes: `claims.ClaimKeeper` (`claim`, `release`, `refresh`, `users`, `exclusive`, `client`, `session_id`, `holds_claim`, `server_id`), `claims.in_use_message`, `claims.users_text`, `types.SessionUser`.
+- Consumes: `claims.ClaimKeeper` (`claim`, `release`, `refresh`, `users`, `exclusive(name) -> bool`, `client`, `session_id`, `holds_claim`, `server_id`), `claims.in_use_message`, `claims.users_text`, `types.SessionUser`.
 - Produces (used by Tasks 4-5):
   - `Selection(lister: Callable[[], list[LiveSession]] = list_sessions, keeper: ClaimKeeper | None = None)` with public attribute `keeper: ClaimKeeper`.
   - `Selection.usage() -> dict[str, list[SessionUser]] | None`.
@@ -1231,6 +1300,8 @@ git commit -m "Add the claim writer, with fork and exit handling and one diagnos
   - `live_list(sessions, usage: dict[str, list[SessionUser]] | None = None) -> str`, `ambiguity_message(sessions, usage: dict[str, list[SessionUser]] | None = None) -> str`.
 
 **Mirror:** `tests/unit/test_selection.py:177-191` for the race test shape.
+
+Behaviour beyond the spec: the spec does not say what automatic selection does when the registry lock cannot be taken. Here it still refuses a session in use, and otherwise stores the selection without writing a claim (an unserialised claim could race another server's check), after the shared diagnostic line.
 
 - [ ] **Step 1: Isolate every test's state directory**
 
@@ -1243,7 +1314,25 @@ def private_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(plugin.STATE_DIR_ENV, str(tmp_path / "state"))
 ```
 
-- [ ] **Step 2: Write the failing tests**
+- [ ] **Step 2: Give the fake sessions UUID4 IDs**
+
+Claim names accept only UUID4 IDs (the form the plugin gives), so the fakes in `tests/unit/test_selection.py` must use them. Add `import uuid` to its imports, and add above `def live(`:
+
+```python
+SESSION_IDS: dict[str, str] = {}
+
+
+def sid(name):
+    """A stable UUID4 session ID for ``name`` within the test run, the form the plugin gives."""
+    return SESSION_IDS.setdefault(name, str(uuid.uuid4()))
+```
+
+In `live`, replace `session_id or f"{name}-sid"` with `session_id or sid(name)`. In the test that uses `live("Franklin", "old-sid")` and `live("Franklin", "new-sid")` (around line 159), define `old, new = str(uuid.uuid4()), str(uuid.uuid4())` at its top and use `old` and `new` in place of the two literals, including in its two `session_id ==` assertions.
+
+Run: `uv run pytest tests/unit/test_selection.py -q`
+Expected: PASS (behaviour is unchanged; only the IDs' form changed).
+
+- [ ] **Step 3: Write the failing tests**
 
 Create `tests/unit/test_selection_claims.py`:
 
@@ -1257,9 +1346,9 @@ import uuid
 
 import pytest
 
-from pymol_hyperpowers import claims
+from pymol_hyperpowers import claims, plugin
 from pymol_hyperpowers.selection import Selection, SelectionError, ambiguity_message
-from test_selection import Lister, live
+from test_selection import Lister, live, sid
 
 
 def other_keeper(client="claude-code"):
@@ -1270,6 +1359,10 @@ def other_keeper(client="claude-code"):
 
 def own_selection(lister):
     return Selection(lister, keeper=claims.ClaimKeeper(server_id=str(uuid.uuid4()), diagnostics=claims.Diagnostics()))
+
+
+def claim_files():
+    return sorted(path.name for path in claims.claims_dir().glob("*.json"))
 
 
 @pytest.fixture
@@ -1284,17 +1377,17 @@ def test_automatic_selection_claims_a_free_session(keepers):
     selection = own_selection(Lister(live("Franklin")))
     keepers.append(selection.keeper)
     assert selection.resolve().name == "Franklin"
-    assert selection.keeper.session_id == "Franklin-sid"
+    assert selection.keeper.session_id == sid("Franklin")
     assert selection.keeper.holds_claim
     watcher = other_keeper()
     keepers.append(watcher)
-    assert list(watcher.users()) == ["Franklin-sid"]
+    assert list(watcher.users()) == [sid("Franklin")]
 
 
 def test_automatic_selection_refuses_a_session_another_conversation_uses(keepers):
     other = other_keeper()
     keepers.append(other)
-    other.claim("Franklin-sid", "Franklin")
+    other.claim(sid("Franklin"), "Franklin")
     selection = own_selection(Lister(live("Franklin")))
     keepers.append(selection.keeper)
     with pytest.raises(SelectionError) as caught:
@@ -1310,12 +1403,12 @@ def test_automatic_selection_refuses_a_session_another_conversation_uses(keepers
 def test_explicit_selection_shares_and_reports_the_other_user(keepers):
     other = other_keeper()
     keepers.append(other)
-    other.claim("Franklin-sid", "Franklin")
+    other.claim(sid("Franklin"), "Franklin")
     selection = own_selection(Lister(live("Franklin")))
     keepers.append(selection.keeper)
     assert selection.use("Franklin").name == "Franklin"
-    assert selection.keeper.session_id == "Franklin-sid"
-    [user] = selection.usage()["Franklin-sid"]
+    assert selection.keeper.session_id == sid("Franklin")
+    [user] = selection.usage()[sid("Franklin")]
     assert user.client == "claude-code"
 
 
@@ -1326,7 +1419,23 @@ def test_switching_sessions_moves_the_claim(keepers):
     selection.use("Pauling")
     watcher = other_keeper()
     keepers.append(watcher)
-    assert list(watcher.users()) == ["Pauling-sid"]
+    assert list(watcher.users()) == [sid("Pauling")]
+
+
+def test_a_failed_claim_during_a_switch_stores_the_new_selection_with_no_claim(keepers, monkeypatch):
+    franklin, pauling = live("Franklin"), live("Pauling")
+    selection = own_selection(Lister(franklin, pauling))
+    keepers.append(selection.keeper)
+    selection.use("Franklin")
+
+    def fail():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(claims, "before_rename", fail)
+    assert selection.use("Pauling").name == "Pauling"
+    assert selection.selected == pauling.address
+    assert not selection.keeper.holds_claim
+    assert claim_files() == []
 
 
 def test_a_lost_session_releases_the_claim(keepers):
@@ -1353,12 +1462,58 @@ def test_unreadable_claims_do_not_stop_automatic_selection(keepers):
         directory.chmod(0o700)
 
 
+def test_without_the_registry_lock_automatic_selection_selects_but_writes_no_claim(keepers, monkeypatch, capsys):
+    def fail(directory):
+        raise PermissionError("no lock")
+
+    monkeypatch.setattr(plugin, "registry_lock", fail)
+    franklin = live("Franklin")
+    selection = own_selection(Lister(franklin))
+    keepers.append(selection.keeper)
+    assert selection.resolve() == franklin.address
+    assert selection.selected == franklin.address
+    assert not selection.keeper.holds_claim
+    assert claim_files() == []
+    assert '"Franklin"' in capsys.readouterr().err
+
+
+def test_without_the_registry_lock_a_session_in_use_is_still_refused(keepers, monkeypatch):
+    other = other_keeper()
+    keepers.append(other)
+    other.claim(sid("Franklin"), "Franklin")
+
+    def fail(directory):
+        raise PermissionError("no lock")
+
+    monkeypatch.setattr(plugin, "registry_lock", fail)
+    selection = own_selection(Lister(live("Franklin")))
+    keepers.append(selection.keeper)
+    with pytest.raises(SelectionError, match="is in use by claude-code"):
+        selection.resolve()
+
+
+def test_a_live_claim_for_a_session_not_listed_is_neither_reported_nor_removed(keepers):
+    other = other_keeper()
+    keepers.append(other)
+    unlisted = str(uuid.uuid4())
+    other.claim(unlisted, "Ghost")
+    path = claims.claim_path(claims.claims_dir(), unlisted, other.server_id)
+    franklin = live("Franklin")
+    selection = own_selection(Lister(franklin))
+    keepers.append(selection.keeper)
+    assert selection.resolve() == franklin.address
+    assert "Ghost" not in ambiguity_message([franklin, live("Pauling")], selection.usage())
+    assert path.exists()
+
+
 def test_the_ambiguity_message_shows_who_uses_each_session(keepers):
     other = other_keeper()
     keepers.append(other)
-    other.claim("Franklin-sid", "Franklin")
+    other.claim(sid("Franklin"), "Franklin")
     franklin, pauling = live("Franklin"), live("Pauling")
-    message = ambiguity_message([franklin, pauling], other_keeper().users())
+    watcher = other_keeper()
+    keepers.append(watcher)
+    message = ambiguity_message([franklin, pauling], watcher.users())
     assert "Franklin (started " in message
     assert "objects: 1ubq, in use by claude-code in " in message
     assert "Pauling (started " in message
@@ -1381,17 +1536,17 @@ def test_use_while_a_call_lists_keeps_the_claim_on_the_stored_selection(keepers)
     keepers.append(selection.keeper)
     assert selection.resolve() == franklin.address
     assert selection.selected == pauling.address
-    assert selection.keeper.session_id == "Pauling-sid"
+    assert selection.keeper.session_id == sid("Pauling")
     watcher = other_keeper()
     keepers.append(watcher)
-    assert list(watcher.users()) == ["Pauling-sid"]
+    assert list(watcher.users()) == [sid("Pauling")]
 
 
 def test_touch_refreshes_only_the_selected_session(keepers):
     selection = own_selection(Lister(live("Franklin"), live("Pauling")))
     keepers.append(selection.keeper)
     selection.use("Franklin")
-    path = claims.claim_path(claims.claims_dir(), "Franklin-sid", selection.keeper.server_id)
+    path = claims.claim_path(claims.claims_dir(), sid("Franklin"), selection.keeper.server_id)
     os.utime(path, (1, 1))
     selection.touch(live("Pauling").address)
     assert path.stat().st_mtime == 1
@@ -1415,7 +1570,7 @@ RACE = """
     from pymol_hyperpowers.registry import LiveSession
     from pymol_hyperpowers.selection import Selection, SelectionError
     go = Path(sys.argv[1])
-    address = SessionAddress("Franklin", "Franklin-sid", "127.0.0.1", 1000, "token")
+    address = SessionAddress("Franklin", sys.argv[2], "127.0.0.1", 1000, "token")
     session = LiveSession(address, "2026-11-20T10:42:07.512Z", ["1ubq"], False, True, None, True, None, "3.1.9", "0.1.0")
     selection = Selection(lambda: [session])
     print("ready", flush=True)
@@ -1433,14 +1588,13 @@ RACE = """
 
 def test_two_processes_racing_for_the_only_session_get_one_claim(tmp_path):
     go = tmp_path / "go"
-    env = {**os.environ}
+    session_id = str(uuid.uuid4())
     procs = [
         subprocess.Popen(
-            [sys.executable, "-I", "-c", textwrap.dedent(RACE), str(go)],
+            [sys.executable, "-I", "-c", textwrap.dedent(RACE), str(go), session_id],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env=env,
         )
         for _ in range(2)
     ]
@@ -1450,24 +1604,21 @@ def test_two_processes_racing_for_the_only_session_get_one_claim(tmp_path):
         go.touch()
         outcomes = sorted(proc.stdout.readline().strip() for proc in procs)
         assert outcomes == ["claimed", "refused"]
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and len(list(claims.claims_dir().glob("*.json"))) != 1:
-            time.sleep(0.05)
-        assert len(list(claims.claims_dir().glob("*.json"))) == 1
+        assert len(claim_files()) == 1
     finally:
         for proc in procs:
             proc.kill()
             proc.wait(timeout=10)
 ```
 
-The subprocesses inherit `PYMOL_HP_STATE_DIR` from the autouse fixture through `os.environ`.
+The subprocesses inherit `PYMOL_HP_STATE_DIR` from the autouse fixture through `os.environ`. The winner prints "claimed" only after its claim is renamed into place, so the claim file exists once both lines are read.
 
-- [ ] **Step 3: Run the tests to verify they fail**
+- [ ] **Step 4: Run the tests to verify they fail**
 
 Run: `uv run pytest tests/unit/test_selection_claims.py -q`
 Expected: FAIL with `TypeError: Selection.__init__() got an unexpected keyword argument 'keeper'`.
 
-- [ ] **Step 4: Change `selection.py`**
+- [ ] **Step 5: Change `selection.py`**
 
 In `src/pymol_hyperpowers/selection.py`:
 
@@ -1607,13 +1758,16 @@ class Selection:
         only = sessions[0]
         if not only.compatible:
             raise SelectionError(f'The only PyMOL session, "{only.name}", cannot be used: {only.incompatible_reason}.')
-        with self.keeper.exclusive(), self._lock:
+        with self.keeper.exclusive(only.name) as locked, self._lock:
             if self._selected is not None:
                 return only.address
             others = users_of(only, self.keeper.users())
             if others:
                 raise SelectionError(in_use_message(only.name, others))
-            self.keeper.claim(only.session_id, only.name)
+            # Without the registry lock a claim could race another server's check, so the session
+            # is selected without one (exclusive() printed the diagnostic).
+            if locked:
+                self.keeper.claim(only.session_id, only.name)
             self._selected = only.address
         return only.address
 
@@ -1645,30 +1799,28 @@ class Selection:
         return f"{detail} {live_list(sessions, self.usage())} Call use_session to pick another, or ask the user."
 ```
 
-- [ ] **Step 5: Run the selection tests**
+- [ ] **Step 6: Run the selection tests**
 
 Run: `uv run pytest tests/unit/test_selection.py tests/unit/test_selection_claims.py -q`
-Expected: PASS. If an existing test in `test_selection.py` fails only because `describe`/`live_list` output now depends on usage, it should not: sessions with no users render exactly as before. Fix the code, not the old assertions, if one fails.
+Expected: PASS. Sessions with no users render exactly as before, so no existing assertion in `test_selection.py` should need a change; if one fails, fix the code, not the old assertion.
 
-- [ ] **Step 6: Lint, type-check and run the whole default suite**
+- [ ] **Step 7: Lint, type-check and run the whole default suite**
 
 Run: `uv run ruff format src tests && uv run ruff check src tests && uv run mypy && uv run pytest -q`
 Expected: clean, all pass.
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
-git add src/pymol_hyperpowers/selection.py tests/conftest.py tests/unit/test_selection_claims.py
+git add src/pymol_hyperpowers/selection.py tests/conftest.py tests/unit/test_selection.py tests/unit/test_selection_claims.py
 git commit -m "Claim the selected session and ask before sharing one another conversation uses"
 ```
-
-(`tests/unit/test_selection.py` is unchanged unless Step 5 required a fix; add it to the commit if it changed.)
 
 ---
 
 ### Task 4: Report users in the tools and the `sessions` command; record the client name
 
-**Risk tier:** standard — multi-file integration of the finished claim logic into the tool surface, the server class and the CLI.
+**Risk tier:** high — puts the locked claim lifecycle (refresh on every tool call, client name in the durable claim record) into request dispatch, across the tools, the server class and the CLI.
 
 **Depends on:** Task 3
 
@@ -2012,9 +2164,9 @@ git commit -m "Report the conversations using each session and record the MCP cl
 
 ---
 
-### Task 5: Live test: a second conversation asks before sharing
+### Task 5: Live test: a second server process asks before sharing
 
-**Risk tier:** standard — a new live test against real headless PyMOL; no production code.
+**Risk tier:** low — one test-only file whose complete content is in this step; no production code.
 
 **Depends on:** Task 4
 
@@ -2022,42 +2174,68 @@ git commit -m "Report the conversations using each session and record the MCP cl
 - Modify: `tests/live/test_live_sessions.py`
 
 **Interfaces:**
-- Consumes: `app.ToolContext(selection: Selection | None = None, pool: ClientPool | None = None)`, `app.build_server`, `Selection(keeper=...)`, `claims.ClaimKeeper(server_id=...)`, `support.live.HeadlessPymol`, `support.live.wait_for_sessions`, `support.live.pymol_executable`.
+- Consumes: the `pymol-hyperpowers serve` entry point (`.venv/bin/pymol-hyperpowers`), `mcp.Client` with `mcp.client.stdio.StdioServerParameters` (the SDK launches the command and talks MCP over its stdio), `mcp_types.Implementation` (the client's `client_info`), `claims.read_users`, `support.live.HeadlessPymol`, `support.live.wait_for_sessions`, `support.live.pymol_executable`.
 - Produces: nothing used by other tasks.
 
 **Mirror:** `tests/live/test_live_sessions.py:1-35`.
 
-The spec's live test names "two MCP server processes". Two `ToolContext`s with distinct `server_id`s in one test process exercise the same claim files and rule against real PyMOL; separate processes are covered by Task 3's subprocess race test.
+Assumption: Claude Code, Codex and Antigravity send `client_info` in their initialize request, validate via `list_sessions` from two real Claude Code conversations on one PyMOL once this branch is installed and the MCP server restarted (the controller does this after the final review; it is not part of this task). This test uses the SDK's client with set names, so it proves the server side only.
+
+Two real MCP server processes, each started by its own SDK client with its own client name, share one headless PyMOL. `StdioServerParameters(env=None)` would pass only a minimal environment, so the test passes `os.environ` (which carries `PYMOL_HP_STATE_DIR` from the `state_dir` fixture).
 
 - [ ] **Step 1: Write the live test**
 
-Add to `tests/live/test_live_sessions.py` (add `import uuid`, `from pymol_hyperpowers import claims` and `from pymol_hyperpowers.selection import Selection` to the imports):
+Add to `tests/live/test_live_sessions.py`, merging these into its imports: `import os`, `import sys`, `import uuid`, `from pathlib import Path`, `import anyio`, `from mcp import Client`, `from mcp.client.stdio import StdioServerParameters`, `from mcp_types import Implementation`, and `claims` in the `from pymol_hyperpowers import ...` line.
 
 ```python
-def conversation():
-    keeper = claims.ClaimKeeper(server_id=str(uuid.uuid4()), diagnostics=claims.Diagnostics())
-    return app.ToolContext(selection=Selection(keeper=keeper))
+SERVER_COMMAND = Path(sys.executable).with_name("pymol-hyperpowers")
 
 
-def test_a_second_conversation_asks_before_sharing_the_only_session(state_dir, tmp_path):
+def server_process(client_name):
+    """An MCP client that starts its own ``pymol-hyperpowers serve`` process."""
+    return Client(
+        StdioServerParameters(command=str(SERVER_COMMAND), args=["serve"], env=dict(os.environ)),
+        client_info=Implementation(name=client_name, version="1.0"),
+    )
+
+
+def result_text(result):
+    return "\n".join(item.text for item in result.content if item.type == "text")
+
+
+def result_value(result):
+    assert not result.is_error, result_text(result)
+    content = result.structured_content
+    if isinstance(content, dict) and set(content) == {"result"}:
+        return content["result"]
+    return content
+
+
+def test_a_second_server_process_asks_before_sharing_the_only_session(state_dir, tmp_path):
     pymol = HeadlessPymol(pymol_executable(), state_dir, tmp_path / "pymol.log")
-    first_ctx, second_ctx = conversation(), conversation()
     try:
         [session] = wait_for_sessions(state_dir, 1)
         name = session.address.name
-        first, second = app.build_server(first_ctx), app.build_server(second_ctx)
-        assert tool_value(first, "status")["session"] == name
-        error = tool_error(second, "status")
-        assert f'PyMOL session "{name}" is in use by mcp in ' in error
-        assert error.endswith(f'Call use_session("{name}") to share it, or ask the user.')
-        [info] = tool_value(second, "list_sessions")
-        assert [user["client"] for user in info["users"]] == ["mcp"]
-        tool_value(second, "use_session", {"name": name})
-        assert tool_value(second, "status")["session"] == name
+
+        async def scenario():
+            async with server_process("first-agent") as first, server_process("second-agent") as second:
+                assert result_value(await first.call_tool("status", {}))["session"] == name
+                refused = await second.call_tool("status", {})
+                assert refused.is_error
+                assert f'PyMOL session "{name}" is in use by first-agent in ' in result_text(refused)
+                assert result_text(refused).endswith(f'Call use_session("{name}") to share it, or ask the user.')
+                [info] = result_value(await second.call_tool("list_sessions", {}))
+                assert [user["client"] for user in info["users"]] == ["first-agent"]
+                result_value(await second.call_tool("use_session", {"name": name}))
+                assert result_value(await second.call_tool("status", {}))["session"] == name
+                [info] = result_value(await first.call_tool("list_sessions", {}))
+                assert [user["client"] for user in info["users"]] == ["second-agent"]
+
+        anyio.run(scenario)
+        # Both servers have exited; whatever they left is ended, and the next read removes it.
+        assert claims.read_users(str(uuid.uuid4()), state_dir / "claims") == {}
+        assert list((state_dir / "claims").glob("*.json")) == []
     finally:
-        for ctx in (first_ctx, second_ctx):
-            ctx.pool.close_all()
-            ctx.selection.keeper.release()
         pymol.quit()
 ```
 
@@ -2078,5 +2256,5 @@ Expected: clean.
 
 ```bash
 git add tests/live/test_live_sessions.py
-git commit -m "Add a live test that a second conversation asks before sharing the only session"
+git commit -m "Add a live test that a second server process asks before sharing the only session"
 ```
