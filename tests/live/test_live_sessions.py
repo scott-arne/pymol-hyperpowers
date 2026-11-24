@@ -1,8 +1,16 @@
+import os
+import sys
 import time
+import uuid
+from pathlib import Path
 
+import anyio
 import pytest
+from mcp import Client
+from mcp.client.stdio import StdioServerParameters
+from mcp_types import Implementation
 
-from pymol_hyperpowers import app, cli, plugin
+from pymol_hyperpowers import app, claims, cli, plugin
 from support.live import STARTUP_TIMEOUT_S, HeadlessPymol, pymol_executable, wait_for_sessions
 from support.mcp_client import tool_error, tool_value
 
@@ -133,3 +141,54 @@ def test_a_starting_session_removes_the_record_of_one_that_quit(state_dir, tmp_p
         assert not stale.exists()
     finally:
         second.quit()
+
+
+SERVER_COMMAND = Path(sys.executable).with_name("pymol-hyperpowers")
+
+
+def server_process(client_name):
+    """An MCP client that starts its own ``pymol-hyperpowers serve`` process."""
+    return Client(
+        StdioServerParameters(command=str(SERVER_COMMAND), args=["serve"], env=dict(os.environ)),
+        client_info=Implementation(name=client_name, version="1.0"),
+    )
+
+
+def result_text(result):
+    return "\n".join(item.text for item in result.content if item.type == "text")
+
+
+def result_value(result):
+    assert not result.is_error, result_text(result)
+    content = result.structured_content
+    if isinstance(content, dict) and set(content) == {"result"}:
+        return content["result"]
+    return content
+
+
+def test_a_second_server_process_asks_before_sharing_the_only_session(state_dir, tmp_path):
+    pymol = HeadlessPymol(pymol_executable(), state_dir, tmp_path / "pymol.log")
+    try:
+        [session] = wait_for_sessions(state_dir, 1)
+        name = session.address.name
+
+        async def scenario():
+            async with server_process("first-agent") as first, server_process("second-agent") as second:
+                assert result_value(await first.call_tool("status", {}))["session"] == name
+                refused = await second.call_tool("status", {})
+                assert refused.is_error
+                assert f'PyMOL session "{name}" is in use by first-agent in ' in result_text(refused)
+                assert result_text(refused).endswith(f'Call use_session("{name}") to share it, or ask the user.')
+                [info] = result_value(await second.call_tool("list_sessions", {}))
+                assert [user["client"] for user in info["users"]] == ["first-agent"]
+                result_value(await second.call_tool("use_session", {"name": name}))
+                assert result_value(await second.call_tool("status", {}))["session"] == name
+                [info] = result_value(await first.call_tool("list_sessions", {}))
+                assert [user["client"] for user in info["users"]] == ["second-agent"]
+
+        anyio.run(scenario)
+        # Both servers have exited; whatever they left is ended, and the next read removes it.
+        assert claims.read_users(str(uuid.uuid4()), state_dir / "claims") == {}
+        assert list((state_dir / "claims").glob("*.json")) == []
+    finally:
+        pymol.quit()
