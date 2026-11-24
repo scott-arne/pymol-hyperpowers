@@ -11,6 +11,19 @@ from typing import Any
 
 
 @dataclass(frozen=True)
+class SessionUser:
+    """Another agent conversation using a session, from its claim file.
+
+    A claim whose record cannot be read has every field None except, when known, ``last_active_at``.
+    """
+
+    client: str | None  # MCP client_info.name, such as "claude-code"
+    directory: str | None  # the server's working directory, with the home directory written as ~
+    last_active_at: str | None  # ISO 8601 UTC, from the claim file's mtime
+    pid: int | None  # the server's process ID
+
+
+@dataclass(frozen=True)
 class SessionInfo:
     """One PyMOL session as ``list_sessions`` and ``use_session`` report it."""
 
