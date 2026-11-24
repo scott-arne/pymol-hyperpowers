@@ -328,6 +328,44 @@ def test_a_fork_during_claim_creation_neither_keeps_nor_removes_the_claim(direct
         os.kill(int(child_text), signal.SIGKILL)
 
 
+FORK_THEN_BOTH_CLAIM = """
+    import os, sys, time
+    from pathlib import Path
+    from pymol_hyperpowers import claims
+    directory = Path(sys.argv[1])
+    keeper = claims.ClaimKeeper(directory)
+    parent_id = claims.SERVER_ID
+    read_fd, write_fd = os.pipe()
+    child = os.fork()
+    if child == 0:
+        fresh = claims.ClaimKeeper(directory)
+        assert keeper.claim(sys.argv[2], "Franklin")  # the keeper made before the fork
+        os.write(write_fd, f"{claims.SERVER_ID} {keeper.server_id} {fresh.server_id}".encode())
+        time.sleep(60)
+        os._exit(0)
+    child_ids = os.read(read_fd, 200).decode()
+    assert keeper.claim(sys.argv[2], "Franklin")
+    print(child, parent_id, keeper.server_id, child_ids, flush=True)
+    time.sleep(60)
+"""
+
+
+def test_a_forked_child_claims_under_its_own_server_id(directory):
+    proc = run_script(FORK_THEN_BOTH_CLAIM, directory, SID)
+    child_text, parent_id, parent_keeper_id, *child_ids = proc.stdout.readline().split()
+    try:
+        assert parent_keeper_id == parent_id
+        assert len(set(child_ids)) == 1  # module ID, inherited keeper and a new keeper agree
+        assert child_ids[0] != parent_id
+        files = {path.name for path in directory.iterdir()}
+        assert files == {f"{SID}.{parent_id}.json", f"{SID}.{child_ids[0]}.json"}
+        assert len(claims.read_users(str(uuid.uuid4()), directory)) == 1  # one session, two users
+    finally:
+        os.kill(int(child_text), signal.SIGKILL)
+        proc.kill()
+        proc.wait(timeout=10)
+
+
 def test_the_next_claim_removes_every_dead_claim(directory, keeper):
     # All three start before any is killed: each new claim removes the dead claims it finds.
     procs = [run_script(HOLD, directory, SID) for _ in range(3)]

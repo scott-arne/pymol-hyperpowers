@@ -305,6 +305,7 @@ def in_use_message(name: str, users: Sequence[SessionUser], now: float | None = 
     )
 
 
+# This process's server ID; regenerated in a forked child, so read it at call time.
 SERVER_ID = str(uuid.uuid4())
 
 # Test seam: called after the temp claim is written and locked, just before it is renamed into place.
@@ -362,12 +363,18 @@ def _after_fork_in_parent() -> None:
 
 
 def _after_fork_in_child() -> None:
-    global _fork_lock  # noqa: PLW0603 - the inherited lock is held by the parent's forking thread
+    global _fork_lock, SERVER_ID  # noqa: PLW0603 - the inherited lock is held by the parent's forking thread
     for fd in _tracked_fds:
         with contextlib.suppress(OSError):
             os.close(fd)
     _tracked_fds.clear()
+    # The child is a separate server: sharing the parent's ID would make their claims one file, so
+    # each could replace the other's and readers would hide it. Keepers with an explicit ID keep it.
+    inherited_id = SERVER_ID
+    SERVER_ID = str(uuid.uuid4())
     for keeper in list(_keepers):
+        if keeper.server_id == inherited_id:
+            keeper.server_id = SERVER_ID
         keeper._forget_in_child()  # noqa: SLF001 - module-private protocol between the handler and keepers
     _fork_lock = threading.Lock()
 
@@ -392,10 +399,10 @@ class ClaimKeeper:
     """
 
     def __init__(
-        self, directory: Path | None = None, server_id: str = SERVER_ID, diagnostics: Diagnostics | None = None
+        self, directory: Path | None = None, server_id: str | None = None, diagnostics: Diagnostics | None = None
     ) -> None:
         self._directory = directory
-        self.server_id = server_id
+        self.server_id = SERVER_ID if server_id is None else server_id
         self.client: str | None = None
         self._diagnostics = DIAGNOSTICS if diagnostics is None else diagnostics
         self._lock = threading.Lock()
