@@ -138,6 +138,31 @@ def test_an_unwritable_directory_leaves_no_claim_and_warns_once(keeper, director
     assert err.rstrip().endswith("other conversations may not see it")
 
 
+class BrokenStream:
+    def write(self, text):
+        raise BrokenPipeError("stderr pipe closed")
+
+    def flush(self):
+        raise BrokenPipeError("stderr pipe closed")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write any directory")
+@pytest.mark.parametrize("stderr", [BrokenStream(), None], ids=["broken-pipe", "none"])
+def test_a_broken_stderr_does_not_turn_a_claim_failure_into_an_error(
+    keeper, directory, diagnostics, monkeypatch, stderr
+):
+    directory.mkdir(parents=True)
+    directory.chmod(0o500)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    try:
+        assert not keeper.claim(SID, "Franklin")
+        assert not keeper.claim(OTHER_SID, "Pauling")
+        keeper.refresh()
+    finally:
+        directory.chmod(0o700)
+    assert diagnostics.printed
+
+
 def test_a_failed_claim_is_retried_at_the_next_refresh(keeper, directory, monkeypatch):
     calls = []
 

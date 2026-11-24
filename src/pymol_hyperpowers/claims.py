@@ -324,11 +324,16 @@ class Diagnostics:
             if self.printed:
                 return
             self.printed = True
-        sys.stderr.write(
-            f'pymol-hyperpowers: could not record this conversation\'s use of PyMOL session "{label}" '
-            f"({error}); other conversations may not see it\n"
-        )
-        sys.stderr.flush()
+        # The claim is advisory, so a closed pipe, a closed file (ValueError) or a missing stderr
+        # (None under pythonw, hence AttributeError) must not fail the caller; the attempt is spent.
+        try:
+            sys.stderr.write(
+                f'pymol-hyperpowers: could not record this conversation\'s use of PyMOL session "{label}" '
+                f"({error}); other conversations may not see it\n"
+            )
+            sys.stderr.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
 
 
 DIAGNOSTICS = Diagnostics()
