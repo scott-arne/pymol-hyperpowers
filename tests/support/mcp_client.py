@@ -23,14 +23,18 @@ def error_text(result: Any) -> str:
     return "\n".join(item.text for item in result.content if item.type == "text")
 
 
-def tool_value(server: Any, name: str, arguments: dict[str, Any] | None = None) -> Any:
-    """Call a tool that must succeed; returns its structured value, with ``{"result": v}`` unwrapped."""
-    result = call_tool(server, name, arguments)
+def structured_value(result: Any) -> Any:
+    """A tool result that must have succeeded: its structured value, with ``{"result": v}`` unwrapped."""
     assert not result.is_error, error_text(result)
     content = result.structured_content
     if isinstance(content, dict) and set(content) == {"result"}:
         return content["result"]
     return content
+
+
+def tool_value(server: Any, name: str, arguments: dict[str, Any] | None = None) -> Any:
+    """Call a tool that must succeed; returns its structured value, with ``{"result": v}`` unwrapped."""
+    return structured_value(call_tool(server, name, arguments))
 
 
 def tool_error(server: Any, name: str, arguments: dict[str, Any] | None = None) -> str:

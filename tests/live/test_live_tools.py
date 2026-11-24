@@ -14,8 +14,8 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
 @pytest.fixture(autouse=True)
-def private_state_dir():
-    """Override the conftest fixture: the module-scoped ``server`` fixture sets the state directory here."""
+def private_state_dir(server):
+    """Override the conftest fixture; depends on ``server``, which sets the state directory here."""
 
 
 @pytest.fixture(scope="module")

@@ -12,7 +12,7 @@ from mcp_types import Implementation
 
 from pymol_hyperpowers import app, claims, cli, plugin
 from support.live import STARTUP_TIMEOUT_S, HeadlessPymol, pymol_executable, wait_for_sessions
-from support.mcp_client import tool_error, tool_value
+from support.mcp_client import error_text, structured_value, tool_error, tool_value
 
 pytestmark = pytest.mark.live
 
@@ -154,18 +154,6 @@ def server_process(client_name):
     )
 
 
-def result_text(result):
-    return "\n".join(item.text for item in result.content if item.type == "text")
-
-
-def result_value(result):
-    assert not result.is_error, result_text(result)
-    content = result.structured_content
-    if isinstance(content, dict) and set(content) == {"result"}:
-        return content["result"]
-    return content
-
-
 def test_a_second_server_process_asks_before_sharing_the_only_session(state_dir, tmp_path):
     pymol = HeadlessPymol(pymol_executable(), state_dir, tmp_path / "pymol.log")
     try:
@@ -174,16 +162,16 @@ def test_a_second_server_process_asks_before_sharing_the_only_session(state_dir,
 
         async def scenario():
             async with server_process("first-agent") as first, server_process("second-agent") as second:
-                assert result_value(await first.call_tool("status", {}))["session"] == name
+                assert structured_value(await first.call_tool("status", {}))["session"] == name
                 refused = await second.call_tool("status", {})
                 assert refused.is_error
-                assert f'PyMOL session "{name}" is in use by first-agent in ' in result_text(refused)
-                assert result_text(refused).endswith(f'Call use_session("{name}") to share it, or ask the user.')
-                [info] = result_value(await second.call_tool("list_sessions", {}))
+                assert f'PyMOL session "{name}" is in use by first-agent in ' in error_text(refused)
+                assert error_text(refused).endswith(f'Call use_session("{name}") to share it, or ask the user.')
+                [info] = structured_value(await second.call_tool("list_sessions", {}))
                 assert [user["client"] for user in info["users"]] == ["first-agent"]
-                result_value(await second.call_tool("use_session", {"name": name}))
-                assert result_value(await second.call_tool("status", {}))["session"] == name
-                [info] = result_value(await first.call_tool("list_sessions", {}))
+                structured_value(await second.call_tool("use_session", {"name": name}))
+                assert structured_value(await second.call_tool("status", {}))["session"] == name
+                [info] = structured_value(await first.call_tool("list_sessions", {}))
                 assert [user["client"] for user in info["users"]] == ["second-agent"]
 
         anyio.run(scenario)
