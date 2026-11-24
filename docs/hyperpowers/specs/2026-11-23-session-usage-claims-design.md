@@ -91,7 +91,7 @@ The MCP Python SDK passes request context to tools only through a `Context`-type
 claims/<session_id>.<server_id>.json
 ```
 
-Both IDs are UUID4 strings; `server_id` is generated once per MCP server process. A claim path is therefore never reused, which is what lets the claim rules below work without the registry lock except where stated. The filename is authoritative for which session a claim belongs to, which server owns it, and whether it is the reader's own.
+Both IDs are UUID4 strings; `server_id` is generated once per MCP server process. A claim path therefore belongs to one server for its whole life; only that server writes it, and it writes it again only after its file was deleted (see Refreshing). Removal by readers checks that the path still names the inode they probed (see Reading and removal), so the claim rules below work without the registry lock except where stated. The filename is authoritative for which session a claim belongs to, which server owns it, and whether it is the reader's own.
 
 ### Record
 
@@ -152,7 +152,7 @@ Readers are `list_sessions`, automatic selection and claim creation. A reader li
 
 The probe is a context manager in `claims.py`: it opens the file read-only, takes a shared non-blocking `flock`, and yields while holding it, so removal happens under the probe's lock. Shared, so two readers probing at once do not mistake each other for the owner.
 
-- Lock acquired: the owner ended. Unlink the file while holding the probe's lock.
+- Lock acquired: the owner ended. While holding the probe's lock, `os.stat` the path and compare `(st_dev, st_ino)` with `os.fstat` of the probe's descriptor. If they match, unlink the path. If they differ, the owner re-created its claim at the same path after the probe opened the old file: leave the path alone and probe it again as a new entry, at most once per read.
 - `BlockingIOError` (lock held): a live claim. If the filename's `server_id` is this server's, skip it. Otherwise read the record through the open descriptor. The record is valid when it parses as a JSON object whose `session_id` and `server_id` equal the filename's and whose other fields have the types in Record; a valid record becomes a `SessionUser`, anything else becomes the unreadable `SessionUser`. Either is reported under the filename's session.
 - Any other error opening or probing: treat the entry as a live claim whose record could not be read, and do not remove it. A filesystem where `flock` does not work never has claims removed by mistake, and no claim is written there either (creation fails at step 3).
 
@@ -207,6 +207,7 @@ Default run, no PyMOL, temp state directories:
 - A failed claim write during a switch leaves no claim for either session and the new selection stored.
 - A subprocess that creates a claim and is killed with SIGKILL leaves a file that the next read removes. A server that forks a child without `exec` and then exits leaves a claim whose lock is free while the child still runs; the same holds for a fork made while claim creation is paused between opening the temp file and the rename, and the child's exit removes no claim file.
 - Refresh changes the mtime; a deleted claim file is re-created at the next refresh; a refresh failure prints the shared diagnostic once.
+- A claim file replaced at the same path between a reader's probe-open and its unlink (the owner re-creating it) is not unlinked, stays reported, and still blocks automatic selection.
 - Records: unparsable, wrong types, and `session_id` or `server_id` differing from the filename, each with the lock held, are reported as unreadable under the filename's session; with the lock free they are removed. A `.claim-*.tmp` older than 60 s with its lock free is removed and a younger one is kept.
 - Unwritable `claims/`: the selection succeeds, no claim exists, one stderr line across several selections. Unlistable `claims/`: `users` is `None` and automatic selection still selects.
 - Automatic selection with another live claim raises the in-use error with the client, directory and relative time; explicit `use_session` succeeds and reports the user; the ambiguity message includes usage.
