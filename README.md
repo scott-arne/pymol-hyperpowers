@@ -8,7 +8,7 @@ Each PyMOL that runs the plugin announces itself under a scientist's name when i
 pymol-hyperpowers: this session is "Franklin" (127.0.0.1:50123)
 ```
 
-The window title shows the same name. An agent lists the open sessions (newest first) with `list_sessions` and picks one with `use_session`. With one session open, tools use it without asking; with several open and none chosen, a tool call fails with the list and asks the agent to choose or to ask you.
+The window title shows the same name. An agent lists the open sessions (newest first) with `list_sessions` and picks one with `use_session`; the listing also shows which other agent conversations are using each session. With one session open, tools use it without asking, unless another conversation is already using it, in which case the call asks the agent to call `use_session` to share it or to ask you. With several open and none chosen, a tool call fails with the list and asks the agent to choose or to ask you.
 
 The package contains no prescriptive science. It gives an agent PyMOL's commands and data, and leaves the science to the agent and to you.
 
@@ -37,7 +37,7 @@ codex mcp add pymol -- ~/.local/bin/pymol-hyperpowers
 agy mcp add pymol ~/.local/bin/pymol-hyperpowers
 ```
 
-`pymol-hyperpowers sessions` prints the sessions the server can see, newest first, for checking from a terminal.
+`pymol-hyperpowers sessions` prints the sessions the server can see, newest first, with the conversations using each and their process IDs, for checking from a terminal.
 
 ### Agents running without prompts
 

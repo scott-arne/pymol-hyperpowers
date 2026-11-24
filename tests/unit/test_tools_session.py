@@ -50,6 +50,7 @@ def test_list_sessions_reports_each_session_and_which_one_is_selected(server, pl
         "plugin_version": plugin.PLUGIN_VERSION,
         "version_note": None,
         "selected": False,
+        "users": [],
     }
     chosen = tool_value(server, "use_session", {"name": plugin_session.name.upper()})
     assert chosen["selected"] is True

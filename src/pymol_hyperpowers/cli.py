@@ -10,7 +10,7 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-from pymol_hyperpowers import __version__, registry
+from pymol_hyperpowers import __version__, claims, registry
 from pymol_hyperpowers.app import build_server
 from pymol_hyperpowers.selection import NO_SESSIONS, describe
 
@@ -195,12 +195,14 @@ def uninstall_plugin(rc: Path) -> str:
 
 
 def print_sessions() -> int:
-    """Print the live sessions, newest first, one per line."""
+    """Print the live sessions, newest first, one per line, with who uses each and their PIDs."""
     sessions = registry.list_sessions()
     if not sessions:
         print(NO_SESSIONS)
+    usage = claims.read_users(claims.SERVER_ID)
     for session in sessions:
-        print(describe(session))
+        users = [] if usage is None else usage.get(session.session_id, [])
+        print(describe(session, users, pid=True))
     return 0
 
 

@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp_types import CallToolResult, InputRequiredResult
 
 from pymol_hyperpowers import __version__
 from pymol_hyperpowers.client import ClientPool, PluginError, SessionClient, SessionGoneError, TransportError
@@ -18,8 +19,10 @@ pymol-hyperpowers controls the PyMOL sessions open on this computer. Each sessio
 pymol-hyperpowers plugin and is named after a scientist, such as Franklin or Pauling.
 
 Choosing a session: with one session open, tools use it. With several open, tools ask you to \
-choose: call list_sessions (newest first, with each session's objects) and select one with \
-use_session. Ask the user when it is unclear which PyMOL they mean.
+choose: call list_sessions (newest first, with each session's objects and the other conversations \
+using it) and select one with use_session. A session another conversation is using is not \
+selected automatically: call use_session to share it once the user agrees, or pick another \
+session. Ask the user when it is unclear which PyMOL they mean.
 
 Choosing a tool: prefer a dedicated tool, which returns typed data. Use do for anything else in \
 PyMOL's command language, including display, colouring, labels, settings, scenes and movies. Use \
@@ -40,6 +43,19 @@ def surface_plugin_error(error: PluginError) -> str:
     return "\n\n".join(parts)
 
 
+def client_name(context: object) -> str | None:
+    """The MCP client's name (``client_info.name``) from a tool call's context, or None.
+
+    The SDK passes request context to tools only through a Context parameter, which no tool takes,
+    so the server reads it here; any missing piece means unknown.
+    """
+    try:
+        name = context.session.client_params.client_info.name  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - no request context, no client params, or another SDK shape
+        return None
+    return name if isinstance(name, str) and name else None
+
+
 class ToolContext:
     """What every tool works through: the session selection and one client per session."""
 
@@ -47,8 +63,14 @@ class ToolContext:
         self.selection = selection if selection is not None else Selection()
         self.pool = pool if pool is not None else ClientPool()
 
+    def record_client(self, name: str | None) -> None:
+        """Record the MCP client's name for this server's claims; the first name stays."""
+        self.selection.set_client(name)
+
     def run[T](self, action: Callable[[SessionClient], T]) -> T:
         """Run ``action`` against the session this call works with, read once when the call starts.
+
+        The claim's last activity is refreshed before and after, so a call that hangs shows when it began.
 
         :raises ToolError: For every failure, with text the agent can act on.
         """
@@ -57,6 +79,7 @@ class ToolContext:
         except SelectionError as e:
             raise ToolError(str(e)) from e
         client = self.pool.get(address)
+        self.selection.touch(address)
         try:
             return action(client)
         except SessionGoneError as e:
@@ -66,6 +89,23 @@ class ToolContext:
             raise ToolError(surface_plugin_error(e)) from e
         except TransportError as e:
             raise ToolError(str(e)) from e
+        finally:
+            self.selection.touch(address)
+
+
+class PymolServer(MCPServer[Any]):
+    """The MCP server, recording the client's name from each tool call before running the tool."""
+
+    def __init__(self, ctx: ToolContext, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401 - MCPServer's own signature
+        super().__init__(*args, **kwargs)
+        self._ctx = ctx
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
+    ) -> CallToolResult | InputRequiredResult:
+        """Record the client's name, then call the tool as ``MCPServer`` does."""
+        self._ctx.record_client(client_name(context))
+        return await super().call_tool(name, arguments, context)
 
 
 def build_server(context: ToolContext | None = None) -> MCPServer[Any]:
@@ -74,7 +114,7 @@ def build_server(context: ToolContext | None = None) -> MCPServer[Any]:
     :param context: Defaults to a new ``ToolContext`` reading the registry this process sees.
     """
     ctx = context if context is not None else ToolContext()
-    server: MCPServer[Any] = MCPServer("pymol", instructions=INSTRUCTIONS, version=__version__)
+    server: MCPServer[Any] = PymolServer(ctx, "pymol", instructions=INSTRUCTIONS, version=__version__)
     for register in (
         session.register,
         escape.register,

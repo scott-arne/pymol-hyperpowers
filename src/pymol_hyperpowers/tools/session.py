@@ -11,14 +11,16 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pymol_hyperpowers.client import SessionAddress, SessionClient
 from pymol_hyperpowers.registry import LiveSession
 from pymol_hyperpowers.selection import SelectionError
-from pymol_hyperpowers.types import SessionInfo, Status
+from pymol_hyperpowers.types import SessionInfo, SessionUser, Status
 
 if TYPE_CHECKING:
     from pymol_hyperpowers.app import ToolContext
 
 
-def session_info(session: LiveSession, selected: SessionAddress | None) -> SessionInfo:
-    """A live session as the session tools report it."""
+def session_info(
+    session: LiveSession, selected: SessionAddress | None, usage: dict[str, list[SessionUser]] | None
+) -> SessionInfo:
+    """A live session as the session tools report it, with the other conversations using it."""
     return SessionInfo(
         name=session.name,
         started_at=session.started_at,
@@ -32,6 +34,7 @@ def session_info(session: LiveSession, selected: SessionAddress | None) -> Sessi
         plugin_version=session.plugin_version,
         version_note=session.version_note,
         selected=selected is not None and selected.session_id == session.session_id,
+        users=None if usage is None else usage.get(session.session_id, []),
     )
 
 
@@ -48,19 +51,25 @@ def register(server: MCPServer[Any], ctx: ToolContext) -> None:
         """List the PyMOL sessions running the plugin, newest first, with each session's loaded objects.
 
         Call it when it is unclear which PyMOL the user means, then select one with use_session.
-        A session marked incompatible speaks another protocol and cannot be selected until the
-        side its reason names is restarted. A version_note means the session's plugin version
-        differs from this server's; the session still works, and the note says whether PyMOL or
-        the agent session needs a restart to pick up the update. A session marked unreachable is
-        running, but this server could not connect to it; "Operation not permitted" usually means
-        a sandbox forbids the connection.
+        users lists the other agent conversations using each session (None when unknown); a
+        session another conversation uses is not selected automatically. A session marked
+        incompatible speaks another protocol and cannot be selected until the side its reason
+        names is restarted. A version_note means the session's plugin version differs from this
+        server's; the session still works, and the note says whether PyMOL or the agent session
+        needs a restart to pick up the update. A session marked unreachable is running, but this
+        server could not connect to it; "Operation not permitted" usually means a sandbox forbids
+        the connection.
         """
         selected = ctx.selection.selected
-        return [session_info(each, selected) for each in ctx.selection.sessions()]
+        sessions = ctx.selection.sessions()
+        usage = ctx.selection.usage()
+        return [session_info(each, selected, usage) for each in sessions]
 
     @server.tool()
     def use_session(name: str) -> SessionInfo:
         """Select the PyMOL session that later tool calls in this conversation use.
+
+        Works even when other conversations use the session; its users field lists them.
 
         :param name: The session's name from list_sessions; case does not matter.
         """
@@ -68,7 +77,7 @@ def register(server: MCPServer[Any], ctx: ToolContext) -> None:
             chosen = ctx.selection.use(name)
         except SelectionError as e:
             raise ToolError(str(e)) from e
-        return session_info(chosen, chosen.address)
+        return session_info(chosen, chosen.address, ctx.selection.usage())
 
     @server.tool()
     def status() -> Status:

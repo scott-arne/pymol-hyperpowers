@@ -1,12 +1,14 @@
+import os
 import stat
 import sys
+import uuid
 from pathlib import Path
 
 import anyio
 import pytest
 from mcp import Client, StdioServerParameters
 
-from pymol_hyperpowers import cli, plugin
+from pymol_hyperpowers import claims, cli, plugin
 from pymol_hyperpowers.selection import NO_SESSIONS
 
 ORIGINAL = "import os\nprint('my settings')\n"
@@ -183,6 +185,18 @@ def test_sessions_prints_each_live_session(plugin_session, capsys):
     assert cli.main(["sessions"]) == 0
     out = capsys.readouterr().out
     assert out.startswith(plugin_session.name + " (started ")
+
+
+def test_sessions_prints_who_uses_each_session_with_their_pid(plugin_session, capsys):
+    other = claims.ClaimKeeper(server_id=str(uuid.uuid4()), diagnostics=claims.Diagnostics())
+    other.client = "claude-code"
+    other.claim(plugin_session.record["session_id"], plugin_session.name)
+    try:
+        assert cli.main(["sessions"]) == 0
+    finally:
+        other.release()
+    out = capsys.readouterr().out
+    assert f", in use by claude-code in {claims.home_relative(str(Path.cwd()))} (pid {os.getpid()})" in out
 
 
 def test_sessions_with_none_running_says_how_to_start_one(state_dir, capsys):

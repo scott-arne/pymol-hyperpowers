@@ -39,6 +39,7 @@ class SessionInfo:
     plugin_version: str
     version_note: str | None  # which side to restart when plugin_version differs from the server's
     selected: bool
+    users: list[SessionUser] | None  # other conversations using the session; None when unknown
 
 
 @dataclass(frozen=True)
