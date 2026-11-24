@@ -1,3 +1,5 @@
+import uuid
+
 import pytest
 
 from pymol_hyperpowers.client import SessionAddress
@@ -14,6 +16,14 @@ from pymol_hyperpowers.selection import (
 REASON = "plugin speaks protocol 2, this server speaks 1; restart PyMOL so it loads the installed plugin"
 
 
+SESSION_IDS: dict[str, str] = {}
+
+
+def sid(name):
+    """A stable UUID4 session ID for ``name`` within the test run, the form the plugin gives."""
+    return SESSION_IDS.setdefault(name, str(uuid.uuid4()))
+
+
 def live(
     name,
     session_id=None,
@@ -25,7 +35,7 @@ def live(
     started_at="2026-11-20T10:42:07.512Z",
     version_note=None,
 ):
-    address = SessionAddress(name, session_id or f"{name}-sid", "127.0.0.1", 1000, "token")
+    address = SessionAddress(name, session_id or sid(name), "127.0.0.1", 1000, "token")
     return LiveSession(
         address,
         started_at,
@@ -156,13 +166,14 @@ def test_losing_a_session_that_is_not_selected_keeps_the_selection():
 
 
 def test_a_restarted_session_with_the_same_name_does_not_inherit_the_selection():
-    lister = Lister(live("Franklin", "old-sid"))
+    old, new = str(uuid.uuid4()), str(uuid.uuid4())
+    lister = Lister(live("Franklin", old))
     selection = Selection(lister)
-    old = selection.resolve()
-    lister.sessions = [live("Franklin", "new-sid")]
-    assert selection.resolve().session_id == "old-sid"  # the next call goes to the old one and fails
-    selection.lost(old, "gone")
-    assert selection.resolve().session_id == "new-sid"
+    address = selection.resolve()
+    lister.sessions = [live("Franklin", new)]
+    assert selection.resolve().session_id == old  # the next call goes to the old one and fails
+    selection.lost(address, "gone")
+    assert selection.resolve().session_id == new
 
 
 def test_use_session_during_a_call_leaves_that_calls_address_alone():

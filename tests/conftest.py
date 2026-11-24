@@ -91,6 +91,12 @@ def state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return directory
 
 
+@pytest.fixture(autouse=True)
+def private_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every test's registry and claims out of the real state directory."""
+    monkeypatch.setenv(plugin.STATE_DIR_ENV, str(tmp_path / "state"))
+
+
 @pytest.fixture
 def start_session(fake_cmd: FakeCmd, state_dir: Path) -> Iterator[Callable[..., plugin.PluginSession]]:
     """Start in-process plugin sessions on the fake PyMOL; each one is stopped afterwards."""
