@@ -17,6 +17,7 @@ pymol-hyperpowers = "pymol_hyperpowers.cli:main"
 
 [dependency-groups]
 dev = [
+    "invoke>=3.0.3",
     "mypy>=1.15",
     "pytest>=8.3",
     "pytest-timeout>=2.3",
@@ -66,6 +67,7 @@ ignore = [
 # parameters become its named arguments, so PyMOL-sized argument lists stay as they are.
 "src/pymol_hyperpowers/tools/*.py" = ["A002", "PLR0917"]
 "src/pymol_hyperpowers/cli.py" = ["T201"]
+"tasks.py" = ["T201"]
 
 [tool.mypy]
 strict = true

@@ -17,17 +17,23 @@ The package contains no prescriptive science. It gives an agent PyMOL's commands
 Requires [uv](https://docs.astral.sh/uv/) and PyMOL 3 (which embeds Python 3.10 or newer).
 
 ```bash
-uv tool install --editable /path/to/pymol-hyperpowers
+uv tool install pymol-hyperpowers
 pymol-hyperpowers install-plugin
 ```
 
-`install-plugin` adds a marked block to `~/.pymolrc.py` that loads the plugin from this checkout whenever PyMOL starts; restart PyMOL afterwards. Re-run it if the checkout moves (it rewrites the block in place). `uninstall-plugin` removes the block and leaves the rest of the file alone. Your `~/.pymolrc` is not touched; PyMOL reads every `~/.pymolrc*` file. Both commands take `--pymolrc PATH` to edit another file.
+The first command installs the MCP server and the plugin together. `install-plugin` adds a marked block to `~/.pymolrc.py` that loads the plugin from that installation whenever PyMOL starts; restart PyMOL afterwards. Re-running it rewrites the block in place. `uninstall-plugin` removes the block and leaves the rest of the file alone. Your `~/.pymolrc` is not touched; PyMOL reads every `~/.pymolrc*` file. Both commands take `--pymolrc PATH` to edit another file.
 
 To start the plugin in one PyMOL without the rc block, run `pymol -r "$(pymol-hyperpowers plugin-path)"`.
 
-### After updating
+### Updating
 
-Restart PyMOL so it loads the new plugin, and restart your agent sessions so their servers load the new code. `list_sessions` and `pymol-hyperpowers sessions` add a note to any session whose plugin version differs from the server's, saying which of the two to restart. With the editable install, `pymol-hyperpowers --version` keeps reporting the version from install time; the notes use the version in the checkout.
+```bash
+uv tool upgrade pymol-hyperpowers
+```
+
+This one command updates both halves: PyMOL loads the plugin file inside the installed package, so upgrading the package replaces the plugin too. Then restart PyMOL so it loads the new plugin, and restart your agent sessions so their servers load the new code. `list_sessions` and `pymol-hyperpowers sessions` add a note to any session whose plugin version differs from the server's, saying which of the two to restart.
+
+The plugin's path includes the tool's Python version, so reinstalling the tool on another Python moves the file. When the server starts and finds that the block in `~/.pymolrc.py` loads a file that no longer exists, it points the block at its own plugin and says so; restart PyMOL once more to load it. A block that loads a file that still exists, such as a development checkout, is left alone.
 
 ## Register the server with your agent
 
@@ -89,6 +95,15 @@ The plugin listens on 127.0.0.1 only, and every request must carry the session's
 
 ## Development
 
+To run the server and plugin from a checkout, install it editable and point PyMOL at the checkout:
+
+```bash
+uv tool install --editable /path/to/pymol-hyperpowers
+pymol-hyperpowers install-plugin
+```
+
+Re-run `install-plugin` if the checkout moves. With the editable install, `pymol-hyperpowers --version` keeps reporting the version from install time; the version notes use the version in the checkout.
+
 ```bash
 uv sync
 uv python install 3.10                 # a test compiles and runs plugin.py under PyMOL's Python version
@@ -101,6 +116,16 @@ uv run ruff format src tests && uv run ruff check src tests && uv run mypy
 `pytest -m live` fails when no live test passed, so a run that found no PyMOL does not look like a pass.
 
 Bump versions with `vrzn bump patch` (or `minor`, `major`); it keeps `pyproject.toml` and the plugin's `PLUGIN_VERSION` in step. Bump whenever the plugin's behaviour changes: the server compares its `PLUGIN_VERSION` with each session's to tell users which side to restart, and an unbumped change goes unnoticed. Change `PROTOCOL_VERSION` (in both `protocol.py` and `plugin.py`) only when the wire format changes.
+
+### Publishing
+
+```bash
+uv run inv publish --dry-run    # every step except the upload and the tag
+uv run inv publish              # upload to PyPI and tag the commit v<version>
+uv run inv publish --test       # upload to TestPyPI instead; no tag
+```
+
+`publish` runs only on a clean `main` whose version is not yet on the index or tagged, so bump with `vrzn` first. It runs the format, lint, type and unit checks, builds the sdist and wheel into `dist/`, and refuses a wheel whose `plugin.py` carries a different `PLUGIN_VERSION`, since that file is the plugin users get. `uv publish` reads the token from `UV_PUBLISH_TOKEN` or asks for it. The tag stays local; push it with `git push origin v<version>`.
 
 ### Manual GUI checklist
 
