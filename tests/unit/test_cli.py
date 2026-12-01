@@ -212,17 +212,77 @@ def test_sessions_with_none_running_says_how_to_start_one(state_dir, capsys):
     assert capsys.readouterr().out.strip() == NO_SESSIONS
 
 
-def test_no_command_and_serve_both_run_the_server(monkeypatch):
-    ran = []
+class FakeServer:
+    runs = 0
 
-    class Server:
-        def run(self):
-            ran.append(True)
+    def run(self):
+        FakeServer.runs += 1
 
-    monkeypatch.setattr(cli, "build_server", Server)
+
+@pytest.fixture
+def fake_server(monkeypatch, tmp_path):
+    """Serve without MCP, with ``~`` in ``tmp_path`` so startup never reads the real rc file."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(FakeServer, "runs", 0)
+    monkeypatch.setattr(cli, "build_server", FakeServer)
+    return FakeServer
+
+
+def test_no_command_and_serve_both_run_the_server(fake_server):
     assert cli.main([]) == 0
     assert cli.main(["serve"]) == 0
-    assert ran == [True, True]
+    assert fake_server.runs == 2
+
+
+def test_repair_points_a_block_whose_plugin_file_is_gone_at_this_plugin(tmp_path):
+    rc = tmp_path / ".pymolrc.py"
+    gone = tmp_path / "old-env" / "lib" / "python3.12" / "plugin.py"
+    rc.write_text(ORIGINAL + "\n" + cli.rc_block(gone) + "after = 1\n")
+    message = cli.repair_plugin_block(rc, cli.plugin_path())
+    assert rc.read_text() == ORIGINAL + "\n" + cli.rc_block(cli.plugin_path()) + "after = 1\n"
+    assert message is not None
+    assert str(gone) in message
+    assert str(cli.plugin_path()) in message
+
+
+def test_repair_leaves_a_block_whose_plugin_file_exists(tmp_path):
+    # A checkout the block points at on purpose (an editable install, say) must survive a server
+    # from another installation starting.
+    other = tmp_path / "checkout" / "plugin.py"
+    other.parent.mkdir()
+    other.write_text("")
+    rc = tmp_path / ".pymolrc.py"
+    rc.write_text(cli.rc_block(other))
+    assert cli.repair_plugin_block(rc, cli.plugin_path()) is None
+    assert rc.read_text() == cli.rc_block(other)
+
+
+@pytest.mark.parametrize("content", [None, ORIGINAL, f"{cli.BLOCK_START}\nhand edited\n{cli.BLOCK_END}\n"])
+def test_repair_changes_nothing_without_a_block_naming_a_plugin(tmp_path, content):
+    rc = tmp_path / ".pymolrc.py"
+    if content is not None:
+        rc.write_text(content)
+    assert cli.repair_plugin_block(rc, cli.plugin_path()) is None
+    assert (rc.read_text() if rc.exists() else None) == content
+
+
+def test_serving_repairs_a_stale_block_in_the_default_rc_file(fake_server, tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    rc.write_text(cli.rc_block(tmp_path / "gone" / "plugin.py"))
+    assert cli.main(["serve"]) == 0
+    assert rc.read_text() == cli.rc_block(cli.plugin_path())
+    assert "Restart PyMOL" in capsys.readouterr().err
+    assert fake_server.runs == 1
+
+
+def test_serving_goes_on_when_the_rc_file_cannot_be_repaired(fake_server, tmp_path, capsys):
+    rc = tmp_path / ".pymolrc.py"
+    broken = f"{cli.BLOCK_START}\n{cli.BLOCK_START}\n{cli.BLOCK_END}\n"
+    rc.write_text(broken)
+    assert cli.main(["serve"]) == 0
+    assert rc.read_text() == broken
+    assert "by hand" in capsys.readouterr().err
+    assert fake_server.runs == 1
 
 
 def test_the_installed_command_serves_mcp_over_stdio(plugin_session, state_dir):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import stat
 import sys
@@ -19,6 +20,7 @@ from pymol_hyperpowers.selection import NO_SESSIONS, describe
 BLOCK_START = "# >>> pymol-hyperpowers >>>"
 BLOCK_END = "# <<< pymol-hyperpowers <<<"
 MODULE_NAME = "pymol_hyperpowers_plugin"
+LOAD_CALL = "_pymol_hp_load"
 NEW_RC_MODE = 0o644
 
 
@@ -47,7 +49,7 @@ def rc_block(plugin: Path) -> str:
     lines = [
         BLOCK_START,
         "# Written by `pymol-hyperpowers install-plugin`, which rewrites this block when re-run.",
-        "def _pymol_hp_load(path):",
+        f"def {LOAD_CALL}(path):",
         "    import sys",
         "    if sys.version_info < (3, 10):",
         "        print('pymol-hyperpowers: not loaded; it needs Python 3.10 or newer, and PyMOL runs '",
@@ -66,8 +68,8 @@ def rc_block(plugin: Path) -> str:
         "        traceback.print_exc()",
         "        print('pymol-hyperpowers: the plugin failed to load; the traceback above says why.')",
         # repr: the path becomes a string literal, and a quote or backslash in it must not break the file.
-        f"_pymol_hp_load({str(plugin)!r})",
-        "del _pymol_hp_load",
+        f"{LOAD_CALL}({str(plugin)!r})",
+        f"del {LOAD_CALL}",
         BLOCK_END,
     ]
     return "\n".join(lines) + "\n"
@@ -173,6 +175,56 @@ def install_plugin(rc: Path, plugin: Path) -> str:
     )
 
 
+def recorded_plugin(block: str) -> Path | None:
+    """The plugin path a block written by :func:`rc_block` loads, or None when the block names none."""
+    for line in block.splitlines():
+        if line.startswith(f"{LOAD_CALL}(") and line.endswith(")"):
+            try:
+                value = ast.literal_eval(line[len(LOAD_CALL) + 1 : -1])
+            except (ValueError, SyntaxError):
+                return None
+            return Path(value) if isinstance(value, str) else None
+    return None
+
+
+def repair_plugin_block(rc: Path, plugin: Path) -> str | None:
+    """Point the block in ``rc`` at ``plugin`` when the plugin file it loads no longer exists.
+
+    The block names a file inside one installation, and that path includes the Python minor
+    version, so reinstalling the tool on another Python leaves PyMOL loading a file that is gone.
+    A block whose file still exists is left alone: it may name a checkout on purpose.
+
+    :returns: What was done, for the server's stderr, or None when nothing changed.
+    :raises InstallError: When the rc file's block is malformed or it is not UTF-8.
+    :raises OSError: When the rc file cannot be read or written.
+    """
+    if not rc.exists():
+        return None
+    existing = read_rc(rc)
+    span = block_span(existing)
+    if span is None:
+        return None
+    start, stop = span
+    recorded = recorded_plugin(existing[start:stop])
+    if recorded is None or recorded.exists():
+        return None
+    write_text_atomically(rc, existing[:start] + rc_block(plugin) + existing[stop:])
+    return (
+        f"pymol-hyperpowers: the plugin file {rc} loaded is gone ({recorded}); "
+        f"it now loads {plugin}. Restart PyMOL to load it."
+    )
+
+
+def repair_default_block() -> None:
+    """Repair the default rc file's block at server startup, reporting on stderr and never failing."""
+    try:
+        message = repair_plugin_block(default_pymolrc(), plugin_path())
+    except (InstallError, OSError) as e:
+        message = f"pymol-hyperpowers: could not check the plugin block in {default_pymolrc()}: {e}"
+    if message:
+        print(message, file=sys.stderr)
+
+
 def uninstall_plugin(rc: Path) -> str:
     """Remove the block from ``rc``, and the blank line install-plugin put before it.
 
@@ -236,6 +288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     command = args.command or "serve"
     if command == "serve":
+        repair_default_block()
         build_server().run()
         return 0
     if command == "plugin-path":
