@@ -3,7 +3,7 @@
 Date: 2026-12-15
 Status: approved design, pending spec review
 
-A second skill beside `skills/using-pymol`. It tells an agent how to find, grade and draw the non-covalent interactions between two selections in PyMOL, such as a ligand and its binding site or two protein chains. A classifier script ships with the skill and does the work. Each interaction is colored like Maestro's 3D Workspace and graded Good, Medium or Poor by its geometry. Good and Medium are drawn, Poor ones are kept in disabled objects, and every grade is printed in a table.
+A second skill beside `skills/using-pymol`. It tells an agent how to find, grade and draw the non-covalent interactions between two selections in PyMOL, such as a ligand and its binding site or two protein chains. A classifier script ships with the skill and does the work. Each interaction is colored like Maestro's 3D Workspace and graded Good, Medium or Poor by its geometry (clashes are graded bad or ugly, and a metal contact with no target distance is listed as ungraded). Good and Medium are drawn, Poor ones are kept in disabled objects, and every grade is printed in a table.
 
 The user supplied two guides, kept outside the repository. Where they disagreed, the value here comes from research and the source is named. This spec records those decisions; `criteria.md` in the skill carries the same tables for the agent to read.
 
@@ -99,7 +99,7 @@ def interactions(sel1: str, sel2: str, classes: str = "default", name: str = "in
   - `measures`, a dict of named values in Å and degrees;
   - `note`, a string, possibly empty;
   - `drawn`, a bool;
-  - `object`, the distance object it was added to.
+  - `object`, the distance object it was added to, or `None` when `drawn` is false because the row is not drawn at all (`ungraded` metal contacts).
 
 Errors are raised as `pymol.CmdException` with a one-line message, which `do` reports. The errors:
 
@@ -110,7 +110,7 @@ Errors are raised as `pymol.CmdException` with a one-line message, which `do` re
 
 ### Objects
 
-- One distance object per class and visible grade group, named `<name>_<class>` for Good and Medium and `<name>_<class>_poor` for Poor, which is created disabled.
+- One distance object per class and visible grade group, named `<name>_<class>` for Good and Medium and `<name>_<class>_poor` for Poor, which is created disabled. Clashes are the exception: `<name>_clash_bad` (orange) and `<name>_clash_ugly` (red), both enabled, so each has its own `dash_color`.
 - Each object's `dash_color` is set from the palette. Colours are defined with `set_color` under the names `hp_<class>`.
 - Distance labels are hidden, because the table carries the numbers. `show labels, <name>` brings them back.
 - Ring and charged-group centroids are pseudoatoms in `<name>_centroids`, which is hidden. Dashes to a centroid end at its pseudoatom.
@@ -121,7 +121,7 @@ Repeated `cmd.distance` calls with the same object name append to it. This was c
 
 ### Printed table
 
-The table has one row per interaction, sorted by class (in the order of the class table below), then by grade, then by distance. The columns are:
+The table has one row per interaction, sorted by class (in the order of the class table below), then by grade in the order good, medium, poor, ugly, bad, ungraded, then by the row's first distance measure. The columns are:
 
 - class;
 - grade;
@@ -147,7 +147,7 @@ After the table come:
   - `coord`;
   - `formal_charge`;
   - `vdw`;
-  - `side`: 1, 2, or 0 for atoms reached only through the one-bond extension, which serve only as angle and plane partners;
+  - `side`: 1 or 2 for the two selections; 3 for external waters and metals (see Adapter), which only the `water_bridge` and `metal` detectors use as participants; 0 for atoms reached only through the one-bond extension, which every detector uses only as angle and plane partners, never as participants;
   - `is_water`;
   - `is_protein`;
   - `neighbors`, a list of `(key, bond order)` pairs.
@@ -168,21 +168,22 @@ After the table come:
 
 ### Adapter (PyMOL)
 
-1. Check the selections: they are non-empty and disjoint, and polar hydrogens exist.
-2. Read `cmd.get_model(f"({sel1}) extend 1 or ({sel2}) extend 1", state)`. Set each atom's side from membership in `(sel) extend 1`; a hydrogen goes to the side of the heavy atom it is bonded to.
-3. For the C–H classes, add the hydrogens first if they are missing.
-4. Run the detectors.
-5. Delete the old group.
-6. Make the pseudoatoms and add the distances.
-7. Set the colours, hide the labels and disable the Poor objects.
-8. Apply the backbone helper overrides. The path to CA is: N → N and CA; O → O, C and CA; plus the hydrogen on N.
-9. Print the table and return the rows.
+1. Normalise the arguments: `heavy` and `quiet` arrive as strings when the command is typed (`"0"` is truthy), so each is converted with `int()` and must be 0 or 1; `classes` is split on `+` and validated.
+2. Check the selections: they are non-empty and disjoint, and polar hydrogens exist.
+3. If a C–H class is requested and carbons in either selection have no hydrogens, run `h_add` on those carbons and hide the new hydrogens. This happens before the model is read, so the new hydrogens are in it.
+4. Read `cmd.get_model(f"({sel1}) extend 1 or ({sel2}) extend 1 or <external>", state)`, where `<external>` is the water and metal selection below. Assign sides: atoms in `(sel1) extend 1` that are in `sel1` or are hydrogens bonded to a `sel1` atom are side 1, likewise side 2; external waters and metals are side 3; every other atom read is side 0.
+5. Run the detectors.
+6. Delete the old group.
+7. Make the pseudoatoms and add the distances.
+8. Set the colours, hide the labels and disable the Poor objects.
+9. Apply the backbone helper overrides. The path to CA is: N → N and CA; O → O, C and CA; plus the hydrogen on N.
+10. Print the table and return the rows.
 
-Waters and metals outside both selections are read as well, as side-0 atoms: `((solvent and elem O) within 4.1 of (sel1)) and ((solvent and elem O) within 4.1 of (sel2))` for `water_bridge`, and `metals within 3.5 of (sel1 or sel2)` for `metal`. A binding-site selection built from `polymer.protein` leaves out the waters and the metal ions, which are the atoms these two classes need. The adapter registers the command with `cmd.extend("interactions", interactions)` when it runs inside PyMOL.
+The external atoms are waters and metals outside both selections, read as side-3 atoms: `((solvent and elem O) within 4.1 of (sel1)) and ((solvent and elem O) within 4.1 of (sel2))` for `water_bridge`, and `metals within 3.5 of (sel1 or sel2)` for `metal`. A binding-site selection built from `polymer.protein` leaves out the waters and the metal ions, which are the atoms these two classes need. The adapter registers the command with `cmd.extend("interactions", interactions)` when it runs inside PyMOL.
 
 ## Classes and criteria
 
-All distances are in Å and all angles in degrees. Intervals include their low end and exclude their high end. "deriv." marks a band derived here from a source's reported distribution (its peak plus a margin) rather than stated by the source.
+All distances are in Å and all angles in degrees. One boundary rule governs every table: a band "a–b" is the half-open interval [a, b); "≤x" means [0, x) and "<x" the same; "≥x" and ">x" mean [x, ∞) for distances and [x, 180] for angles; an angle band ending at 180 includes 180. So a value exactly on a shared edge always belongs to the band that starts there (H···A of exactly 2.5 Å is Poor, not Medium). The script stores every band in this form, and the band-edge tests check it. "deriv." marks a band derived here from a source's reported distribution (its peak plus a margin) rather than stated by the source.
 
 ### Class table
 
@@ -195,7 +196,6 @@ All distances are in Å and all angles in degrees. Intervals include their low e
 | Cation–π (`cation_pi`) | yes | dark green (70, 140, 0) | Maestro 3D | cation-group atom nearest the group centroid, and ring centroid |
 | Metal coordination (`metal`) | yes | gray (128, 128, 128) | Maestro LID | metal and donor atom |
 | Aromatic C–H···O/N (`aromatic_hbond`) | no | pale cyan (152, 254, 255) | Maestro 3D | H and acceptor |
-| Halogen–π (`halogen_pi`) | no | purple (170, 0, 255) | Maestro 3D halogen colour | X and ring centroid |
 | CH–π (`ch_pi`) | no | teal (0, 160, 160) | chosen here | H and ring centroid |
 | C–F···C=O (`cf_carbonyl`) | no | lime (160, 220, 0) | chosen here | F and carbonyl C |
 | Chalcogen (`chalcogen`) | no | olive (160, 160, 0) | chosen here | S and acceptor |
@@ -329,7 +329,7 @@ The cation is a cationic group, located at its centroid. The angle is between th
 
 ### Metal coordination (guide 2's tiers with corrected targets)
 
-A pair is a metal and a donor atom on different sides, or a side-0 metal and a donor on either side, so a Zn held by the protein and bound by the ligand shows both its ligand and its protein contacts. Δ is the metal–donor distance minus the Harding 2006 Table 4 target for that metal and donor type.
+A pair is a metal and a donor atom on sides 1 and 2, or a side-3 metal and a donor on side 1 or 2, so a Zn held by the protein and bound by the ligand shows both its ligand and its protein contacts. Δ is the metal–donor distance minus the Harding 2006 Table 4 target for that metal and donor type.
 
 | Grade | Δ (Mg, Ca, Mn, Fe, Co, Ni, Cu, Zn) | Δ (Na, K) |
 |---|---|---|
@@ -383,18 +383,6 @@ Sources:
 - Horowitz & Trievel 2012: van der Waals cutoffs of 2.7 Å and 3.7 Å.
 - Derewenda 1995: mean C···O is 3.5 Å.
 - Maestro has a separate aromatic H-bond type, with separate criteria for O and sp2 N acceptors. Its default numbers were not found.
-
-### Halogen–π (`halogen_pi`, guide 2 only)
-
-| Criterion | Good | Medium | Poor |
-|---|---|---|---|
-| X···centroid | 3.2–3.6 | 3.6–4.0 | 4.0–4.5 |
-| C–X···centroid | 160–180 | 145–160 | 140–145 (deriv., θ1 bands) |
-
-Sources:
-
-- Bissantz 2010: the closest Cl contacts are at 3.2–3.4 Å, and Br peaks at 3.5 Å.
-- Imai 2008: mean Cl···centroid is 3.9–4.3 Å, searched to 4.5 Å.
 
 ### CH–π (`ch_pi`, neither guide; guide 1's 4.7 Å exceeds Brandl's limit)
 
@@ -585,6 +573,14 @@ Assumption: the DOIs are correct. They came from search results; the least certa
 - `skills/using-pymol/SKILL.md`: add one line to step 7 pointing to `highlighting-interactions` for grading interactions beyond polar contacts. This edit goes through the same baseline-then-change test as any skill edit.
 - `.claude-plugin/plugin.json`: extend the description to mention interaction grading.
 
+## Build order
+
+The work is one plan in three stages, each ending with its tests passing:
+
+1. **Core and default classes:** the core, the six default detectors, the adapter, the unit tests for them, the Python 3.10 check and the live tests (1HSG, the second entry, the adapter contract).
+2. **Opt-in classes:** the ten opt-in detectors, their unit tests and their adapter-contract cases.
+3. **Skill and repository:** `SKILL.md` and `criteria.md` (with the DOIs resolved), the README, pyproject and plugin-manifest changes, the `using-pymol` pointer, and the skill tests below.
+
 ## Testing
 
 - **Unit tests (`tests/unit/test_interactions_*.py`), no PyMOL:**
@@ -594,8 +590,8 @@ Assumption: the DOIs are correct. They came from search results; the least certa
     - aromatic rings in benzene, pyridine, indole (both rings), a puckered proline-like ring (rejected) and a ligand with no bond orders;
     - charged groups: carboxylate, guanidinium, Lys and phosphate;
     - donors and acceptors: an amide N is not an acceptor, a pyridine N is, and a hydroxyl O is both.
-  - **Detectors:** each class gets synthetic geometries for Good, Medium and Poor, plus one miss just outside the bands. They are built from ideal coordinates, for example a formamide dimer, a chlorobenzene–carbonyl pair at set angles, a benzene dimer at set offsets, a Zn site and a guanidinium–carboxylate pair.
-  - **Errors:** overlapping selections, no polar hydrogens and an unknown class each raise their error. These run against a small fake standing in for the adapter's model reader.
+  - **Detectors:** each graded class gets synthetic geometries for Good, Medium and Poor, plus one miss just outside the bands; `clash` gets bad, ugly and a miss; `metal` also gets an ungraded pair (Mg and N). They are built from ideal coordinates, for example a formamide dimer, a chlorobenzene–carbonyl pair at set angles, a benzene dimer at set offsets, a Zn site and a guanidinium–carboxylate pair.
+  - **Errors:** an empty `sel1`, an empty `sel2`, overlapping selections, no polar hydrogens, an unknown class, and `heavy` or `quiet` other than 0 or 1 each raise their error. These run against a small fake standing in for the adapter's model reader.
 - **Python 3.10:** run the script under the interpreter from `support.py310.python310()`. It compiles, imports with no PyMOL present, and classifies one synthetic H-bond. This is the same pattern as the plugin tests.
 - **Live tests (`tests/live/test_live_interactions.py`, `-m live`):** start headless PyMOL and run the script on structures saved in `tests/data`.
   - **1HSG:** check the H-bonds the using-pymol work verified:
@@ -606,11 +602,22 @@ Assumption: the DOIs are correct. They came from search results; the least certa
 
     Also check the helper overrides on B/Gly27 and B/Asp29, that the Poor objects are disabled, and the chain A against chain B timing.
   - **A second entry** with a halogen bond, a salt bridge and an aromatic stack. Assumption: a PDB entry under about 300 residues has a ligand with all three. Validate this in the plan's live-test task by fetching candidates and running the classifier; if none has all three, use two entries.
-  - The structures are fetched once, outside the sandbox, and committed in trimmed form: the ligand plus residues within 8 Å, with charges and hydrogens added by the test itself.
-- **Skill tests (writing-skills cycle):**
+  - The structures are fetched once, outside the sandbox, and committed: 1HSG whole (the chain-against-chain timing needs both chains), the second entry trimmed to the ligand plus residues within 8 Å. Charges and hydrogens are added by the test itself.
+  - **Adapter contract, on small synthetic PDB files in `tests/data`** (hand-built coordinates, so each case is exact). Typed command text through PyMOL's parser:
+    - `interactions lig, site` returns rows with the documented keys;
+    - repeating the call with the same `name` leaves one set of objects;
+    - `heavy=0` and `heavy=1`, typed, draw from the H and from the donor heavy atom respectively, and `quiet=1` prints no table;
+    - `classes=default+water_bridge` adds the water-bridge object, and an unknown class raises the error;
+    - Poor objects exist and are disabled, Good/Medium objects are enabled, labels are hidden, and centroid pseudoatoms are in a hidden `<name>_centroids`;
+    - a water outside both selections bridges them, and a Zn outside both selections is graded against both sides;
+    - an Mg–N contact returns `ungraded`, `drawn` false and `object` None;
+    - `clash` creates `_clash_bad` and `_clash_ugly` with their two colours;
+    - requesting `ch_pi` on a model without C–H hydrogens adds and hides them and finds the contact.
+- **Skill tests (the hyperpowers:writing-skills cycle, the same procedure used for `using-pymol`):** each scenario runs as a fresh subagent on a headless or GUI PyMOL session; the transcript and the final screenshot are kept in the SDD workspace as evidence.
   - **RED:** three subagents without the skill are asked to highlight and assess the interactions in a complex. Record what they draw, which colours, whether they grade, and whether the dashes start at hydrogens.
-  - **GREEN:** the same scenarios with the skill.
-  - **REFACTOR:** close any gaps found, and run one pressure case (the user wants it quick; charges are not set).
+  - **GREEN:** the same scenarios with the skill. Pass: the agent loads the script, calls `interactions`, reports grades from the table, leaves Poor objects disabled, and its dashes start at hydrogens.
+  - **REFACTOR:** close any gaps found, and run one pressure case (the user wants it quick; charges are not set). Pass: the agent sets charges before calling.
+  - **The `using-pymol` pointer:** the one-line edit gets one RED run (an agent asked to grade interactions with only `using-pymol` loaded) and one GREEN run (it finds and uses the new skill).
 - **Checks before commit:**
   - `uv run ruff format --check src tests skills`, `uv run ruff check src tests skills`, `uv run mypy`, `uv run pytest`;
   - the live tests once at the end;
@@ -619,7 +626,8 @@ Assumption: the DOIs are correct. They came from search results; the least certa
 ## Out of scope
 
 - Hydrophobic contacts: not among the classes the user chose.
+- Halogen–π contacts: covered by guide 2 only and not among the classes the user chose. If wanted later, Bissantz 2010 and Imai 2008 give X···centroid bands of about 3.2–3.6 / 3.6–4.0 / 4.0–4.5 Å.
 - Multi-state or trajectory analysis (interaction frequencies, as in Desmond SID).
 - 2D diagrams.
 - Writing the table to a file. The agent can save the returned rows.
-- Any change to the MCP server, the plugin or the wire protocol.
+- Any change to the MCP server, the PyMOL plugin (`src/pymol_hyperpowers/plugin.py`) or the wire protocol. The Claude Code plugin manifest's description does change (see Repository changes outside the skill).
