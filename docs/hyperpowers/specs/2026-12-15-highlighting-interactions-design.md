@@ -176,7 +176,7 @@ After the table come:
 6. Delete the old group.
 7. Make the pseudoatoms and add the distances.
 8. Set the colours, hide the labels and disable the Poor objects.
-9. Apply the backbone helper overrides. The path to CA is: N → N and CA; O → O, C and CA; plus the hydrogen on N.
+9. Apply the backbone helper overrides for every drawn endpoint that is a backbone atom of a protein residue. The atoms set are the endpoint and its path to CA: N → N, CA and the hydrogen on N; O → O, C and CA; C → C and CA; CA → CA. A hydrogen endpoint on a backbone N takes the N path.
 10. Print the table and return the rows.
 
 The external atoms are waters and metals outside both selections, read as side-3 atoms: `((solvent and elem O) within 4.1 of (sel1)) and ((solvent and elem O) within 4.1 of (sel2))` for `water_bridge`, and `metals within 3.5 of (sel1 or sel2)` for `metal`. A binding-site selection built from `polymer.protein` leaves out the waters and the metal ions, which are the atoms these two classes need. The adapter registers the command with `cmd.extend("interactions", interactions)` when it runs inside PyMOL.
@@ -224,7 +224,7 @@ Neither guide's metal colour had a source.
 | H out of the acceptor plane (sp2 acceptors only) | ≤25 | 25–40 | 40–90 |
 
 - **H···A–X:** X is each heavy neighbour of the acceptor, and the worst angle counts. Below 90° there is no H-bond; this follows Maestro's minimum acceptor angle.
-- **Out-of-plane angle:** the angle between the A→H vector and the plane through the acceptor's heavy neighbour and that neighbour's other neighbours. It applies to sp2 acceptors only.
+- **Out-of-plane angle:** the angle between the A→H vector and the acceptor's plane. For an sp2 O, that plane passes through its single heavy neighbour and that neighbour's other neighbours. For a ring N, it is the Newell plane of the aromatic ring it belongs to (the smaller ring when it is in two). It applies to sp2 acceptors only.
 - **Charge-assisted:** when the donor is in a cationic group and the acceptor in an anionic one, the note says `charge-assisted`. A D···A below 2.5 Å in such a pair grades Medium rather than Poor, with the note `short charge-assisted (Steiner strong)`, because Steiner's strong class covers D···A 2.2–2.5 Å. In any other pair, H···A below 1.6 Å carries the note `shorter than typical; check for a clash`.
 - **Sources:**
   - Bissantz 2010: D···A medians are 2.75 Å (C=O···HO) and about 2.9 Å (C=O···HN), ±0.1 Å; D–H···A is generally above 150°; out-of-plane deviation is below 25–30°.
@@ -589,7 +589,8 @@ The work is one plan in three stages, each ending with its tests passing:
   - **Perception:**
     - aromatic rings in benzene, pyridine, indole (both rings), a puckered proline-like ring (rejected) and a ligand with no bond orders;
     - charged groups: carboxylate, guanidinium, Lys and phosphate;
-    - donors and acceptors: an amide N is not an acceptor, a pyridine N is, and a hydroxyl O is both.
+    - donors and acceptors: an amide N is not an acceptor, a pyridine N is, and a hydroxyl O is both;
+    - an H-bond to a pyridine N graded on the ring's plane, in plane (Good) and 30° out of it (Medium).
   - **Detectors:** each graded class gets synthetic geometries for Good, Medium and Poor, plus one miss just outside the bands; `clash` gets bad, ugly and a miss; `metal` also gets an ungraded pair (Mg and N). They are built from ideal coordinates, for example a formamide dimer, a chlorobenzene–carbonyl pair at set angles, a benzene dimer at set offsets, a Zn site and a guanidinium–carboxylate pair.
   - **Errors:** an empty `sel1`, an empty `sel2`, overlapping selections, no polar hydrogens, an unknown class, and `heavy` or `quiet` other than 0 or 1 each raise their error. These run against a small fake standing in for the adapter's model reader.
 - **Python 3.10:** run the script under the interpreter from `support.py310.python310()`. It compiles, imports with no PyMOL present, and classifies one synthetic H-bond. This is the same pattern as the plugin tests.
@@ -612,7 +613,8 @@ The work is one plan in three stages, each ending with its tests passing:
     - a water outside both selections bridges them, and a Zn outside both selections is graded against both sides;
     - an Mg–N contact returns `ungraded`, `drawn` false and `object` None;
     - `clash` creates `_clash_bad` and `_clash_ugly` with their two colours;
-    - requesting `ch_pi` on a model without C–H hydrogens adds and hides them and finds the contact.
+    - requesting `ch_pi` on a model without C–H hydrogens adds and hides them and finds the contact;
+    - helper overrides are applied for a backbone N–H donor, a backbone O acceptor, and a backbone carbonyl C endpoint (an `n_pi_star` contact), each with its path to CA.
 - **Skill tests (the hyperpowers:writing-skills cycle, the same procedure used for `using-pymol`):** each scenario runs as a fresh subagent on a headless or GUI PyMOL session; the transcript and the final screenshot are kept in the SDD workspace as evidence.
   - **RED:** three subagents without the skill are asked to highlight and assess the interactions in a complex. Record what they draw, which colours, whether they grade, and whether the dashes start at hydrogens.
   - **GREEN:** the same scenarios with the skill. Pass: the agent loads the script, calls `interactions`, reports grades from the table, leaves Poor objects disabled, and its dashes start at hydrogens.
