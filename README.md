@@ -17,11 +17,11 @@ The package contains no prescriptive science. It gives an agent PyMOL's commands
 Requires [uv](https://docs.astral.sh/uv/) and PyMOL 3 (which embeds Python 3.10 or newer).
 
 ```bash
-uv tool install pymol-hyperpowers
+uv tool install git+https://github.com/scott-arne/pymol-hyperpowers
 pymol-hyperpowers install-plugin
 ```
 
-The first command installs the MCP server and the plugin together. `install-plugin` adds a marked block to `~/.pymolrc.py` that loads the plugin from that installation whenever PyMOL starts; restart PyMOL afterwards. Re-running it rewrites the block in place. `uninstall-plugin` removes the block and leaves the rest of the file alone. Your `~/.pymolrc` is not touched; PyMOL reads every `~/.pymolrc*` file. Both commands take `--pymolrc PATH` to edit another file.
+The first command installs the MCP server and the plugin together, from the repository's default branch. `install-plugin` adds a marked block to `~/.pymolrc.py` that loads the plugin from that installation whenever PyMOL starts; restart PyMOL afterwards. Re-running it rewrites the block in place. `uninstall-plugin` removes the block and leaves the rest of the file alone. Your `~/.pymolrc` is not touched; PyMOL reads every `~/.pymolrc*` file. Both commands take `--pymolrc PATH` to edit another file.
 
 To start the plugin in one PyMOL without the rc block, run `pymol -r "$(pymol-hyperpowers plugin-path)"`.
 
@@ -31,7 +31,7 @@ To start the plugin in one PyMOL without the rc block, run `pymol -r "$(pymol-hy
 uv tool upgrade pymol-hyperpowers
 ```
 
-This one command updates both halves: PyMOL loads the plugin file inside the installed package, so upgrading the package replaces the plugin too. Then restart PyMOL so it loads the new plugin, and restart your agent sessions so their servers load the new code. `list_sessions` and `pymol-hyperpowers sessions` add a note to any session whose plugin version differs from the server's, saying which of the two to restart.
+uv fetches the latest commit on the branch it was installed from. This one command updates both halves: PyMOL loads the plugin file inside the installed package, so upgrading the package replaces the plugin too. Then restart PyMOL so it loads the new plugin, and restart your agent sessions so their servers load the new code. `list_sessions` and `pymol-hyperpowers sessions` add a note to any session whose plugin version differs from the server's, saying which of the two to restart.
 
 The plugin's path includes the tool's Python version, so reinstalling the tool on another Python moves the file. When the server starts and finds that the block in `~/.pymolrc.py` loads a file that no longer exists, it points the block at its own plugin and says so; restart PyMOL once more to load it. A block that loads a file that still exists, such as a development checkout, is left alone.
 
@@ -128,19 +128,9 @@ uv run ruff format src tests && uv run ruff check src tests && uv run mypy
 
 Bump versions with `vrzn bump patch` (or `minor`, `major`); it keeps `pyproject.toml` and the plugin's `PLUGIN_VERSION` in step. Bump whenever the plugin's behaviour changes: the server compares its `PLUGIN_VERSION` with each session's to tell users which side to restart, and an unbumped change goes unnoticed. Change `PROTOCOL_VERSION` (in both `protocol.py` and `plugin.py`) only when the wire format changes.
 
-### Publishing
-
-```bash
-uv run inv publish --dry-run    # every step except the upload and the tag
-uv run inv publish              # upload to PyPI and tag the commit v<version>
-uv run inv publish --test       # upload to TestPyPI instead; no tag
-```
-
-`publish` runs only on a clean `main` whose version is not yet on the index or tagged, so bump with `vrzn` first. It runs the format, lint, type and unit checks, builds the sdist and wheel into `dist/`, and refuses a wheel whose `plugin.py` carries a different `PLUGIN_VERSION`, since that file is the plugin users get. `uv publish` reads the token from `UV_PUBLISH_TOKEN` or asks for it. The tag stays local; push it with `git push origin v<version>`.
-
 ### Manual GUI checklist
 
-The live tests run headless PyMOL. Check these by hand in the GUI before a release:
+The live tests run headless PyMOL. Check these by hand in the GUI before a version bump reaches `main`:
 
 1. PyMOL started normally after `install-plugin` prints its session name in the console, and the window title shows it.
 2. From an agent, `do` with a window-touching command (for example `viewport 800, 600`) and `screenshot` with `ray=False` both work while the GUI is open.
