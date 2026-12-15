@@ -1,0 +1,625 @@
+# Highlighting interactions skill design
+
+Date: 2026-12-15
+Status: approved design, pending spec review
+
+A second skill beside `skills/using-pymol`. It tells an agent how to find, grade and draw the non-covalent interactions between two selections in PyMOL, such as a ligand and its binding site or two protein chains. A classifier script ships with the skill and does the work. Each interaction is colored like Maestro's 3D Workspace and graded Good, Medium or Poor by its geometry. Good and Medium are drawn, Poor ones are kept in disabled objects, and every grade is printed in a table.
+
+The user supplied two guides, kept outside the repository. Where they disagreed, the value here comes from research and the source is named. This spec records those decisions; `criteria.md` in the skill carries the same tables for the agent to read.
+
+The Python package does not change. The base spec forbids prescriptive science inside the package (`2026-11-20-pymol-hyperpowers-design.md`, Scope), so the skill and its script live under `skills/`, as `using-pymol` does, and ship through the repository's Claude Code plugin.
+
+## Decisions
+
+- **The skill ships a classifier script, not only prose.** Grading needs angles, ring centroids and charged-group centroids. An agent working them out by hand from `get_distance` and `get_angle` calls would be slow and make mistakes. Rejected:
+  - a skill and reference with no code, where the agent computes everything itself;
+  - PyMOL's native distance modes only (2, 5, 6, 7, 8), which have no halogen-bond, salt-bridge or metal mode and grade nothing.
+- **The script is one file, `skills/highlighting-interactions/scripts/pymol_interactions.py`, loaded with PyMOL's `run`.** It uses only the standard library and the PyMOL API, and runs on Python 3.10. A pure geometry core works on plain atom records and can be tested without PyMOL. A thin adapter reads atoms from PyMOL and draws. Rejected:
+  - a module inside the Python package, which would break the no-science rule;
+  - a numpy dependency: PyMOL bundles numpy, but the tests run in the repository's virtualenv, which does not have it, and the script needs no vector maths beyond 3-vectors.
+- **Grades: Good and Medium drawn alike, Poor hidden by default.** Poor interactions go into a separate `<class>_poor` distance object that is created disabled, so enabling it shows them. The printed table lists all three grades. Colour means interaction type. This was the user's choice; rejected: a different dash style per grade, and a different colour shade per grade.
+- **Default classes are the core set:** hydrogen bonds (charge-assisted ones included), salt bridges, halogen bonds, π–π stacking, cation–π and metal coordination. The other classes run only when named. This was the user's choice; rejected:
+  - the core set plus the weak polar contacts;
+  - every class by default.
+- **Colours follow Maestro's 3D Workspace.** Maestro has no metal-coordination interaction type in its Workspace, so metal contacts take the gray of its Ligand Interaction Diagram. Classes Maestro does not show get colours chosen here, labeled as such in `criteria.md`. Rejected: guide 1's green zero-order bond for metals, which no Schrödinger source supports.
+- **Detection limits are the outer edges of the Poor bands, not Maestro's cutoffs.** Each class has its own grading bands, so a separate detection cutoff would only add a second number to keep in step with them. Where this differs from Maestro (π–cation: 6.0 Å here, 6.6 Å in Maestro), `criteria.md` says so.
+- **Each criterion is graded separately; the interaction takes its worst criterion grade.** An interaction outside every band of any one criterion is not reported. This keeps one rule for every class and makes each band table read the same way. Rejected: weighted scores, which need weights that no source gives.
+- **The classifier needs polar hydrogens in the model and stops with an error when there are none.** Donor and acceptor perception counts the hydrogens on N and O. A Lys NZ with three H, an amide N with one and a pyridine N with none cannot be told apart reliably from heavy atoms alone in a ligand with no bond orders. The error names the `using-pymol` hydrogen steps. When the user asked for no hydrogens, `heavy=1` grades from the hydrogens but draws the dashes from the donor heavy atom, so the hydrogens can stay hidden. Rejected: a heavy-atom fallback that guesses donors, which silently grades the wrong pairs.
+- **The script reads each selection extended by one bond (`(sel) extend 1`).** Hydrogens bonded to a selection's atoms belong to that side, even when the selection was named before `h_add` and so lacks them (the stale-selection trap described in `using-pymol`).
+- **Classes that need C–H hydrogens add them when they are missing.** These are the aromatic C–H···O/N and CH–π classes. The script runs `h_add` on the carbons of both selections, hides the new hydrogens and prints that it did so. `using-pymol` allows nonpolar hydrogens in the model as long as they are hidden. Rejected: computing virtual hydrogens, which is exact for aromatic C–H but ambiguous for CH2 and CH3.
+- **The two selections must not share atoms.** The script stops with an error if they overlap. With disjoint sides each pair is counted once and no intra-residue pair can appear. Rejected: deduplicating overlapping selections.
+- **The script turns the side-chain helper off for backbone atoms in drawn interactions.** `using-pymol` rule 4 shows a backbone atom only when it takes part in a highlighted interaction. The script knows which atoms those are, so for each drawn interaction it turns the helper off for that backbone atom, its hydrogen and the path to CA, and prints what it changed. Poor interactions do not trigger it. Rejected: leaving this to the agent, which needs two `iterate` checks that the script has already done.
+- **Ranges the guides disagreed on are settled from primary sources.** Each table below says which guide it follows, or "neither". Two guide claims were wrong and are corrected:
+  - guide 2's metal targets are Harding 2006 Table 1 means, whereas Harding's recommended targets are in Table 4;
+  - its "target + 0.75 Å" ceiling comes from MESPEUS, not Harding.
+
+## Skill files
+
+```
+skills/highlighting-interactions/
+  SKILL.md                       # the workflow
+  criteria.md                    # taxonomy, colours, cutoffs, bands, sources
+  scripts/pymol_interactions.py  # the classifier
+```
+
+### SKILL.md
+
+Frontmatter `name: highlighting-interactions`. The description gives triggering conditions only, for example: "Use when showing, highlighting, analysing or grading interactions between a ligand and a protein, or between proteins, in PyMOL: hydrogen bonds, salt bridges, halogen bonds, pi stacking, cation-pi, metal coordination, water bridges, clashes, or when asked for Maestro-style interaction colours."
+
+Body:
+
+1. **Prerequisite:** build the scene with `using-pymol`. Set formal charges, add polar hydrogens, make the `byres` site selection and show sticks. The salt-bridge and cation–π classes find charged groups from formal charges, so charges matter here even where `using-pymol` treats them only as a protonation step.
+2. **Load the script:** `run <skill dir>/scripts/pymol_interactions.py` through `do`. It registers the `interactions` command.
+3. **Call it:** `interactions lig, site` for a complex, or `interactions chain A, chain B` for an interface. Add classes by name: `interactions lig, site, classes=default+water_bridge`.
+4. **Read the printed table and report from it.** Name each interaction with its grade and its key measurements.
+5. **Show Poor contacts only when asked:** `enable interactions_hbond_poor`.
+6. **Check:** take a screenshot, and confirm the dashes start at hydrogens and that backbone atoms in drawn interactions are attached to their residue.
+
+The body also carries:
+
+- the colour legend;
+- the class names;
+- how to remove the objects (`delete interactions*`);
+- a Common mistakes table (charges not set; the overlapping selections error; enabling the Poor objects without being asked; reporting Maestro's cutoffs as this classifier's bands);
+- a pointer to `criteria.md` for the bands and sources.
+
+It says to read `criteria.md` when the user asks why an interaction was graded as it was, or asks for the criteria.
+
+### criteria.md
+
+The tables in Classes and criteria below, as agent-facing reference:
+
+- the colour and Maestro columns;
+- the band tables;
+- for each disputed value, which guide it follows;
+- the citation list;
+- a short section on how Maestro, PLIP and the Desmond Simulation Interactions Diagram define the same interactions differently (values under Tool differences below), so the agent can explain disagreements with those tools.
+
+## Script interface
+
+Inside PyMOL, after `run`:
+
+```
+interactions sel1, sel2 [, classes [, name [, heavy [, quiet]]]]
+```
+
+```python
+def interactions(sel1: str, sel2: str, classes: str = "default", name: str = "interactions",
+                 heavy: int = 0, quiet: int = 0) -> list[dict]: ...
+```
+
+- `classes`: a `+`-separated list of class names, `default` or `all`; for example `default+water_bridge` or `hbond+halogen`. An unknown name raises an error that lists the valid ones. The separator is `+` because PyMOL's command parser splits arguments on commas.
+- `name`: the prefix for every object made and the group that holds them. Calling again with the same `name` deletes that group's objects first.
+- `heavy`: draw hydrogen-bond and water-bridge dashes from the donor heavy atom instead of its hydrogen (for scenes where the user asked for no hydrogens). Grading is unchanged.
+- `quiet`: suppress the printed table. The return value is unchanged.
+- Uses PyMOL's current state.
+- Return: one dict per interaction with these keys:
+  - `class` and `grade` (`"good"`, `"medium"`, `"poor"`; `"bad"` or `"ugly"` for clashes; `"ungraded"` for a metal contact with no target distance);
+  - `atoms1` and `atoms2`, lists of atom labels such as `B/ASP 29/N` or a ring label `B/PHE 82/ring6`;
+  - `measures`, a dict of named values in Å and degrees;
+  - `note`, a string, possibly empty;
+  - `drawn`, a bool;
+  - `object`, the distance object it was added to.
+
+Errors are raised as `pymol.CmdException` with a one-line message, which `do` reports. The errors:
+
+- a selection matched no atoms;
+- the selections overlap;
+- no polar hydrogens on either side;
+- an unknown class.
+
+### Objects
+
+- One distance object per class and visible grade group, named `<name>_<class>` for Good and Medium and `<name>_<class>_poor` for Poor, which is created disabled.
+- Each object's `dash_color` is set from the palette. Colours are defined with `set_color` under the names `hp_<class>`.
+- Distance labels are hidden, because the table carries the numbers. `show labels, <name>` brings them back.
+- Ring and charged-group centroids are pseudoatoms in `<name>_centroids`, which is hidden. Dashes to a centroid end at its pseudoatom.
+- Every object goes into the group `<name>`.
+- An object is created only when it has at least one interaction.
+
+Repeated `cmd.distance` calls with the same object name append to it. This was checked in PyMOL 3.2.0: three calls gave one object with three pairs, and `dash_color` set per object.
+
+### Printed table
+
+The table has one row per interaction, sorted by class (in the order of the class table below), then by grade, then by distance. The columns are:
+
+- class;
+- grade;
+- the side-1 atom or group;
+- the side-2 atom or group;
+- the measurements, e.g. `H..A 1.92  D..A 2.88  D-H..A 164  H..A-X 121`;
+- drawn (`yes`, or `poor` for interactions kept in a Poor object);
+- note.
+
+After the table come:
+
+- one line per class: its counts per grade;
+- the backbone helper overrides applied;
+- whether C–H hydrogens were added.
+
+## Script architecture
+
+### Core (no PyMOL imports)
+
+- **`Atom`:** a dataclass with:
+  - `key` (object name and index);
+  - `elem`, `name`, `resn`, `resi`, `chain`;
+  - `coord`;
+  - `formal_charge`;
+  - `vdw`;
+  - `side`: 1, 2, or 0 for atoms reached only through the one-bond extension, which serve only as angle and plane partners;
+  - `is_water`;
+  - `is_protein`;
+  - `neighbors`, a list of `(key, bond order)` pairs.
+
+  A `Structure` holds the atoms and looks atoms up by key.
+- **Vector helpers:** subtract, dot, cross, norm, angle and centroid. The plane normal uses Newell's method, which gives a plane through the points' centroid and each atom's deviation from it.
+- **Neighbour grid:** a spatial hash with 6.0 Å cells, the largest search distance of any class, so every class searches one grid. The goal is a ligand against its site in under 2 s, and one chain against another, about 300 residues each, in under 30 s, inside PyMOL. Assumption: these times hold on the user's laptop; validate in the live test by timing a 1HSG chain A against chain B run.
+- **Perception:**
+  - **Polar hydrogen:** H bonded to N, O or S.
+  - **Donor:** N, O or S carrying a polar hydrogen.
+  - **Acceptor:** every O. An N with formal charge 0 or below and at most two bonded atoms, hydrogens included. An S with at most two heavy neighbours and no hydrogen (thioether, thiolate). The S acceptors are used only by the halogen-bond class.
+  - **sp2 acceptor**, for the out-of-plane check: an O whose single heavy neighbour has three neighbours, or a ring N in an aromatic ring.
+  - **Aromatic ring:** a 5- or 6-membered cycle in the bond graph, whose ring atoms are C, N, O or S and lie within 0.15 Å of their Newell plane. In addition, every ring carbon must have a bond of order 2 or 4, unless the molecule has no bond of order above 1 at all; ligands loaded without bond orders still get their rings. A ring is reported with its atoms, centroid and normal.
+  - **Charged groups:** an atom with a nonzero formal charge, plus its resonance partners. These are the other atoms of the same element bonded to the same central C, P or S, together with that central atom. A carboxylate is {C, O, O}, a guanidinium {CZ, NE, NH1, NH2} and Lys {NZ}. The group's sign is the sum of the formal charges, and its centroid is the mean of its atoms. Two charged atoms that share a central atom form one group.
+  - **Metal:** element Na, K, Mg, Ca, Mn, Fe, Co, Ni, Cu or Zn.
+- **Grading:** a band table maps a criterion to an ordered list of `(grade, low, high)` intervals. Grading a measure returns the first interval containing it, or nothing. An interaction's grade is the worst grade across its criteria. If any criterion returns nothing, the pair is not an interaction.
+- **Detectors:** one function per class, `detect_<class>(structure, grid) -> list[Interaction]`. Each finds candidate pairs across the two sides and computes the measures. It then grades them, fills the note, and records the atoms to draw between. Rings and centroids are drawn as centroid points.
+
+### Adapter (PyMOL)
+
+1. Check the selections: they are non-empty and disjoint, and polar hydrogens exist.
+2. Read `cmd.get_model(f"({sel1}) extend 1 or ({sel2}) extend 1", state)`. Set each atom's side from membership in `(sel) extend 1`; a hydrogen goes to the side of the heavy atom it is bonded to.
+3. For the C–H classes, add the hydrogens first if they are missing.
+4. Run the detectors.
+5. Delete the old group.
+6. Make the pseudoatoms and add the distances.
+7. Set the colours, hide the labels and disable the Poor objects.
+8. Apply the backbone helper overrides. The path to CA is: N → N and CA; O → O, C and CA; plus the hydrogen on N.
+9. Print the table and return the rows.
+
+Waters and metals outside both selections are read as well, as side-0 atoms: `((solvent and elem O) within 4.1 of (sel1)) and ((solvent and elem O) within 4.1 of (sel2))` for `water_bridge`, and `metals within 3.5 of (sel1 or sel2)` for `metal`. A binding-site selection built from `polymer.protein` leaves out the waters and the metal ions, which are the atoms these two classes need. The adapter registers the command with `cmd.extend("interactions", interactions)` when it runs inside PyMOL.
+
+## Classes and criteria
+
+All distances are in Å and all angles in degrees. Intervals include their low end and exclude their high end. "deriv." marks a band derived here from a source's reported distribution (its peak plus a margin) rather than stated by the source.
+
+### Class table
+
+| Class (`classes` name) | Default | Colour (RGB) | Colour source | Drawn between |
+|---|---|---|---|---|
+| Hydrogen bond (`hbond`) | yes | yellow (255, 255, 0) | Maestro 3D | donor H and acceptor |
+| Salt bridge (`salt_bridge`) | yes | magenta-pink (249, 86, 239) | Maestro 3D | the closest heteroatom pair of the two groups |
+| Halogen bond (`halogen`) | yes | purple (170, 0, 255) | Maestro 3D | X and acceptor |
+| π–π stacking (`pi_pi`) | yes | sky blue (6, 197, 255) | Maestro 3D | ring centroids |
+| Cation–π (`cation_pi`) | yes | dark green (70, 140, 0) | Maestro 3D | cation-group atom nearest the group centroid, and ring centroid |
+| Metal coordination (`metal`) | yes | gray (128, 128, 128) | Maestro LID | metal and donor atom |
+| Aromatic C–H···O/N (`aromatic_hbond`) | no | pale cyan (152, 254, 255) | Maestro 3D | H and acceptor |
+| Halogen–π (`halogen_pi`) | no | purple (170, 0, 255) | Maestro 3D halogen colour | X and ring centroid |
+| CH–π (`ch_pi`) | no | teal (0, 160, 160) | chosen here | H and ring centroid |
+| C–F···C=O (`cf_carbonyl`) | no | lime (160, 220, 0) | chosen here | F and carbonyl C |
+| Chalcogen (`chalcogen`) | no | olive (160, 160, 0) | chosen here | S and acceptor |
+| Amide–π (`amide_pi`) | no | slate (90, 110, 200) | chosen here | amide centroid and ring centroid |
+| Sulfur–π (`sulfur_pi`) | no | dark gold (200, 160, 0) | chosen here | S and ring centroid |
+| Anion–π (`anion_pi`) | no | brown (150, 75, 0) | chosen here | anion-group atom nearest its centroid, and ring centroid |
+| n→π* (`n_pi_star`) | no | light pink (255, 170, 200) | chosen here | O and carbonyl C |
+| Water bridge (`water_bridge`) | no | blue (0, 0, 255) | Desmond SID | each leg: H or heavy atom, and water O |
+| Clash (`clash`) | no | bad orange (255, 136, 0), ugly red (255, 0, 0) | Maestro 3D | the two atoms |
+
+The Maestro RGB values were sampled from Schrödinger screenshots and are accurate to about ±5. Sources:
+
+- the Maestro 11 reference guide, §3.4;
+- the Schrödinger 2019-4 visualization tutorial, Fig. 4-5.
+
+Neither guide's metal colour had a source.
+
+### Hydrogen bond (follows guide 1 on D···A, guide 2 on the angle floor)
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| H···A | 1.7–2.1 | 1.6–1.7, 2.1–2.5 | <1.6, 2.5–2.8 |
+| D···A | 2.6–3.0 | 2.5–2.6, 3.0–3.3 | <2.5, 3.3–3.6 |
+| D–H···A | ≥150 | 130–150 | 120–130 |
+| H···A–X | 110–150 | 90–110, 150–180 | — |
+| H out of the acceptor plane (sp2 acceptors only) | ≤25 | 25–40 | 40–90 |
+
+- **H···A–X:** X is each heavy neighbour of the acceptor, and the worst angle counts. Below 90° there is no H-bond; this follows Maestro's minimum acceptor angle.
+- **Out-of-plane angle:** the angle between the A→H vector and the plane through the acceptor's heavy neighbour and that neighbour's other neighbours. It applies to sp2 acceptors only.
+- **Charge-assisted:** when the donor is in a cationic group and the acceptor in an anionic one, the note says `charge-assisted`. A D···A below 2.5 Å in such a pair grades Medium rather than Poor, with the note `short charge-assisted (Steiner strong)`, because Steiner's strong class covers D···A 2.2–2.5 Å. In any other pair, H···A below 1.6 Å carries the note `shorter than typical; check for a clash`.
+- **Sources:**
+  - Bissantz 2010: D···A medians are 2.75 Å (C=O···HO) and about 2.9 Å (C=O···HN), ±0.1 Å; D–H···A is generally above 150°; out-of-plane deviation is below 25–30°.
+  - Baker & Hubbard 1984 set 120° as the floor.
+  - Steiner 2002 Table 2 is a strength scale; it is used only for the charge-assisted note.
+  - Maestro detects at H···A ≤ 2.8 Å, D–H···A ≥ 120° and H···A–X ≥ 90°.
+
+### Salt bridge (heavy-atom distance from guide 1; the Kumar & Nussinov centroid check from guide 2)
+
+Pairs are a cationic group on one side and an anionic group on the other.
+
+- *min* is the shortest distance between a heteroatom of one group and a heteroatom of the other.
+- *cen* is the distance between the two group centroids.
+
+| Grade | Criterion |
+|---|---|
+| Good | min ≤ 3.2 and cen ≤ 4.0 |
+| Medium | min 3.2–4.0; or min ≤ 3.2 and cen > 4.0 (Kumar & Nussinov's N–O bridge) |
+| Poor | min > 4.0 and cen ≤ 5.5 |
+
+Centroid atoms, as listed by Kumar & Nussinov:
+
+- Asp: CG, OD1, OD2.
+- Glu: CD, OE1, OE2.
+- Arg: NE, CZ, NH1, NH2.
+- Lys: NZ.
+
+The charged-group perception above yields these groups from the formal charges set in `using-pymol`.
+
+A pair that is both H-bonded and a salt bridge is reported, and drawn, in both classes. Maestro shows salt bridges and H-bonds as separate toggles. Excluding H-bonded pairs is the Desmond SID rule for "ionic", not Maestro's; guide 2 mixed up the two.
+
+Sources:
+
+- Barlow & Thornton 1983: ion pairs at ≤ 4 Å.
+- Kumar & Nussinov 2002, Biophys J: salt bridges, N–O bridges and longer-range pairs. About 92% of salt bridges are stabilising, against about 33% of longer-range pairs.
+- PLIP sets its limit at 5.5 Å; Maestro detects at 5.0 Å.
+
+### Halogen bond (neither guide; closest to guide 1)
+
+X is Cl, Br or I; F is excluded. The acceptor is an N, O or S acceptor. R_XB is the X···A distance divided by the sum of the two atoms' Bondi radii: Cl 1.75, Br 1.85, I 1.98, N 1.55, O 1.52, S 1.80.
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| R_XB | 0.80–0.95 | 0.95–1.00 | <0.80; >1.00 with X···A ≤ 4.0 |
+| θ1, C–X···A | 160–180 | 145–160 | 140–145 |
+| θ2, X···A–B | 100–140 | 90–100, 140–155 | <90, >155 |
+
+- θ2 is measured at each heavy neighbour B of the acceptor, and the worst angle counts. Below 140° for θ1 there is no halogen bond.
+- A θ2 near 90° means the halogen is bonding to the C=O π system. This is a real interaction, so it grades Poor rather than being dropped, although Maestro's 90° minimum would drop it.
+- **Sources:**
+  - Auffinger 2004: mean X···O distances are Cl 3.06, Br 3.15 and I 3.24 Å, about R_XB 0.93; the shortest contacts are near 0.80; θ1 is bimodal, with peaks at 160–170° and 145–150°; θ2 has a mean of about 113°.
+  - Scholfield 2013: θ1 falls off below 140°.
+  - Wilcken 2013: about half the energy is lost at 25–30° off linear.
+  - The 4.0 Å cap is PLIP's.
+  - The θ2 bands are deriv. (120 ± 20°).
+  - Maestro detects at X···A ≤ 3.5 Å, C–X···A ≥ 140° and an acceptor angle of 90–170°. These come from Schrödinger's analysis-module source, where `HALOGEN_BOND_MIN_D_ANGLE = 140.0`. That value matches guide 1's 140°, not guide 2's 120°.
+
+### π–π stacking (mostly guide 2)
+
+The interplane angle is the angle between the two ring normals, folded into 0–90°.
+
+- Pairs at 0–30° are graded as parallel-displaced or sandwich stacks.
+- Pairs at 50–90° are graded as T-shaped.
+- Pairs at 30–50° are not reported.
+
+*Offset* is the distance from one ring's centroid to the other centroid's projection onto that ring's plane. The smaller of the two directions counts.
+
+| Geometry | Criterion | Good | Medium | Poor |
+|---|---|---|---|---|
+| Parallel | centroid distance | 3.6–4.0 | 4.0–4.4 | 4.4–5.5 |
+| Parallel | offset | 1.2–2.0 | <1.2, 2.0–2.5 | 2.5–3.5 (deriv.) |
+| Parallel | interplane angle | ≤20 | 20–30 | — |
+| T-shaped | centroid distance | 4.6–5.2 | 5.2–5.5 | 5.5–6.0 |
+| T-shaped | interplane angle | 70–90 | 60–70 | 50–60 |
+| T-shaped | offset | ≤2.0 (PLIP) | ≤2.0 | ≤2.0 |
+
+- An offset below 1.2 Å is a face-centred sandwich and grades Medium; the note says `sandwich`.
+- A centroid distance below 3.6 Å in a parallel pair, or below 4.6 Å in a T-shaped pair, carries the note `short`. It grades Poor.
+- **Sources:**
+  - Sinnokrot & Sherrill 2004: the parallel-displaced minimum is 3.6 Å vertical and 1.6 Å horizontal, a centroid distance of about 3.9 Å. The sandwich is weaker, about −1.7 against −2.7 kcal/mol. The T-shape minimum is at 5.0 Å.
+  - Janiak 2000: slip geometry.
+  - McGaughey 1998: proteins prefer parallel-displaced stacking.
+  - PLIP allows 30° for parallel stacks and 90 ± 30° for T-shapes, with an offset of at most 2.0 Å.
+  - No primary source separates 15° from 20°, so 20° is used.
+  - Guide 1's Good lower bound of 3.4 Å cannot coexist with its own offset of at least 1.0 Å.
+  - Maestro detects face-to-face pairs at ≤ 4.4 Å and ≤ 30°, and edge-to-face pairs at ≤ 5.5 Å and ≥ 60°.
+
+### Cation–π (follows guide 1)
+
+The cation is a cationic group, located at its centroid. The angle is between the ring normal and the vector from the ring centroid to the cation; 0° means directly over the ring.
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| cation···centroid | 3.4–4.2 | 4.2–5.0 | 5.0–6.0 |
+| angle | ≤25 | 25–40 | 40–60 (cap deriv.) |
+
+- A distance below 3.4 Å grades Poor with the note `short`.
+- **Sources:**
+  - Gallivan & Dougherty 1999: 88% of accepted pairs lie within 5 Å and 99% within 6 Å.
+  - Marshall 2009 (J Phys Chem A): off-axis positions stay attractive.
+  - Maestro detects at ≤ 6.6 Å and ≤ 30°, according to a secondary source quoting KB 1556; the Maestro 9.9 command reference gives a distance of 3.8 Å.
+
+### Metal coordination (guide 2's tiers with corrected targets)
+
+A pair is a metal and a donor atom on different sides, or a side-0 metal and a donor on either side, so a Zn held by the protein and bound by the ligand shows both its ligand and its protein contacts. Δ is the metal–donor distance minus the Harding 2006 Table 4 target for that metal and donor type.
+
+| Grade | Δ (Mg, Ca, Mn, Fe, Co, Ni, Cu, Zn) | Δ (Na, K) |
+|---|---|---|
+| Good | −0.15 to 0.15 | −0.25 to 0.25 |
+| Medium | 0.15–0.40, or −0.25 to −0.15 | 0.25–0.50, or −0.35 to −0.25 |
+| Poor | 0.40–0.75, or < −0.25 | 0.50–0.75, or < −0.35 |
+
+Targets in Å, Harding 2006 Table 4:
+
+| Metal | OH2 | Asp/Glu O | C=O | His N | Cys S |
+|---|---|---|---|---|---|
+| Na | 2.41 | 2.41 | 2.38 | — | — |
+| Mg | 2.07 | 2.07 | 2.26 | — | — |
+| K | 2.81 | 2.82 | 2.74 | — | — |
+| Ca | 2.39 | 2.36 | 2.36 | — | — |
+| Mn | 2.19 | 2.15 | 2.19 | 2.21 | 2.35 |
+| Fe | 2.09 | 2.04 | 2.04 | 2.16 | 2.30 |
+| Co | 2.09 | 2.05 | 2.08 | 2.14 | 2.25 |
+| Cu | 2.13 | 1.99 | 2.04 | 2.02 | 2.15 |
+| Zn | 2.09 | 1.99 | 2.07 | 2.03 | 2.31 |
+| Ni | — | — | — | 2.10 (low confidence) | — |
+
+- **Donor type:**
+  - water O (`is_water`) → OH2;
+  - an O in an anionic group, or a carboxylate O → Asp/Glu O;
+  - an O double-bonded to C, or a backbone O → C=O;
+  - any other O (hydroxyl, ether) → OH2, as the nearest analogue, with the note `OH2 target used`;
+  - an N in an aromatic ring → His N;
+  - any other N → His N, with the note `His N target used`;
+  - S → Cys S.
+- **Missing targets:** a metal and donor pair with no target (for example Mg and N) is not graded. The table lists it as `ungraded` with its distance when the distance is under 3.0 Å, and it is not drawn.
+- **Ni:** the Ni target comes from Bazayeva 2024, where Ni–His Nε2 peaks near 2.1 Å.
+- **Bidentate carboxylates** vary widely, so they carry the note `bidentate` when both O are within the Poor limit.
+- **Other sources:**
+  - Harding gives standard deviations of about 0.05 Å for its best-determined targets and 0.15–0.20 Å for Na and K, which is why Na and K get wider bins.
+  - The 0.75 Å ceiling is MESPEUS's inclusion rule (Lin 2024).
+  - The negative-Δ limits are deriv.
+
+### Aromatic C–H···O/N (`aromatic_hbond`, guide 2)
+
+The donor is a C–H whose carbon is in an aromatic ring; the acceptor is as for H-bonds.
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| H···A | ≤2.5 | 2.5–2.7 | 2.7–2.8 |
+| C–H···A | ≥140 | 120–140 | 90–120 |
+| C···A | ≤3.7 | ≤3.7 | ≤3.7 |
+
+Sources:
+
+- Horowitz & Trievel 2012: van der Waals cutoffs of 2.7 Å and 3.7 Å.
+- Derewenda 1995: mean C···O is 3.5 Å.
+- Maestro has a separate aromatic H-bond type, with separate criteria for O and sp2 N acceptors. Its default numbers were not found.
+
+### Halogen–π (`halogen_pi`, guide 2 only)
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| X···centroid | 3.2–3.6 | 3.6–4.0 | 4.0–4.5 |
+| C–X···centroid | 160–180 | 145–160 | 140–145 (deriv., θ1 bands) |
+
+Sources:
+
+- Bissantz 2010: the closest Cl contacts are at 3.2–3.4 Å, and Br peaks at 3.5 Å.
+- Imai 2008: mean Cl···centroid is 3.9–4.3 Å, searched to 4.5 Å.
+
+### CH–π (`ch_pi`, neither guide; guide 1's 4.7 Å exceeds Brandl's limit)
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| C···centroid | ≤4.0 | 4.0–4.3 | 4.3–4.5 |
+| C–H···centroid | ≥150 | 135–150 | 120–135 |
+| H projected onto the ring plane, distance from the centroid | ≤1.2 | ≤1.2 | ≤1.2 |
+
+The C–H comes from any carbon on the other side from the ring, aromatic or not.
+
+Sources:
+
+- Brandl 2001: C···centroid ≤ 4.5 Å, angle above 120° and projection ≤ 1.2 Å.
+- Ringer 2007: an alkyl CH–π optimum at 3.7 Å.
+- The inner bands are deriv.
+
+### C–F···C=O (`cf_carbonyl`, guide 2, Good floor lowered)
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| F···C | 2.8–3.2 | 3.2–3.5 | 3.5–3.7 |
+| F···C=O | 80–100 | 70–80, 100–110 | 60–70, 110–120 |
+
+- F···C below 2.7 Å is not reported.
+- **Sources:**
+  - Pollock 2015: an FMAP shell of 2.8–3.2 Å covers about 80% of PDB fluorines; contacts below 2.7 Å or within 60° of the C=O axis are rejected.
+  - Paulini 2005: the contact is orthogonal to the C=O.
+  - The angle bands are deriv.
+
+### Chalcogen (`chalcogen`, guide 2, deriv.)
+
+The donor is an S in an aromatic ring that also contains N (thiazole, thiadiazole). The acceptor is an O or N acceptor. The angle is C–S···A, and the larger of the two C neighbours counts.
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| S···A | ≤3.2 | 3.2–3.32 | 3.32–3.6 |
+| C–S···A | ≥150 | 135–150 | 120–135 |
+
+Sources:
+
+- Beno 2015: the σ-hole lies on the extension of the C–S bond.
+- Biswal 2022: a 3.32 Å PDB cutoff, but most PDB S···O contacts lack a σ-hole. That is why only electron-poor S qualifies.
+
+### Amide–π (`amide_pi`, neither guide)
+
+The amide is any C(=O)–N group: the backbone, Asn, Gln, or a ligand amide. It is located at the centroid of its O, C and N atoms, and its plane passes through O, C, N and the carbon's other neighbour.
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| amide centroid to ring plane (perpendicular) | 3.2–3.7 | 3.7–4.0 | 4.0–4.5 (deriv.) |
+| interplane angle | ≤20 | 20–30 | — |
+| offset in the ring plane | ≤1.5 | 1.5–2.0 | 2.0–3.0 (deriv.) |
+
+Sources:
+
+- Bissantz 2010: typically 3.2–3.7 Å.
+- de Freitas & Schapira 2017: face-to-face pairs at ≤ 30°.
+- Harder 2013: offset stacking.
+
+### Sulfur–π (`sulfur_pi`, neither guide; guide 1 had the geometry inverted)
+
+The donor is the S of Cys, or any S with one heavy neighbour; the class covers thiols and thiolates. Met-like thioethers belong to CH–π (Bissantz). The angle is the S position measured from the ring normal.
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| S···centroid | 3.5–4.0 | 4.0–5.0 | 5.0–6.0 |
+| angle from the normal | ≤20 | 20–40 | any, up to 90 |
+
+Ringer 2007 reports a PDB peak at 3.5–4.0 Å and 0–10°, and a weaker edge cluster at 5.0–5.5 Å and 85–90°.
+
+### Anion–π (`anion_pi`, neither guide; low confidence)
+
+Only electron-poor rings qualify: a ring with a pyridine-type N (in the ring, two ring neighbours and no H), or a ring carrying at least two F substituents (deriv.). The anion is an anionic group, located at its centroid.
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| anion···centroid | ≤4.0 | 4.0–4.5 | 4.5–5.0 |
+| angle from the normal | ≤30 | ≤30 | ≤30 |
+
+All bands are deriv. from the protein medians in Lucas 2016 (4.2–4.4 Å).
+
+### n→π* (`n_pi_star`, neither guide)
+
+The donor is a carbonyl O, and the acceptor is the carbonyl C of a C=O on the other side.
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| O···C | ≤3.2 | 3.2–3.4 | 3.4–3.5 |
+| O···C=O | 99–119 | 89–99, 119–129 | 79–89, 129–139 (deriv.) |
+
+- O···C below 2.6 Å carries the note `short (Bartlett outlier range)`.
+- Good is Bartlett 2010's criterion; the outer bands are deriv.
+
+### Water bridge (`water_bridge`, guide 2)
+
+A bridge is one water O with one polar leg to each side. A leg runs from an N or O donor or acceptor on that side to the water O. Each leg is graded by its distance; a leg whose atom is a donor with a hydrogen must also have D–H···Ow ≥ 100° (PLIP's θ). The bridge takes the grade of its worse leg.
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| leg distance (heavy atom···Ow) | 2.6–3.0 | 2.5–2.6, 3.0–3.3 | 3.3–4.1 |
+
+Sources:
+
+- PLIP: 2.5–4.1 Å, ω 71–140° and θ ≥ 100°. ω needs water hydrogens, which crystal structures lack, so it is not used.
+- Desmond SID: 2.8 Å, with 110° and 90°.
+
+### Clash (`clash`)
+
+This class covers any atom pair across the sides, hydrogens included. It excludes pairs within three bonds, and pairs that are in an H-bond or a salt bridge.
+
+- *ratio* is the distance divided by the sum of the two atoms' PyMOL vdW radii.
+- The pair is `ugly` when the ratio is ≤ 0.75 and `bad` when it is ≤ 0.89. Both are drawn, in red and orange.
+
+These are Maestro's bad and ugly ratios; Maestro's good-contact ratio, 1.30, is not used.
+
+The radii are PyMOL's, not Maestro's, and the table header says so. Maestro also excludes H-bonded pairs by default.
+
+### Tool differences (for criteria.md)
+
+| | Maestro 3D | PLIP | Desmond SID |
+|---|---|---|---|
+| H-bond | H···A ≤ 2.8, D–H···A ≥ 120, H···A–X ≥ 90 (Glide: 2.5 / 90 / 60) | D···A ≤ 4.1, angle ≥ 100 | H···A ≤ 2.5, ≥ 120, ≥ 90 |
+| Salt bridge / ionic | ≤ 5.0, drawn alongside H-bonds | ≤ 5.5 between charge centres | ≤ 3.7, excluding H-bonded pairs |
+| π–cation | ≤ 6.6, ≤ 30 | ≤ 6.0 | ≤ 4.5 |
+| Water bridge | — | 2.5–4.1 | 2.8, 110 / 90 |
+| Metal | no Workspace type; LID gray | ≤ 3.0 | ≤ 3.4 to non-carbon heavy atoms |
+
+These limits are given only to explain why another tool's list differs from this classifier's. The classifier does not use them.
+
+The Maestro sources are:
+
+- Maestro 9.9 user manual and command reference;
+- Schrödinger Python API source for `analysis`, `hbond` and `salt_bridge`;
+- Schrödinger sample SID reports from 2013 and 2021.
+
+The current learn.schrodinger.com help and KB articles 1556 and 1516 need a login and were not read.
+
+Assumption: Maestro's defaults have not changed since those sources. Validate this by checking Maestro's Preferences when a Maestro installation is available. The skill reports Maestro values as Maestro's documented defaults, not as current settings.
+
+### Citations
+
+The full list, with DOIs, goes into `criteria.md`:
+
+- Steiner 2002 Angew Chem Int Ed 41:48
+- Jeffrey 1997 (OUP)
+- Bissantz, Kuhn & Stahl 2010 J Med Chem 53:5061, 10.1021/jm100112j
+- Baker & Hubbard 1984 Prog Biophys Mol Biol 44:97
+- Auffinger 2004 PNAS 101:16789, 10.1073/pnas.0407607101
+- Scholfield 2013 Protein Sci 22:139, 10.1002/pro.2201
+- Wilcken 2013 J Med Chem 56:1363, 10.1021/jm3012068
+- Imai 2008 Protein Sci 17:1129
+- Gallivan & Dougherty 1999 PNAS 96:9459, 10.1073/pnas.96.17.9459
+- Marshall 2009 J Phys Chem A 113:13628
+- Sinnokrot & Sherrill 2004 J Phys Chem A 108:10200
+- Janiak 2000 Dalton Trans 3885
+- McGaughey 1998 JBC 273:15458
+- Barlow & Thornton 1983 J Mol Biol 168:867
+- Kumar & Nussinov 2002 Biophys J 83:1595
+- Harding 2006 Acta Cryst D 62:678, 10.1107/S0907444906014594
+- Lin 2024 NAR 52:D483 (MESPEUS)
+- Bazayeva 2024 Acta Cryst D 80:362
+- Brandl 2001 J Mol Biol 307:357
+- Ringer 2007 Protein Sci 16:2216
+- Horowitz & Trievel 2012 JBC 287:41576
+- Derewenda 1995 J Mol Biol 252:248
+- Pollock 2015 J Med Chem 58:7465
+- Paulini 2005 Angew 44:1788
+- Beno 2015 J Med Chem 58:4383
+- Biswal 2022 ChemBioChem
+- Harder 2013 ChemMedChem 8:397
+- de Freitas & Schapira 2017 MedChemComm
+- Lucas 2016 Chem Sci 7:1038
+- Bartlett 2010 Nat Chem Biol 6:615
+- Salentin 2015 NAR 43:W443 (PLIP)
+
+Assumption: the DOIs are correct. They came from search results; the least certain are Horowitz & Trievel and de Freitas & Schapira. Validate by resolving each DOI before `criteria.md` is committed, and drop any DOI that does not resolve rather than guess it.
+
+## Repository changes outside the skill
+
+- `pyproject.toml`:
+  - set the script's ruff target to py310, under `per-file-target-version`;
+  - add per-file ignores for `T201` (it prints the table), `PLC0415` (lazy PyMOL imports) and `INP001` (not a package);
+  - add the script to mypy's `files`.
+- `README.md`:
+  - add a short "The highlighting-interactions skill" paragraph beside the using-pymol one, with the `ln -s` line for Codex and Antigravity;
+  - in Development, change the ruff commands to cover `skills`.
+- `skills/using-pymol/SKILL.md`: add one line to step 7 pointing to `highlighting-interactions` for grading interactions beyond polar contacts. This edit goes through the same baseline-then-change test as any skill edit.
+- `.claude-plugin/plugin.json`: extend the description to mention interaction grading.
+
+## Testing
+
+- **Unit tests (`tests/unit/test_interactions_*.py`), no PyMOL:**
+  - Import the script by path with `importlib`.
+  - **Band edges:** test the boundaries of each band table (a low end is included, a high end excluded) and the worst-criterion rule.
+  - **Perception:**
+    - aromatic rings in benzene, pyridine, indole (both rings), a puckered proline-like ring (rejected) and a ligand with no bond orders;
+    - charged groups: carboxylate, guanidinium, Lys and phosphate;
+    - donors and acceptors: an amide N is not an acceptor, a pyridine N is, and a hydroxyl O is both.
+  - **Detectors:** each class gets synthetic geometries for Good, Medium and Poor, plus one miss just outside the bands. They are built from ideal coordinates, for example a formamide dimer, a chlorobenzene–carbonyl pair at set angles, a benzene dimer at set offsets, a Zn site and a guanidinium–carboxylate pair.
+  - **Errors:** overlapping selections, no polar hydrogens and an unknown class each raise their error. These run against a small fake standing in for the adapter's model reader.
+- **Python 3.10:** run the script under the interpreter from `support.py310.python310()`. It compiles, imports with no PyMOL present, and classifies one synthetic H-bond. This is the same pattern as the plugin tests.
+- **Live tests (`tests/live/test_live_interactions.py`, `-m live`):** start headless PyMOL and run the script on structures saved in `tests/data`.
+  - **1HSG:** check the H-bonds the using-pymol work verified:
+    - MK1 H to A/Asp25 OD2;
+    - B/Arg8 H to MK1 N5;
+    - MK1 H to B/Gly27 O;
+    - B/Asp29 H to MK1 O4.
+
+    Also check the helper overrides on B/Gly27 and B/Asp29, that the Poor objects are disabled, and the chain A against chain B timing.
+  - **A second entry** with a halogen bond, a salt bridge and an aromatic stack. Assumption: a PDB entry under about 300 residues has a ligand with all three. Validate this in the plan's live-test task by fetching candidates and running the classifier; if none has all three, use two entries.
+  - The structures are fetched once, outside the sandbox, and committed in trimmed form: the ligand plus residues within 8 Å, with charges and hydrogens added by the test itself.
+- **Skill tests (writing-skills cycle):**
+  - **RED:** three subagents without the skill are asked to highlight and assess the interactions in a complex. Record what they draw, which colours, whether they grade, and whether the dashes start at hydrogens.
+  - **GREEN:** the same scenarios with the skill.
+  - **REFACTOR:** close any gaps found, and run one pressure case (the user wants it quick; charges are not set).
+- **Checks before commit:**
+  - `uv run ruff format --check src tests skills`, `uv run ruff check src tests skills`, `uv run mypy`, `uv run pytest`;
+  - the live tests once at the end;
+  - the leak scan on every commit.
+
+## Out of scope
+
+- Hydrophobic contacts: not among the classes the user chose.
+- Multi-state or trajectory analysis (interaction frequencies, as in Desmond SID).
+- 2D diagrams.
+- Writing the table to a file. The agent can save the returned rows.
+- Any change to the MCP server, the plugin or the wire protocol.
