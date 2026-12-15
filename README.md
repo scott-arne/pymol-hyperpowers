@@ -47,7 +47,7 @@ agy mcp add pymol ~/.local/bin/pymol-hyperpowers
 
 ### The using-pymol skill
 
-`skills/using-pymol/SKILL.md` tells an agent how to display structures whenever it uses PyMOL: bond orders on (`valence`), polar hydrogens added after setting formal charges, whole residues joined to the cartoon through `cartoon_side_chain_helper`, backbone atoms only where they take part in a highlighted interaction, and polar contacts drawn from the hydrogen. A request from you overrides any of these. The skill is not part of the Python package or the wheel. The repository is also a Claude Code plugin that carries it:
+`skills/using-pymol/SKILL.md` tells an agent how to display structures whenever it uses PyMOL: bond orders on (`valence`), polar hydrogens shown and nonpolar ones hidden for proteins and protein-ligand complexes (adding polar hydrogens after setting formal charges when the structure has none), whole residues joined to the cartoon through `cartoon_side_chain_helper`, backbone atoms only where they take part in a highlighted interaction, and polar contacts drawn from the hydrogen. A request from you overrides any of these. The skill is not part of the Python package or the wheel. The repository is also a Claude Code plugin that carries it:
 
 ```
 /plugin marketplace add /path/to/pymol-hyperpowers

@@ -7,7 +7,7 @@ description: Use whenever PyMOL is involved - driving a PyMOL session through th
 
 ## Overview
 
-The pymol MCP server decides which session to use and which tool to call; follow its instructions for that. This skill sets how structures are displayed. Every scene that shows atoms gets bond orders, polar hydrogens, residues attached to the cartoon, and interactions drawn from the hydrogen that makes them.
+The pymol MCP server decides which session to use and which tool to call; follow its instructions for that. This skill sets how structures are displayed. Every view of a protein or a protein-ligand complex gets bond orders, polar hydrogens shown and nonpolar hydrogens hidden, residues attached to the cartoon, and interactions drawn from the hydrogen that makes them.
 
 A request from the user overrides any default here ("no hydrogens", "show the backbone", "lines, not sticks").
 
@@ -16,13 +16,13 @@ A request from the user overrides any default here ("no hydrogens", "show the ba
 Build any scene that shows residues, ligands or interactions in this order. The commands go through `do`, one per line. `resn MK1` stands for your ligand; `lig` and `site` are the selections made in step 3.
 
 1. **Bond orders:** `set valence, on`. Set it explicitly, even though PyMOL 3 starts with it on: sessions, scripts and `.pymolrc` files can turn it off.
-2. **Polar hydrogens:** set formal charges on the ionizable groups, then add hydrogens to N, O and S (see Adding polar hydrogens). Display only the polar ones. If the user said not to show hydrogens, skip this step and draw interactions between heavy atoms.
+2. **Hydrogens:** when viewing a protein or a protein-ligand complex, show the polar hydrogens (on N, O and S) and hide the nonpolar ones (on C), on the protein and the ligand alike. If the structure has no hydrogens, set formal charges on the ionizable groups, then add hydrogens to N, O and S only (see Adding polar hydrogens). If it already has them, hide the nonpolar ones with `hide everything, hydro and nbr. elem C`, and keep `and not (hydro and nbr. elem C)` in every later `show` so they stay hidden. If the user said not to show hydrogens, skip this step and draw interactions between heavy atoms; if they asked for all hydrogens, show the nonpolar ones too.
 3. **Selections, after the hydrogens:** `select lig, resn MK1`, then `select site, byres (polymer.protein within 4 of lig)`. A named selection holds the atoms that matched when it was made; one made before `h_add` lacks the new hydrogens, so they stay hidden and the backbone checks below find nothing. If `lig` or `site` already existed, run the `select` again.
 4. **Side-chain helper:** `set cartoon_side_chain_helper, on`. With a cartoon shown, it hides the backbone N, C and O of residues drawn as sticks and attaches each side chain to the cartoon at CA.
 5. **Whole residues:** show every atom of the `byres` selection as sticks: `show sticks, site and not (hydro and nbr. elem C)`, and `show sticks, lig and not (hydro and nbr. elem C)`. The helper decides which backbone atoms stay hidden.
 6. **Backbone atoms in a highlighted interaction:** if a backbone atom takes part in an interaction you are drawing, turn the helper off for that atom, its hydrogen and the atoms that connect it to CA (see Backbone atoms in an interaction). Backbone atoms that are not in such an interaction stay hidden.
 7. **Interactions from the hydrogens:** `set h_bond_from_proton, on`, then `distance hb, lig, site, mode=2` with no cutoff argument. Once hydrogens are present, PyMOL draws each polar contact from the donor hydrogen to the acceptor and applies its own angle-dependent H-bond criteria.
-8. **Check before reporting:** use `count_atoms` to confirm that the hydrogens exist, and take a `screenshot` to confirm that the side chains meet the cartoon and the dashes start at hydrogens.
+8. **Check before reporting:** use `count_atoms` to confirm that the polar hydrogens exist, and take a `screenshot` to confirm that the side chains meet the cartoon and the dashes start at hydrogens.
 
 ## Adding polar hydrogens
 
@@ -38,7 +38,7 @@ hide everything, hydro and nbr. elem C
 
 Name the ligand by residue name (or chain and residue number) here, not by a selection made earlier, and make `lig` and `site` afterwards.
 
-- **The structure already has hydrogens** (a prepared, docked or simulated model): do not add more. Run only the `hide` line.
+- **The structure already has hydrogens** (a prepared, docked or simulated model): do not add more. Run only the `hide` line; the nonpolar hydrogens stay in the model but out of view.
 - **Ligands:** `h_add` places hydrogens from the bond orders and formal charges the ligand already has. mmCIF from `fetch` brings bond orders. A ligand loaded from a PDB file or SMILES without them gets wrong hydrogens. Check it with `valence` on, and fix it before relying on its contacts.
 - **His tautomers, metal sites, cofactors:** `h_add` picks one His tautomer and knows nothing about metal coordination. When an interaction depends on such a group, say which protonation state you displayed.
 - `h_add` names hydrogens H01, H02 and so on, not `H`. Select a hydrogen by what it is bonded to: `hydro and nbr. (chain B and resi 29 and name N)`.
