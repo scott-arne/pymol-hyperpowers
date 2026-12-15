@@ -10,7 +10,7 @@ pymol-hyperpowers: this session is "Franklin" (127.0.0.1:50123)
 
 The window title shows the same name. An agent lists the open sessions (newest first) with `list_sessions` and picks one with `use_session`; the listing also shows which other agent conversations are using each session. With one session open, tools use it without asking, unless another conversation is already using it, in which case the call asks the agent to call `use_session` to share it or to ask you. With several open and none chosen, a tool call fails with the list and asks the agent to choose or to ask you.
 
-The package contains no prescriptive science. It gives an agent PyMOL's commands and data, and leaves the science to the agent and to you.
+The package contains no prescriptive science. It gives an agent PyMOL's commands and data, and leaves the science to the agent and to you. Display conventions live in an optional skill outside the package (see The using-pymol skill).
 
 ## Install
 
@@ -44,6 +44,17 @@ agy mcp add pymol ~/.local/bin/pymol-hyperpowers
 ```
 
 `pymol-hyperpowers sessions` prints the sessions the server can see, newest first, with the conversations using each and their process IDs, for checking from a terminal.
+
+### The using-pymol skill
+
+`skills/using-pymol/SKILL.md` tells an agent how to display structures whenever it uses PyMOL: bond orders on (`valence`), polar hydrogens added after setting formal charges, whole residues joined to the cartoon through `cartoon_side_chain_helper`, backbone atoms only where they take part in a highlighted interaction, and polar contacts drawn from the hydrogen. A request from you overrides any of these. The skill is not part of the Python package or the wheel. The repository is also a Claude Code plugin that carries it:
+
+```
+/plugin marketplace add /path/to/pymol-hyperpowers
+/plugin install pymol-hyperpowers@pymol-hyperpowers
+```
+
+Codex and Antigravity read personal skills from `~/.agents/skills/`; link the skill there with `ln -s /path/to/pymol-hyperpowers/skills/using-pymol ~/.agents/skills/using-pymol`.
 
 ### Agents running without prompts
 

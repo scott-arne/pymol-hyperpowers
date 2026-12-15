@@ -1,0 +1,19 @@
+{
+  "name": "pymol-hyperpowers",
+  "description": "pymol-hyperpowers skills marketplace (single plugin).",
+  "owner": {
+    "name": "Scott Arne Johnson",
+    "email": "scott.johnson@bms.com"
+  },
+  "plugins": [
+    {
+      "name": "pymol-hyperpowers",
+      "description": "Display conventions for PyMOL scenes driven through the pymol-hyperpowers MCP server.",
+      "author": {
+        "name": "Scott Arne Johnson",
+        "email": "scott.johnson@bms.com"
+      },
+      "source": "./"
+    }
+  ]
+}
