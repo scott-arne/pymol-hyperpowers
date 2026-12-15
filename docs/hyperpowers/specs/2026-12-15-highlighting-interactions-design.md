@@ -96,6 +96,7 @@ def interactions(sel1: str, sel2: str, classes: str = "default", name: str = "in
 - Return: one dict per interaction with these keys:
   - `class` and `grade` (`"good"`, `"medium"`, `"poor"`; `"bad"` or `"ugly"` for clashes; `"ungraded"` for a metal contact with no target distance);
   - `atoms1` and `atoms2`, lists of atom labels such as `B/ASP 29/N` or a ring label `B/PHE 82/ring6`;
+  - `via`, the labels of an external water or metal the interaction passes through (water bridges, metal contacts with a metal outside both selections), or an empty list;
   - `measures`, a dict of named values in Å and degrees;
   - `note`, a string, possibly empty;
   - `drawn`, a bool;
