@@ -244,6 +244,7 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
   - `test_hbond_exact_edge_is_next_band`: H···A exactly 2.5 → `poor`.
   - `test_hbond_out_of_plane_carbonyl`: a carbonyl acceptor with H 30° out of the C=O plane → `medium`, 45° → `poor`.
   - `test_hbond_ring_n_plane`: a pyridine N acceptor, H in the ring plane → `good`, 30° out of plane → `medium`.
+  - `test_hbond_fused_ring_n_uses_its_own_ring`: purine N7, which is in the 5-ring only. The H is placed in the 5-ring's plane but 30° out of the 6-ring's plane (built by tilting the 6-ring about the fusion bond), and the row grades `good`. The spec's "smaller ring when it is in two" rule never has two candidates for an acceptor: an acceptor ring N has at most two bonded atoms, so it lies in exactly one 5- or 6-membered ring. The implementation picks the ring that contains the N, and the smallest such ring if a malformed input ever gives two.
   - `test_charge_assisted_note`: donor in a +1 group and acceptor in a −1 group → `"charge-assisted"` in the note. With D···A 2.4, the row grades `medium` and its note contains `"short charge-assisted (Steiner strong)"`.
   - `test_short_neutral_note`: a neutral pair with H···A 1.5 → `poor`, and the note contains `"shorter than typical; check for a clash"`.
   - `test_bifurcated_donor_reports_both`: one H, two acceptors both in Good geometry → two rows.
