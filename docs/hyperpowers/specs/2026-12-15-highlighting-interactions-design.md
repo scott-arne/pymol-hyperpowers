@@ -1,7 +1,7 @@
 # Highlighting interactions skill design
 
 Date: 2026-12-15
-Status: approved design, pending spec review
+Status: approved (spec review passed; user approved 2026-12-15)
 
 A second skill beside `skills/using-pymol`. It tells an agent how to find, grade and draw the non-covalent interactions between two selections in PyMOL, such as a ligand and its binding site or two protein chains. A classifier script ships with the skill and does the work. Each interaction is colored like Maestro's 3D Workspace and graded Good, Medium or Poor by its geometry (clashes are graded bad or ugly, and a metal contact with no target distance is listed as ungraded). Good and Medium are drawn, Poor ones are kept in disabled objects, and every grade is printed in a table.
 

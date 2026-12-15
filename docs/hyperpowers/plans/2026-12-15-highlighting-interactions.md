@@ -21,7 +21,7 @@
   - "≤x" and "<x" mean [0, x);
   - "≥x" and ">x" mean [x, ∞) for distances and [x, 180] for angles;
   - an angle band that ends at 180 includes 180.
-- The script uses only the standard library and the PyMOL API. PyMOL, chempy and numpy are imported lazily, inside adapter functions, so the module imports with no PyMOL present.
+- The script uses only the standard library and the PyMOL API. There are two guarded module-level imports and no others: `CmdException` (Task 1) and the `cmd.extend` registration (Task 6), each inside `try/except ImportError`. Every other PyMOL import happens lazily, inside adapter functions, so the module imports with no PyMOL present.
 - The script must run on Python 3.10, so it uses no 3.11+ syntax or stdlib (no `typing.Self`, no `ExceptionGroup`, no `tomllib`).
 - The Python package under `src/` does not change. Neither does the PyMOL plugin `src/pymol_hyperpowers/plugin.py` or the wire protocol.
 - Docstrings are reStructuredText. No emojis anywhere.
@@ -31,11 +31,12 @@
 - Class names, in table order:
   - `hbond`, `salt_bridge`, `halogen`, `pi_pi`, `cation_pi`, `metal` (the defaults);
   - then `aromatic_hbond`, `ch_pi`, `cf_carbonyl`, `chalcogen`, `amide_pi`, `sulfur_pi`, `anion_pi`, `n_pi_star`, `water_bridge`, `clash` (opt-in).
+- **Band-edge tests in every detector task.** Each detector task adds `test_<class>_criteria_table`, which asserts that `CRITERIA["<class>"]` equals a literal transcribed from the spec's table for that class. The task reviewer checks that literal against the spec. Each task also adds `test_<class>_band_edges`, parametrized over every band's low end for every criterion. It places the geometry so that the criterion sits exactly on that low end, with every other criterion at Good, and asserts that the detector returns that band's grade. It adds one case just past the outermost edge (no row), and covers the 180° inclusion and the short-distance overrides where the class has them. Rule-graded classes (`salt_bridge`, `metal`) test the edges of their rules the same way.
 - **Merge-expected files:** `skills/highlighting-interactions/scripts/pymol_interactions.py`, `tests/support/interactions.py`
 
 ## Review Focus
 
-- **A ligand whose formal charges are all 0** (a common mmCIF case). It must give no salt bridge and no cation–π, and no crash. Pinned in Task 3: `test_no_charges_no_salt_bridge`.
+- **A ligand whose formal charges are all 0** (a common mmCIF case). It must give no salt bridge and no cation–π, and no crash. Pinned in Task 3 (`test_no_charges_no_salt_bridge`) and Task 4 (`test_zero_charges_default_detectors`).
 - **A selection that contains its own hydrogens, called with `sel1` and `sel2` swapped.** The rows must be the same set with the sides swapped. Pinned in Task 6: `test_swapped_sides_give_mirrored_rows`.
 - **An H-bond donor with two acceptors in range (bifurcated).** Both rows must be reported, not just one. Pinned in Task 3: `test_bifurcated_donor_reports_both`.
 - **A fused ring system (indole, naphthalene) stacked over a benzene.** It must give one row per ring pair that passes, labeled `ring5` or `ring6`, and no row for the 9- or 10-atom envelope. Pinned in Task 2 (`test_indole_two_rings_no_envelope`) and Task 4 (`test_indole_stack_rows_per_ring`).
@@ -176,7 +177,7 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
   - `is_polar_h(s: Structure, a: Atom) -> bool`, `is_donor(s, a) -> bool`, `is_acceptor(s, a) -> bool` and `is_sp2_acceptor(s, a) -> bool`, with the definitions in the spec (Core, Perception).
   - `@dataclass class Ring` with `atoms: tuple[Atom, ...]`, `center: Vec` and `normal: Vec`, plus `label() -> str` such as `"B/PHE 82/ring6"`, taken from the first atom's residue and the ring size.
   - `aromatic_rings(s: Structure, side: int) -> list[Ring]`: 5- and 6-membered cycles only, planar within 0.15 Å. Every ring carbon needs a bond of order 2 or 4, unless no bond of order above 1 exists among that side's atoms.
-  - `@dataclass class ChargedGroup` with `atoms: tuple[Atom, ...]`, `sign: int` (+1 or −1), `center: Vec`, `heteroatoms: tuple[Atom, ...]` (the group's N and O), and `label() -> str`.
+  - `@dataclass class ChargedGroup` with `atoms: tuple[Atom, ...]`, `charge: int` (the net formal charge, nonzero; detectors use its sign), `center: Vec`, `heteroatoms: tuple[Atom, ...]` (the group's N and O), and `label() -> str`.
   - `charged_groups(s: Structure, side: int) -> list[ChargedGroup]`: the resonance-partner rule from the spec; two charged atoms that share a central atom form one group.
 
 - [ ] **Step 1: Write the failing tests.** They build molecules with `atom` and `bond` from `tests/support/interactions.py` using ideal coordinates. Use these names and assertions:
@@ -188,10 +189,10 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
   - `test_ring_without_bond_orders_found`: benzene with all bonds of order 1, and no multiple bonds in the molecule, still gives one ring.
   - `test_cyclohexadiene_like_ring_rejected`: a planar ring with one carbon that has no multiple bond, in a molecule that has multiple bonds elsewhere, gives no ring.
   - `test_amide_n_not_acceptor_hydroxyl_both`: an amide N with one H is not an acceptor and is a donor; a hydroxyl O is both.
-  - `test_carboxylate_group`: an acetate with charge −1 on one O gives one group with sign −1, the atoms {C, O1, O2}, and heteroatoms both O.
-  - `test_guanidinium_group`: an Arg-like group with +1 on NH2 gives one group of {CZ, NE, NH1, NH2} with sign +1.
+  - `test_carboxylate_group`: an acetate with charge −1 on one O gives one group with `charge == -1`, the atoms {C, O1, O2}, and heteroatoms both O.
+  - `test_guanidinium_group`: an Arg-like group with +1 on NH2 gives one group of {CZ, NE, NH1, NH2} with `charge == 1`.
   - `test_lysine_group`: an NZ with +1 gives the group {NZ}.
-  - `test_phosphate_group`: a phosphate with −1 on two O gives one group with sign −1 (the summed charge is clamped to the sign) containing P and its four O.
+  - `test_phosphate_group`: a phosphate with −1 on two O gives one group with `charge == -2` containing P and its four O.
   - `test_no_charges_no_groups`: a carboxylate with all charges 0 gives `[]`.
 
 - [ ] **Step 2: Run `uv run pytest tests/unit/test_interactions_perception.py -v`.** Expected: FAIL, because the names are not defined.
@@ -225,7 +226,7 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
     - `measures: dict[str, float]`;
     - `note: str`;
     - `end1: Endpoint`, `end2: Endpoint`.
-    - `side3: tuple[str, ...] = ()`, the labels of external participants (a water or metal).
+    - `side3: tuple[AtomKey, ...] = ()`, the keys of external participants (a water or metal). They are keys, not labels, so the adapter can draw to them; labels come from `Structure.get(key).label()`.
   - `CRITERIA: dict[str, dict[str, Bands]]`, with keys from the spec tables. This task fills `"hbond"` with the keys `"h_a"`, `"d_a"`, `"dha"`, `"hax"` and `"oop"`, and `"salt_bridge"`, graded by rule rather than by bands (see Step 3).
   - `detect_hbond(s: Structure, grid: Grid, heavy: bool = False) -> list[Interaction]`: one row per (polar H, acceptor) pair across sides 1 and 2. `end1` and `end2` are the H and the acceptor (or the donor heavy atom and the acceptor when `heavy`), in side order.
   - `detect_salt_bridge(s: Structure, grid: Grid) -> list[Interaction]`: one row per pair of oppositely charged groups. The ends are the closest heteroatom pair. The measures are `"min"` and `"cen"`.
@@ -323,6 +324,7 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
     - d 5.5 → `poor`;
     - angle 65 → no row;
     - d 3.2 → `poor` with note `"short"`.
+  - `test_zero_charges_default_detectors`: a Lys-like NZ over a benzene and an Arg-like group against a carboxylate, at Good geometry, with every formal charge 0. Every detector in `DETECTORS` runs without raising, and no row has kind `salt_bridge` or `cation_pi`.
 
 - [ ] **Step 2: Run the tests.** Expected: FAIL.
 
@@ -351,7 +353,7 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
 - Produces:
   - `METAL_TARGETS: dict[str, dict[str, float]]`: the spec's Harding Table 4 values, keyed by metal (upper case) and then by donor type, one of `"OH2"`, `"ASPGLU_O"`, `"CO"`, `"HIS_N"` and `"CYS_S"`. Ni has only `"HIS_N": 2.10`.
   - `donor_type(s: Structure, a: Atom) -> tuple[str, str]`: (type, note), using the spec's mapping, including the `OH2 target used` and `His N target used` notes.
-  - `detect_metal(s, grid) -> list[Interaction]`. Pairs are a metal and a donor on sides 1 and 2, or a side-3 metal with a donor on side 1 or 2. The measures are `"d"`, `"target"` and `"delta"`. The external metal's label goes in `side3`.
+  - `detect_metal(s, grid) -> list[Interaction]`. Pairs are a metal and a donor on sides 1 and 2, or a side-3 metal with a donor on side 1 or 2. Graded rows have the measures `"d"`, `"target"` and `"delta"`; an `ungraded` row has only `"d"`. An external metal's key goes in `side3`.
 
 - [ ] **Step 1: Write the failing tests.**
   - `test_zinc_his_grades`: Zn to a His ring N.
@@ -362,8 +364,8 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
     - d 1.80 (Δ −0.23) → `medium`;
     - d 1.70 → `poor`.
   - `test_sodium_wider_bins`: Na to a water O. d 2.61 (Δ 0.20) → `good`, and d 2.85 (Δ 0.44) → `medium`.
-  - `test_magnesium_nitrogen_ungraded`: Mg to an N at 2.2 → grade `ungraded`. With N at 3.1 → no row.
-  - `test_external_metal_pairs_with_both_sides`: a side-3 Zn with one side-1 donor and one side-2 donor → two rows, each with the Zn label in `side3`.
+  - `test_magnesium_nitrogen_ungraded`: Mg to an N at 2.2 → grade `ungraded` and `measures == {"d": approx(2.2)}`. With N at 3.1 → no row.
+  - `test_external_metal_pairs_with_both_sides`: a side-3 Zn with one side-1 donor and one side-2 donor → two rows, each with the Zn's key in `side3`.
   - `test_hydroxyl_uses_oh2_target_with_note`: the note contains `"OH2 target used"`.
   - `test_bidentate_note`: both O of one carboxylate within the Poor limit → each row's note contains `"bidentate"`.
 
@@ -388,10 +390,11 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
 **Interfaces:**
 - Consumes: `DETECTORS`, `Interaction`, `Centroid`, `Structure` and `Atom`.
 - Produces:
-  - `DEFAULT_CLASSES: tuple[str, ...]` and `ALL_CLASSES: tuple[str, ...]`, in the Global Constraints order.
+  - `CLASS_ORDER: tuple[str, ...]`: all 16 names in the Global Constraints order. `DEFAULT_CLASSES: tuple[str, ...]`: the six defaults.
+  - `valid_classes() -> list[str]`: the names in `CLASS_ORDER` that have a `DETECTORS` entry. After Stage 1 that is the six defaults; Tasks 8–10 extend it by registering their detectors. No opt-in name is accepted before its detector exists.
   - `CH_CLASSES = frozenset({"aromatic_hbond", "ch_pi"})`
   - `COLORS: dict[str, Vec]`: the RGB values on a 0–255 scale from the spec's class table. Keys are class names, except that `clash` is replaced by `"clash_bad"` and `"clash_ugly"`.
-  - `parse_classes(text: str) -> list[str]`: split on `+`, then expand `default` and `all`, deduplicate keeping order, and raise `CmdException` listing the valid names on an unknown one.
+  - `parse_classes(text: str) -> list[str]`: split on `+`, then expand `default` (to `DEFAULT_CLASSES`) and `all` (to `valid_classes()`), deduplicate keeping `CLASS_ORDER` order, and raise `CmdException` listing `valid_classes()` on any name not in it.
   - `parse_flag(value: object, name: str) -> bool`: accepts 0, 1, "0" and "1"; anything else raises `CmdException(f"{name} must be 0 or 1")`.
   - `validate(cmd: Any, sel1: str, sel2: str) -> None`. It raises `CmdException` with one of these messages:
     - `"sel1 matched no atoms"`;
@@ -400,12 +403,12 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
     - `"no polar hydrogens; add them as in the using-pymol skill"`.
 
     It needs only `cmd.count_atoms(sel)`.
-  - `read_structure(cmd: Any, sel1: str, sel2: str, classes: Sequence[str], state: int) -> Structure`: builds the external selection (waters for `water_bridge`, metals for `metal`) and assigns sides as in the spec's adapter step 4.
+  - `read_structure(cmd: Any, sel1: str, sel2: str, classes: Sequence[str], state: int) -> Structure`: `interactions` passes `cmd.get_state()`, PyMOL's current state, and `read_structure` passes it to `cmd.get_model`. It builds the external selection (waters for `water_bridge`, metals for `metal`) and assigns sides as in the spec's adapter step 4.
   - `ensure_ch_hydrogens(cmd: Any, sel1: str, sel2: str) -> bool`: returns whether hydrogens were added.
   - `draw(cmd: Any, name: str, rows: Sequence[Interaction], s: Structure) -> dict[int, str | None]`: maps each row's position to its object name, or `None` for `ungraded`.
   - `apply_backbone_overrides(cmd: Any, rows: Sequence[Interaction], drawn: Mapping[int, str | None], s: Structure) -> list[str]`: returns the atom labels it changed.
-  - `format_table(rows: Sequence[Interaction], drawn: Mapping[int, str | None], extras: Sequence[str]) -> str`
-  - `to_dict(row: Interaction, obj: str | None) -> dict[str, Any]`: the keys are `class`, `grade`, `atoms1`, `atoms2`, `via`, `measures`, `note`, `drawn` and `object`. `via` is `list(row.side3)`, the external water or metal labels; it is always present and is an empty list when there are none.
+  - `format_table(rows: Sequence[Interaction], drawn: Mapping[int, str | None], extras: Sequence[str], s: Structure) -> str`: the structure supplies the labels of `side3` keys.
+  - `to_dict(row: Interaction, obj: str | None, s: Structure) -> dict[str, Any]`: the keys are `class`, `grade`, `atoms1`, `atoms2`, `via`, `measures`, `note`, `drawn` and `object`. `via` is the labels of `row.side3`, the external water or metal atoms; it is always present and is an empty list when there are none.
   - `interactions(sel1: str, sel2: str, classes: str = "default", name: str = "interactions", heavy: object = 0, quiet: object = 0) -> list[dict[str, Any]]`
   - At module end: `cmd.extend("interactions", interactions)`, inside `try: from pymol import cmd` so that importing without PyMOL does nothing.
 
@@ -414,16 +417,23 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
 - [ ] **Step 1: Write the failing unit tests.** They use a small stub `cmd` defined in the test module, which records calls and answers `count_atoms` from a dict.
   - `test_parse_classes`:
     - `"default"` → the six defaults in order;
-    - `"default+water_bridge"` → seven;
     - `"hbond+hbond"` → `["hbond"]`;
-    - `"all"` → all 16;
+    - `"all"` → `valid_classes()`, and every name in it has a `DETECTORS` entry;
+    - a name in `CLASS_ORDER` that has no detector registered (simulate one by removing a `DETECTORS` entry with `monkeypatch.delitem`) raises `CmdException`;
     - `"hbnd"` raises `CmdException` whose message contains `"hbond"`.
   - `test_parse_flag`: `"0"` → False, `"1"` → True, `1` → True; `"2"` and `"yes"` raise.
   - `test_validate_errors`: each of the four messages, from stub counts.
-  - `test_selection_text_is_parenthesized`: `validate(stub, "resn MK1 or resn HOH", "chain A and not hetatm")` → every selection string passed to `count_atoms` contains `"(resn MK1 or resn HOH)"`.
-  - `test_format_table_sorts_and_counts`: rows given out of order come back as hbond good, hbond poor, salt_bridge medium. A per-class counts line such as `hbond: good 1, medium 0, poor 1` is printed. Drawn is shown as `yes` or `poor`.
+  - `test_selection_text_is_parenthesized`: with `sel1 = "resn MK1 or resn HOH"` and `sel2 = "chain A and not hetatm"`, `validate` records:
+    - a query exactly `"(resn MK1 or resn HOH)"`;
+    - a query exactly `"(chain A and not hetatm)"`;
+    - an overlap query that contains both parenthesized strings;
+    - in every recorded query, each occurrence of either raw selection text immediately preceded by `"("`.
+
+    The same occurrence check applies to the selection strings `read_structure` passes to the stub's `get_model` and `count_atoms`.
+  - `test_read_structure_uses_current_state`: a stub whose `get_state()` returns 2 → `get_model` is called with state 2. A second variant goes through `interactions`, with the stub's `get_state` returning 3 → `get_model` receives 3.
+  - `test_format_table_sorts_and_counts`: rows given out of order come back as hbond good (H···A 1.8), hbond good (H···A 2.0), hbond poor, salt_bridge medium. The two good rows are given in reverse distance order, so the first-distance tie-breaker is tested. A per-class counts line such as `hbond: good 1, medium 0, poor 1` is printed. Drawn is shown as `yes` or `poor`.
   - `test_to_dict_keys`: exactly the documented keys. An `ungraded` row has `drawn` False and `object` None.
-  - `test_swapped_sides_give_mirrored_rows`: running all default detectors on a structure, then on the same structure with sides 1 and 2 swapped, gives the same multiset of `(kind, grade, sorted measures)`.
+  - `test_swapped_sides_give_mirrored_rows`: run all default detectors on a structure that has one row of each default class, then on the same structure with sides 1 and 2 swapped. Normalise each row to `(kind, grade, atoms1, atoms2, end1, end2, side3, rounded measures)`. Each swapped row equals an original row with `atoms1`/`atoms2` exchanged and `end1`/`end2` exchanged, and the counts match one to one.
 
 - [ ] **Step 2: Run the tests.** Expected: FAIL.
 
@@ -501,6 +511,7 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
   - `test_heavy_flag_typed`: on `hbond_pair.pdb`, `cmd.do("interactions lig, site, heavy=0")` draws from the H. `cmd.do("interactions lig, site, heavy=1")` draws from the donor N. Check each with `cmd.get_raw_distances("interactions_hbond")`, which returns the endpoint atoms as `(object, index)` pairs: the donor-side endpoint is an atom with `elem H` for `heavy=0` and `elem N` for `heavy=1`.
   - `test_labels_hidden_and_centroids_hidden`: on `stack.pdb`, `interactions_centroids` exists and has no visible representation, and the labels of `interactions_pi_pi` are hidden.
   - `test_external_zinc_and_ungraded_magnesium`: on `zinc_site.pdb` with `lig` against the His chain, the Zn is in neither selection. The rows are a `metal` row to the His N and one to the carboxylate O, both with the Zn label in `via`, plus an `ungraded` Mg row with `drawn` false and `object` None.
+  - `test_current_state_used`: on `hbond_pair.pdb`, `cmd.create("pair", "all", 1, 2)` makes state 2, then `cmd.translate([10, 0, 0], "pair and chain L", state=2)`. With `cmd.frame(1)`, `interactions` gives an `hbond` row; with `cmd.frame(2)` it gives none.
   - `test_unknown_class_error_reported`: `cmd.do("interactions lig, site, classes=hbnd")` prints an error naming the valid classes, and no `interactions` group is created.
 
 - [ ] **Step 5: Run `uv run pytest -m live tests/live/test_live_interactions.py -v`.** Expected: these tests fail before Steps 3–4 are complete and pass once they are. A failure that points to a script bug goes back to the task that owns the code, as a fix with its own unit test.
@@ -592,11 +603,12 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
 **Interfaces:**
 - Consumes: `is_donor`, `is_acceptor`, `Structure.bonded`, `detect_hbond`, `detect_salt_bridge`, `Interaction` and `DETECTORS`.
 - Produces:
-  - `detect_water_bridge(s, grid, heavy: bool = False) -> list[Interaction]`: one row per (side-1 atom, water, side-2 atom). The measures are `"leg1"` and `"leg2"`, plus `"theta1"` and `"theta2"` when the leg's atom is a donor with H. `end1` and `end2` are the two leg ends on sides 1 and 2. The water label goes in `side3`, and the adapter draws two dashes, each from the leg end to the water O.
+  - `detect_water_bridge(s, grid, heavy: bool = False) -> list[Interaction]`: one row per (side-1 atom, water, side-2 atom). The measures are `"leg1"` and `"leg2"`, plus `"theta1"` and `"theta2"` when the leg's atom is a donor with H. For such a donor the leg uses the bonded hydrogen with the largest D–H···Ow angle, both for θ and as the drawn end. `end1` and `end2` are the two leg ends on sides 1 and 2. The water's key goes in `side3`, and the adapter draws two dashes, each from the leg end to the water O.
   - `detect_clash(s, grid) -> list[Interaction]`: grades `ugly` (ratio < 0.75) and `bad` (ratio < 0.89) under the boundary rule. The measures are `"d"` and `"ratio"`. Pairs within three bonds are excluded, and so are pairs that appear in `detect_hbond` or `detect_salt_bridge` results.
 
 - [ ] **Step 1: Write the failing tests.**
   - `test_water_bridge_grades`: legs 2.8 and 2.9 → good; 2.8 and 3.1 → medium; 2.8 and 3.6 → poor; one leg at 4.2 → no row; a donor leg with D–H···Ow 95 → no row.
+  - `test_water_bridge_picks_best_hydrogen`: a Lys-like NZ with three H, one of which points at the water (D–H···Ow 170) while the other two are at 60–70° → one row with `theta` ≈ 170, and its drawn end is that hydrogen's key.
   - `test_water_bridge_needs_side3_water`: the same geometry with the water on side 1 → no water-bridge row.
   - `test_clash_grades`: ratio 0.70 → `ugly`; 0.80 → `bad`; 0.95 → no row.
   - `test_clash_excludes_hbond_and_bonded`: an H-bonded pair at a ratio of 0.8 → no clash row. A covalently bonded cross-side pair (a covalent ligand) and its 1-3 and 1-4 partners → no clash rows.
@@ -628,8 +640,9 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
 
 - [ ] **Step 2: Write the failing live tests.**
   - `test_water_bridge_class_and_object`: `interactions lig, site, classes=default+water_bridge` → one `water_bridge` row with the water label in `via`, and the object `interactions_water_bridge` exists. Without `water_bridge` in `classes`, that object is absent.
-  - `test_clash_objects_and_colors`: `classes=clash` → `interactions_clash_bad` and `interactions_clash_ugly` both exist and are enabled. Their `dash_color` settings are `hp_clash_bad` and `hp_clash_ugly`, whose RGB values are (255, 136, 0) and (255, 0, 0), read with `cmd.get_color_tuple`.
+  - `test_clash_objects_and_colors`: `classes=clash` → `interactions_clash_bad` and `interactions_clash_ugly` both exist and are enabled. Their `dash_color` settings are `hp_clash_bad` and `hp_clash_ugly`, whose colours read with `cmd.get_color_tuple` (0.0–1.0 scale) equal approx `(1.0, 136 / 255, 0.0)` and `(1.0, 0.0, 0.0)`.
   - `test_ch_pi_adds_hidden_hydrogens`: `classes=ch_pi` → one `ch_pi` row. The ligand carbon now has hydrogens: `count_atoms("hydro and nbr. (lig and elem C)") > 0`. Those hydrogens have no visible representation.
+  - `test_all_classes_registered`: inside PyMOL, `parse_classes("all")` returns all 16 names in `CLASS_ORDER`, and `interactions lig, site, classes=all` on `hbond_pair.pdb` completes without error.
   - `test_n_pi_star_backbone_c_override`: `classes=n_pi_star` → `cartoon_side_chain_helper` is 0 on the backbone C and its CA, and 1 on that residue's N.
 
 - [ ] **Step 3: Run `uv run pytest -m live tests/live/test_live_interactions.py -v`.** Expected: PASS. A script bug goes back to its owning task.
