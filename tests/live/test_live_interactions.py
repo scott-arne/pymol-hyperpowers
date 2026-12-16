@@ -281,6 +281,36 @@ def test_3ptb_salt_bridge(ptb_rows):
     assert [r for r in ptb_rows if r["class"] == "salt_bridge" and r["grade"] in GOOD_OR_MEDIUM]
 
 
+def test_3ptb_amidinium_without_hydrogens(tmp_path):
+    # PyMOL gives benzamidine C-N1 and C-N2 order 4. The per-atom count made N2 a rotatable donor and
+    # acceptor, which drew an "either may donate" row to Ser190 and graded the Asp189 contact Poor.
+    body = f"""
+cmd.load({str(DATA / "3ptb_site.cif")!r}, "site_entry")
+cmd.remove("hydro")
+cmd.alter("polymer.protein and ((resn ASP and name OD2) or (resn GLU and name OE2))", "formal_charge=-1")
+cmd.alter("polymer.protein and ((resn LYS and name NZ) or (resn ARG and name NH2))", "formal_charge=1")
+cmd.alter("resn BEN and name N1", "formal_charge=1")
+cmd.select("lig", "resn BEN")
+cmd.select("site", "byres (polymer.protein within 5 of resn BEN)")
+emit(interactions("lig", "site", quiet=1))
+"""
+    rows = probe(tmp_path, body)
+
+    def on_n2(row):
+        return any("BEN" in a and a.endswith("/N2") for a in row["atoms1"] + row["atoms2"])
+
+    assert not [r for r in rows if on_n2(r) and "either may donate" in r["note"]]
+    asp = [
+        r
+        for r in rows
+        if r["class"] == "hbond"
+        and on_n2(r)
+        and any("ASP 189" in a and a.endswith("/OD2") for a in r["atoms1"] + r["atoms2"])
+    ]
+    assert asp
+    assert all(r["grade"] in GOOD_OR_MEDIUM for r in asp)
+
+
 # --- the hand-built adapter-contract structures -------------------------------------------------
 
 

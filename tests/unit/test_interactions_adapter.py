@@ -366,7 +366,10 @@ def test_format_table_names_side3_and_empty():
     text = m.format_table([row], {0: None}, [], _structure())
     assert "ZN" in text
     assert "ungraded" in text
-    assert "no" in text.splitlines()[-1] or "no" in text
+    line = next(ln for ln in text.splitlines() if ln.startswith("metal "))
+    cells = [c.strip() for c in line.split("  ") if c.strip()]
+    # The drawn column sits before the note, which here is the "via" label of the external atom.
+    assert cells[-2:] == ["no", "via A/LIG 1/ZN"]
     assert "no interactions" in m.format_table([], {}, [], _structure()).lower()
 
 
@@ -863,7 +866,21 @@ def test_footer_counts():
     drawn = {0: "t_hbond", 1: "t_hbond", 2: "t_hbond"}
     text = m.format_table(rows, drawn, ["Backbone overrides: none"], _structure())
     assert "hydrogens: auto; 2 rows graded from heavy atoms; 1 rows with a virtual H" in text
-    assert text.splitlines()[-1] == "Backbone overrides: none"
+    lines = text.splitlines()
+    assert lines[-1].startswith("hydrogens: auto")
+    assert lines[-2] == "Backbone overrides: none"
+
+
+def test_format_table_notes_pymol_radii_with_clash_rows():
+    m = load_script()
+    clash = m.Interaction("clash", "bad", ("a",), ("b",), {"d": 2.0, "ratio": 0.6}, "", ("m", 1), ("m", 2))
+    other = m.Interaction("hbond", "good", ("a",), ("b",), {"d_a": 2.8}, "", ("m", 1), ("m", 2))
+    note = "clash ratios use PyMOL's vdW radii"
+    with_clash = m.format_table([clash], {0: "t_clash"}, ["Backbone overrides: none"], _structure()).splitlines()
+    assert any(ln.startswith(note) for ln in with_clash)
+    # The note follows the class counts and precedes the overrides.
+    assert with_clash.index("Backbone overrides: none") > next(i for i, ln in enumerate(with_clash) if note in ln)
+    assert note not in m.format_table([other], {0: "t_hbond"}, [], _structure())
 
 
 def test_format_table_heavy_angles_print_as_integers():

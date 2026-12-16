@@ -44,6 +44,7 @@ def atom(
     charge: int = 0,
     water: bool = False,
     protein: bool = False,
+    alt: str = "",
 ) -> Atom:
     """Build an Atom in object ``m`` with PyMOL index ``key``."""
     module = load_script()
@@ -60,6 +61,7 @@ def atom(
         side=side,
         is_water=water,
         is_protein=protein,
+        alt=alt,
     )
 
 

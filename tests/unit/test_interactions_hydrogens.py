@@ -44,7 +44,7 @@ def _ring(elems, orders, charges=None, *, radius=None, resn="LIG", side=1, first
         for i, e in enumerate(elems)
     ]
     for i, order in enumerate(orders):
-        bond(atoms, first + i, first + (i + 1) % n, order)
+        bond(atoms, i, (i + 1) % n, order)
     return atoms
 
 
@@ -87,6 +87,64 @@ def test_arg_counts_both_kekule(charged):
     m = load_script()
     s = m.Structure(atoms)
     assert [m.hydrogen_count(s, atoms[i]) for i in (2, 3, 1)] == [2, 2, 1]
+
+
+def _group_counts(elem, orders, charges, *, central="C", resn="LIG"):
+    """Count the two terminals of a group ``R-X(-T1)(-T2)``: central atom 0, terminals 1 and 2, R at 3."""
+    atoms = _mol(
+        [central, elem, elem, "C"],
+        [(0, 1, orders[0]), (0, 2, orders[1]), (0, 3, 1)],
+        charges,
+        resn=resn,
+    )
+    m = load_script()
+    s = m.Structure(atoms)
+    return s, atoms, [m.hydrogen_count(s, atoms[i]) for i in (1, 2)]
+
+
+@pytest.mark.parametrize(
+    ("orders", "charges"),
+    [
+        pytest.param((1, 2), {1: -1}, id="charge-on-single-bonded-o"),
+        pytest.param((1, 2), {2: -1}, id="charge-on-double-bonded-o"),
+        pytest.param((4, 4), {1: -1}, id="two-order-4-bonds"),
+    ],
+)
+def test_carboxylate_oxygens_count_zero(orders, charges):
+    _s, _atoms, counts = _group_counts("O", orders, charges)
+    assert counts == [0, 0]
+
+
+@pytest.mark.parametrize(
+    ("orders", "charges"),
+    [
+        pytest.param((1, 2), {2: 1}, id="charge-on-double-bonded-n"),
+        pytest.param((1, 2), {1: 1}, id="charge-on-single-bonded-n"),
+        pytest.param((4, 4), {1: 1}, id="two-order-4-bonds"),
+    ],
+)
+def test_amidinium_nitrogens_count_two_and_do_not_accept(orders, charges):
+    m = load_script()
+    s, atoms, counts = _group_counts("N", orders, charges)
+    assert counts == [2, 2]
+    assert not m.is_acceptor(s, atoms[1])
+    assert not m.is_acceptor(s, atoms[2])
+
+
+def test_neutral_carboxylic_acid_keeps_its_hydroxyl():
+    _s, _atoms, counts = _group_counts("O", (1, 2), {})
+    assert counts == [1, 0]
+
+
+def test_carboxylate_with_placed_hydrogen_keeps_placed_counts():
+    atoms = _mol(
+        ["C", "O", "O", "C", "H"],
+        [(0, 1, 1), (0, 2, 2), (0, 3, 1), (1, 4, 1)],
+        {2: -1},
+    )
+    m = load_script()
+    s = m.Structure(atoms)
+    assert [m.hydrogen_count(s, atoms[i]) for i in (1, 2)] == [1, 0]
 
 
 def _indole(bond_order):
@@ -600,6 +658,51 @@ def test_two_hydroxyls_swap_symmetric():
     assert (first.end1, first.end2) == (second.end2, second.end1)
 
 
+_IMIDAZOLE_ORDERS = (1, 2, 1, 2, 1)  # N, C, N, C, C with ring N at index 0 and 2: neutral, tautomer unknown.
+
+
+def _facing_n3(ring_side, other_side, *, other_ring):
+    """Return a neutral imidazole and a partner 2.8 A out along the bisector of its N at index 2.
+
+    The partner is a hydroxyl, or a second imidazole turned to face the first with its own
+    index-2 N when ``other_ring`` is true.
+    """
+    ring = _ring(["N", "C", "N", "C", "C"], _IMIDAZOLE_ORDERS, side=ring_side, resn="HIS")
+    nx, ny, _z = ring[2].coord
+    norm = math.hypot(nx, ny)
+    ux, uy = nx / norm, ny / norm
+    target = (nx + 2.8 * ux, ny + 2.8 * uy, 0.0)
+    if other_ring:
+        partner = _ring(["N", "C", "N", "C", "C"], _IMIDAZOLE_ORDERS, side=other_side, resn="HIS", first=10)
+        shift = (2 * nx + 2.8 * ux, 2 * ny + 2.8 * uy)
+        for a in partner:
+            a.resi = "2"
+            a.coord = (shift[0] - a.coord[0], shift[1] - a.coord[1], 0.0)
+        return ring + partner
+    back = math.degrees(math.atan2(-uy, -ux)) + 109.5
+    atoms = [
+        atom(10, "O", target, side=other_side, name="OH", resn="OHL", resi="2"),
+        atom(11, "C", _plus(target, _polar(0, back, 1.43)), side=other_side, name="CX", resn="OHL", resi="2"),
+    ]
+    bond(atoms, 0, 1)
+    return ring + atoms
+
+
+def _rows(atoms):
+    m = load_script()
+    s = m.Structure(atoms)
+    return m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+
+
+@pytest.mark.parametrize("swap", [False, True], ids=["ring-side-1", "ring-side-2"])
+def test_hydroxyl_and_neutral_imidazole_give_one_row(swap):
+    atoms = _facing_n3(2 if swap else 1, 1 if swap else 2, other_ring=False)
+    ring_n = atoms[2]
+    pair = [r for r in _rows(atoms) if {r.end1, r.end2} == {ring_n.key, ("m", 10)}]
+    assert len(pair) == 1
+    assert "either may donate" in pair[0].note
+
+
 def _misplaced_hydroxyl():
     """Return a hydroxyl whose placed H is at H...A 1.98 and H...A-X 89 degrees, as in 1HSG's MK1."""
     h = (1.98, 0.0, 0.0)
@@ -898,3 +1001,21 @@ def test_placed_h_on_order_less_ring_carbon_wins():
     # C0 has two placed H, so the placed count wins; C1 has none and takes the ring rule.
     assert m.hydrogen_count(s, atoms[0]) == 2
     assert m.hydrogen_count(s, atoms[1]) == 1
+
+
+def test_two_neutral_imidazoles_across_sides_give_one_row():
+    atoms = _facing_n3(1, 2, other_ring=True)
+    pair = [r for r in _rows(atoms) if {r.end1, r.end2} == {("m", 2), ("m", 12)}]
+    assert len(pair) == 1
+    assert "either may donate" in pair[0].note
+    assert "virtual H" in pair[0].note
+
+
+def test_imidazole_pair_swapping_sides_mirrors_the_single_row():
+    first = _facing_n3(1, 2, other_ring=True)
+    swapped = _facing_n3(2, 1, other_ring=True)
+    (a,) = [r for r in _rows(first) if {r.end1, r.end2} == {("m", 2), ("m", 12)}]
+    (b,) = [r for r in _rows(swapped) if {r.end1, r.end2} == {("m", 2), ("m", 12)}]
+    assert a.grade == b.grade
+    assert a.measures == pytest.approx(b.measures)
+    assert (a.end1, a.end2) == (b.end2, b.end1)

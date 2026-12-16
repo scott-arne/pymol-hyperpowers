@@ -149,10 +149,12 @@ class Atom:
     is_protein: bool = False
     neighbors: list[tuple[AtomKey, int]] = field(default_factory=list)
     segi: str = ""
+    alt: str = ""
 
     def label(self) -> str:
-        """Return ``chain/resn resi/name``, for example ``B/ASP 29/N``."""
-        return f"{self.chain}/{self.resn} {self.resi}/{self.name}"
+        """Return ``chain/resn resi/name``, for example ``B/ASP 29/N``, with `` (alt A)`` for an alternate location."""
+        suffix = f" (alt {self.alt})" if self.alt else ""
+        return f"{self.chain}/{self.resn} {self.resi}/{self.name}{suffix}"
 
 
 class Structure:
@@ -319,8 +321,38 @@ def _bond_order_sum(s: Structure, a: Atom) -> float:
     return sum(_AROMATIC_BOND_VALENCE if o == _AROMATIC_BOND else o for k, o in a.neighbors if k in covalent)
 
 
+def _resonance_group_count(s: Structure, a: Atom) -> int | None:
+    """Return the group-level hydrogen count of a terminal N or O in a charged resonance group, else ``None``.
+
+    The per-atom count reads a formal charge from one atom only, so it depends on which atom
+    of a carboxylate or amidinium carries the charge and on whether the file gives Kekule or
+    aromatic (order 4) bonds. The group shares its hydrogens evenly instead. A neutral group
+    with only orders 1 and 2 returns ``None`` and keeps the per-atom count, so an acid O-H stays.
+    """
+    elem = a.elem.upper()
+    if elem not in ("N", "O"):
+        return None
+    heavy = _covalent_heavy(s, a)
+    if len(heavy) != 1:
+        return None
+    central = heavy[0]
+    terminals = [t for t in _covalent_heavy(s, central) if t.elem.upper() == elem and len(_covalent_heavy(s, t)) == 1]
+    if len(terminals) < _RING_DEGREE:
+        return None
+    charge = central.formal_charge + sum(t.formal_charge for t in terminals)
+    aromatic = any(o == _AROMATIC_BOND for t in terminals for _k, o in t.neighbors)
+    if charge == 0 and not aromatic:
+        return None
+    valence = len(terminals) * _VALENCE[elem] + charge
+    bonds = sum(_bond_order_sum(s, t) for t in terminals)
+    return max(0, math.floor((valence - bonds) / len(terminals)))
+
+
 def _implicit_count(s: Structure, a: Atom) -> int:
     """Return the hydrogens that fill the valence of ``a`` after its heavy bonds, adjusted by its charge."""
+    group = _resonance_group_count(s, a)
+    if group is not None:
+        return group
     elem = a.elem.upper()
     target = _VALENCE[elem] + (0 if elem == "C" else a.formal_charge)
     return max(0, math.floor(target - _bond_order_sum(s, a)))
@@ -1228,7 +1260,7 @@ def _hbond_row(  # noqa: PLR0917  # one row from its already computed parts
 
 
 def _merge_directions(candidates: list[tuple[Interaction, AtomKey]]) -> Interaction:
-    """Keep the better direction of one rotatable pair; on a tie, the one whose donor has the lower key.
+    """Keep the better direction of one heavy-atom-drawn pair; on a tie, the one whose donor has the lower key.
 
     The key is independent of which selection is side 1, so swapping the selections keeps the same donor.
     """
@@ -1251,7 +1283,9 @@ def detect_hbond(s: Structure, grid: Grid, heavy: bool = False) -> list[Interact
     draw_heavy = heavy or s.hydrogen_mode == "heavy"
     donors = sorted((a for a in s.atoms if a.side in (1, 2) and is_donor(s, a)), key=lambda a: (a.side, a.key))
     rows: list[Interaction] = []
-    rotatable: dict[frozenset[AtomKey], list[tuple[Interaction, AtomKey]]] = {}
+    # Virtual and rotatable donors are drawn from the heavy atom, so both directions of a pair
+    # would be the same dash; they are merged into one row per pair.
+    heavy_drawn: dict[frozenset[AtomKey], list[tuple[Interaction, AtomKey]]] = {}
     for donor in donors:
         kind = donor_kind(s, donor)
         radius = _HBOND_HEAVY_SEARCH_RADIUS if kind == "rotatable" else _HBOND_DONOR_SEARCH_RADIUS
@@ -1275,14 +1309,15 @@ def detect_hbond(s: Structure, grid: Grid, heavy: bool = False) -> list[Interact
                     (g for g in options if g is not None), key=lambda g: _INTERACTION_GRADES.index(g[0]), default=None
                 )
                 if best is not None:
-                    rows.append(_hbond_row(donor, acc, (donor.label(),), donor.key, best, ["virtual H", *perception]))
+                    row = _hbond_row(donor, acc, (donor.label(),), donor.key, best, ["virtual H", *perception])
+                    heavy_drawn.setdefault(frozenset((donor.key, acc.key)), []).append((row, donor.key))
             else:
                 graded = _hbond_from_heavy(s, donor, acc, charge_assisted=assisted)
                 if graded is not None:
                     notes = ["graded from heavy atoms", *perception]
                     row = _hbond_row(donor, acc, (donor.label(),), donor.key, graded, notes)
-                    rotatable.setdefault(frozenset((donor.key, acc.key)), []).append((row, donor.key))
-    rows.extend(_merge_directions(found) for found in rotatable.values())
+                    heavy_drawn.setdefault(frozenset((donor.key, acc.key)), []).append((row, donor.key))
+    rows.extend(_merge_directions(found) for found in heavy_drawn.values())
     return rows
 
 
@@ -2278,6 +2313,9 @@ def detect_clash(s: Structure, grid: Grid) -> list[Interaction]:
             grade = grade_value(CRITERIA["clash"]["ratio"], ratio)
             if grade is None or b.key in nearby:
                 continue
+            # Conformers with different alternate locations do not coexist, so they cannot clash.
+            if a.alt and b.alt and a.alt != b.alt:
+                continue
             if contacts is None:
                 contacts = _contact_pairs(s, grid)
             if frozenset((a.key, b.key)) in contacts:
@@ -2588,6 +2626,7 @@ def read_structure(  # noqa: PLR0917  # the adapter passes its arguments in this
                 resi=str(a.resi),
                 chain=a.chain,
                 segi=getattr(a, "segi", ""),
+                alt=getattr(a, "alt", "") or "",
                 coord=(float(a.coord[0]), float(a.coord[1]), float(a.coord[2])),
                 formal_charge=int(a.formal_charge),
                 vdw=float(a.vdw),
@@ -2809,7 +2848,7 @@ def format_table(
 
     :param rows: The detector rows.
     :param drawn: The object name of each row by position, from :func:`draw`.
-    :param extras: Lines to print last, such as the backbone overrides applied.
+    :param extras: Lines printed before the hydrogens line, such as the backbone overrides applied.
     :param s: The structure, which labels the external atoms in ``side3``.
     """
     order = sorted(range(len(rows)), key=lambda i: _sort_key(rows[i]))
@@ -2846,12 +2885,14 @@ def format_table(
                 lines.append(f"{kind}: {counts}")
     else:
         lines.append("No interactions found.")
+    if any(r.kind == "clash" for r in rows):
+        lines.append("clash ratios use PyMOL's vdW radii, not Maestro's")
+    lines.extend(extras)
     heavy_rows = sum("graded from heavy atoms" in r.note for r in rows)
     virtual_rows = sum("virtual H" in r.note for r in rows)
     lines.append(
         f"hydrogens: {s.hydrogen_mode}; {heavy_rows} rows graded from heavy atoms; {virtual_rows} rows with a virtual H"
     )
-    lines.extend(extras)
     return "\n".join(lines)
 
 

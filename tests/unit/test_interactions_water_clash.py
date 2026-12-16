@@ -327,6 +327,30 @@ def test_clash_excludes_hbond_and_bonded():
     assert m.detect_clash(s, grid) == []
 
 
+def _close_pair(alt1, alt2):
+    a = atom(1, "C", (0.0, 0.0, 0.0), side=1, name="CA", resn="MET", resi="70", alt=alt1)
+    b = atom(2, "C", (2.4, 0.0, 0.0), side=2, name="CB", resn="LIG", resi="1", alt=alt2)
+    return [a, b]
+
+
+@pytest.mark.parametrize(
+    ("alt1", "alt2", "rows"),
+    [("A", "B", 0), ("A", "A", 1), ("A", "", 1), ("", "", 1)],
+    ids=["different", "same", "one-blank", "none"],
+)
+def test_clash_skips_different_alternate_locations(alt1, alt2, rows):
+    m = load_script()
+    s = m.Structure(_close_pair(alt1, alt2))
+    assert len(m.detect_clash(s, m.Grid(s.atoms))) == rows
+
+
+def test_label_names_the_alternate_location():
+    plain = atom(1, "S", (0.0, 0.0, 0.0), side=1, name="SD", resn="MET", resi="70", chain="B")
+    alternate = atom(2, "S", (0.0, 0.0, 0.0), side=1, name="SD", resn="MET", resi="70", chain="B", alt="A")
+    assert plain.label() == "B/MET 70/SD"
+    assert alternate.label() == "B/MET 70/SD (alt A)"
+
+
 def test_clash_excludes_within_three_bonds_only():
     m = load_script()
     coords = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 1, 1)]
