@@ -13,8 +13,9 @@ DEFAULTS = ("hbond", "salt_bridge", "halogen", "pi_pi", "cation_pi", "metal")
 class StubCmd:
     """Records every call, and answers the few queries the adapter makes from tables."""
 
-    def __init__(self, counts=None, model=None, index_sets=None, state=1, objects=None):
+    def __init__(self, counts=None, model=None, index_sets=None, state=1, objects=None, *, groups=None):
         self.objects = objects or {}
+        self.groups = groups or {}
         self.counts = counts or {}
         self.model = model
         self.index_sets = index_sets or {}
@@ -34,6 +35,11 @@ class StubCmd:
 
     def get_type(self, name):
         return self.objects[name]
+
+    def get_session(self, names, partial=0):
+        # Mirrors PyMOL: one entry per requested name, the group name as the last field.
+        self.queries.append(f"get_session:{names}")
+        return {"names": [[n, 0, 1, self.groups.get(n, "")] for n in names.split() if n in self.objects]}
 
     def get_state(self):
         return self.state
@@ -404,7 +410,13 @@ def test_draw_deletes_only_this_commands_objects():
             "interactions_centroids": "object:molecule",
             "interactions_old": "object:molecule",
             "interactions_mysurface": "object:surface",
-        }
+        },
+        groups={
+            "interactions_hbond": "interactions",
+            "interactions_hbond_poor": "interactions",
+            "interactions_clash_ugly": "interactions",
+            "interactions_centroids": "interactions",
+        },
     )
     m.draw(stub, "interactions", [], _structure())
     deleted = [c[1][0] for c in stub.calls if c[0] == "delete"]
@@ -417,6 +429,50 @@ def test_draw_deletes_only_this_commands_objects():
             "interactions_centroids",
         ]
     )
+
+
+def test_draw_rerun_replaces_members_then_draws():
+    m = load_script()
+    stub = StubCmd(
+        objects={"foo": "object:group", "foo_hbond": "object:distance", "foo_old": "object:molecule"},
+        groups={"foo_hbond": "foo"},
+    )
+    row = m.Interaction("hbond", "good", (), (), {}, "", ("m", 1), ("m", 2))
+    m.draw(stub, "foo", [row], _structure())
+    names = [c[0] for c in stub.calls]
+    assert [c[1][0] for c in stub.calls if c[0] == "delete"] == ["foo_hbond", "foo"]
+    assert names.index("distance") > max(i for i, n in enumerate(names) if n == "delete")
+
+
+@pytest.mark.parametrize(
+    ("objects", "groups"),
+    [
+        ({"foo_hbond": "object:distance"}, {}),
+        ({"foo": "object:group", "foo_hbond": "object:distance"}, {}),
+        ({"foo": "object:group", "foo_hbond": "object:distance"}, {"foo_hbond": "other"}),
+        ({"foo_centroids": "object:molecule"}, {"foo_centroids": "foo"}),
+    ],
+)
+def test_draw_refuses_unowned_child_without_mutation(objects, groups):
+    m = load_script()
+    stub = StubCmd(objects=objects, groups=groups)
+    with pytest.raises(m.CmdException, match="choose another name"):
+        m.draw(stub, "foo", [], _structure())
+    assert stub.calls == []
+
+
+@pytest.mark.parametrize("child", ["foo_hbond", "foo_clash_bad", "foo_centroids", "foo_ch_pi_poor"])
+def test_interactions_rejects_unowned_child_before_mutation(monkeypatch, child):
+    m = load_script()
+    stub = StubCmd(
+        {"(lig)": 3, "(site)": 4, "has:elem H": 2},
+        model=SimpleNamespace(atom=[], bond=[]),
+        objects={child: "object:distance"},
+    )
+    monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
+    with pytest.raises(m.CmdException, match=f"{child}.*choose another name"):
+        m.interactions("lig", "site", name="foo", classes="all", quiet="1")
+    assert stub.calls == []
 
 
 def test_draw_refuses_non_group_name():

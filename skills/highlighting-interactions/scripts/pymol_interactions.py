@@ -1179,19 +1179,51 @@ def validate(cmd: Any, sel1: str, sel2: str) -> None:  # noqa: ANN401  # PyMOL's
 _NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-def validate_name(cmd: Any, name: str) -> None:  # noqa: ANN401  # PyMOL's cmd module has no stubs
-    """Check that ``name`` is a safe object identifier and does not clash with a non-group object.
+def _reserved_names(name: str) -> list[str]:
+    """Every object name a run with ``name`` can create besides the group itself."""
+    names = [f"{name}_{cls}{suffix}" for cls in CLASS_ORDER if cls != "clash" for suffix in ("", "_poor")]
+    return [*names, f"{name}_clash_bad", f"{name}_clash_ugly", f"{name}_centroids"]
+
+
+def _group_of(cmd: Any, names: Sequence[str]) -> dict[str, str]:  # noqa: ANN401
+    """Map each existing object in ``names`` to its group name (``""`` when ungrouped).
+
+    ``get_session(..., partial=1)`` is used because it reports the group of any object type,
+    distance and pseudoatom objects included, and PyMOL has no lighter membership query.
+    The group is the last field of each entry. Selections have no string there and map to ``""``.
+    """
+    present = set(cmd.get_names("all"))
+    found = [n for n in names if n in present]
+    if not found:
+        return {}
+    entries = cmd.get_session(" ".join(found), partial=1)["names"]
+    return {e[0]: e[-1] if isinstance(e[-1], str) else "" for e in entries if e}
+
+
+def validate_name(cmd: Any, name: str) -> list[str]:  # noqa: ANN401  # PyMOL's cmd module has no stubs
+    """Check that ``name`` is safe and that a run would only replace objects it owns.
 
     The name is the root of everything a rerun deletes, so wildcards and selection operators
-    must never reach ``cmd.delete``.
+    must never reach ``cmd.delete``. An object is owned only when it is a member of the existing
+    ``name`` group; a same-named object outside that group is never deleted.
 
+    :returns: The existing member objects of the ``name`` group that a rerun replaces.
     :raises CmdException: When ``name`` is not letters, digits and underscores starting with a
-        non-digit, or when it names an existing object that is not a group.
+        non-digit, names an existing object that is not a group, or when an object the run would
+        create already exists outside the ``name`` group.
     """
     if not isinstance(name, str) or _NAME_PATTERN.fullmatch(name) is None:
         raise CmdException("name must be letters, digits and underscores, not starting with a digit")
-    if name in cmd.get_names("all") and cmd.get_type(name) != "object:group":
-        raise CmdException(f"name {name!r} is an existing object that is not a group")
+    is_group = False
+    if name in cmd.get_names("all"):
+        if cmd.get_type(name) != "object:group":
+            raise CmdException(f"name {name!r} is an existing object that is not a group")
+        is_group = True
+    groups = _group_of(cmd, _reserved_names(name))
+    for obj, group in groups.items():
+        if not is_group or group != name:
+            raise CmdException(f"object {obj!r} already exists and is not part of group {name!r}; choose another name")
+    return list(groups)
 
 
 def _index_set(cmd: Any, sel: str) -> set[AtomKey]:  # noqa: ANN401
@@ -1306,15 +1338,10 @@ def draw(cmd: Any, name: str, rows: Sequence[Interaction], s: Structure) -> dict
 
     :returns: The object name of each row by position, or ``None`` for a row that is not drawn.
     """
-    validate_name(cmd, name)
-    existing = set(cmd.get_names("all"))
-    # Exact names only: a wildcard would also remove unrelated objects such as ``<name>_old``.
-    made = [f"{name}_{cls}{suffix}" for cls in CLASS_ORDER for suffix in ("", "_poor")]
-    made += [f"{name}_clash_bad", f"{name}_clash_ugly", f"{name}_centroids"]
-    for stale in made:
-        if stale in existing:
-            cmd.delete(stale)
-    if name in existing:
+    owned = validate_name(cmd, name)
+    for stale in owned:
+        cmd.delete(stale)
+    if name in cmd.get_names("all"):
         cmd.delete(name)
     centroid_object = f"{name}_centroids"
     centroid_names: dict[tuple[str, Vec], str] = {}
