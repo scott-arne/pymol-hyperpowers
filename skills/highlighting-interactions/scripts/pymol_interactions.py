@@ -1266,7 +1266,8 @@ def read_structure(cmd: Any, sel1: str, sel2: str, classes: Sequence[str], state
         water = f"(solvent and elem O) within {_WATER_RADIUS} of"
         externals.append(f"(({water} {p1}) and ({water} {p2}))")
     if "metal" in classes:
-        externals.append(f"((metals) within {_METAL_RADIUS} of ({p1} or {p2}))")
+        metal = f"(metals) within {_METAL_RADIUS} of"
+        externals.append(f"(({metal} {p1}) and ({metal} {p2}))")
     if externals:
         external = " or ".join(externals)
         parts.append(external)

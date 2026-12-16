@@ -240,6 +240,13 @@ def test_read_structure_without_metal_class_skips_external_selection():
     assert not any("metals" in q for q in stub.queries)
 
 
+def test_read_structure_external_metal_needs_both_selections():
+    _m, stub, _s = _read()
+    metal = "(metals) within 3.5 of"
+    assert f"({metal} (lig)) and ({metal} (site))" in "\n".join(stub.queries)
+    assert not any(f"{metal} ((lig) or (site))" in q for q in stub.queries)
+
+
 def test_read_structure_uses_current_state():
     m = load_script()
     stub = StubCmd(model=SimpleNamespace(atom=[], bond=[]), state=2)
