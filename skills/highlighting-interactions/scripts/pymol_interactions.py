@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
 try:
     from pymol import CmdException
@@ -454,3 +454,253 @@ def charged_groups(s: Structure, side: int) -> list[ChargedGroup]:
             )
         )
     return result
+
+
+@dataclass
+class Centroid:
+    """A computed point, such as a ring centroid, used as one end of a drawn interaction."""
+
+    label: str
+    coord: Vec
+
+
+# ``Union`` rather than ``|``: a runtime alias of a subscripted tuple and a class needs 3.10 to be safe.
+Endpoint = Union[AtomKey, Centroid]  # noqa: UP007
+
+
+@dataclass
+class Interaction:
+    """One classified interaction between the two selections.
+
+    ``atoms1`` and ``atoms2`` label the side-1 and side-2 participants (a donor side
+    lists ``(donor, H)``). ``end1`` and ``end2`` are the side-1 and side-2 endpoints that
+    are drawn. ``side3`` holds the keys of external participants (a water or metal), as
+    keys so that the adapter can draw to them.
+    """
+
+    kind: str
+    grade: str
+    atoms1: tuple[str, ...]
+    atoms2: tuple[str, ...]
+    measures: dict[str, float]
+    note: str
+    end1: Endpoint
+    end2: Endpoint
+    side3: tuple[AtomKey, ...] = ()
+
+
+_INF = math.inf
+
+# Every band is a half-open interval [low, high); a band made of several intervals is
+# several tuples of the same grade. The salt bridge is graded by rule, not by bands.
+CRITERIA: dict[str, dict[str, Bands]] = {
+    "hbond": {
+        "h_a": (
+            ("poor", 0.0, 1.6),
+            ("medium", 1.6, 1.7),
+            ("good", 1.7, 2.1),
+            ("medium", 2.1, 2.5),
+            ("poor", 2.5, 2.8),
+        ),
+        "d_a": (
+            ("poor", 0.0, 2.5),
+            ("medium", 2.5, 2.6),
+            ("good", 2.6, 3.0),
+            ("medium", 3.0, 3.3),
+            ("poor", 3.3, 3.6),
+        ),
+        "dha": (("poor", 120.0, 130.0), ("medium", 130.0, 150.0), ("good", 150.0, 180.0)),
+        "hax": (("medium", 90.0, 110.0), ("good", 110.0, 150.0), ("medium", 150.0, 180.0)),
+        "oop": (("good", 0.0, 25.0), ("medium", 25.0, 40.0), ("poor", 40.0, 90.0)),
+    },
+    "salt_bridge": {},
+}
+
+# Salt-bridge rule edges (angstrom): Good below MIN_GOOD and CEN_GOOD; Medium between
+# MIN_GOOD and MIN_MEDIUM; Poor from MIN_MEDIUM while the centroids are within CEN_POOR.
+_SALT_MIN_GOOD = 3.2
+_SALT_MIN_MEDIUM = 4.0
+_SALT_CEN_GOOD = 4.0
+_SALT_CEN_POOR = 5.5
+# The grid search must reach the largest distance that still gives a row.
+_SALT_SEARCH_RADIUS = 6.0
+_HBOND_SEARCH_RADIUS = max(high for _g, _low, high in CRITERIA["hbond"]["h_a"])
+_STEINER_SHORT = 2.5
+_SHORT_H_A = 1.6
+_PLANE_ANGLE = 90.0
+
+
+def grade_hbond(
+    h_a: float,
+    d_a: float,
+    dha: float,
+    hax: Sequence[float],
+    *,
+    oop: float | None,
+    charge_assisted: bool = False,
+) -> str | None:
+    """Return the grade of a hydrogen bond from its criteria, or ``None`` when it fails one.
+
+    :param h_a: The H...A distance.
+    :param d_a: The D...A distance.
+    :param dha: The D-H...A angle.
+    :param hax: The H...A-X angle for each heavy neighbour X of the acceptor.
+    :param oop: The out-of-plane angle of an sp2 acceptor, or ``None`` for any other acceptor.
+    :param charge_assisted: Whether the donor is cationic and the acceptor anionic.
+    :returns: The worst criterion grade. A charge-assisted pair with D...A below 2.5 grades
+        Medium on that criterion rather than Poor.
+    """
+    bands = CRITERIA["hbond"]
+    d_a_grade = grade_value(bands["d_a"], d_a)
+    if charge_assisted and d_a < _STEINER_SHORT:
+        d_a_grade = "medium"
+    grades = [grade_value(bands["h_a"], h_a), d_a_grade, grade_value(bands["dha"], dha)]
+    grades.extend(grade_value(bands["hax"], angle_x) for angle_x in hax)
+    if oop is not None:
+        grades.append(grade_value(bands["oop"], oop))
+    return worst(grades)
+
+
+def _group_charges(s: Structure) -> dict[AtomKey, int]:
+    """Return the net charge of the charged group each atom of sides 1 and 2 belongs to."""
+    charges: dict[AtomKey, int] = {}
+    for side in (1, 2):
+        for group in charged_groups(s, side):
+            for a in group.atoms:
+                charges[a.key] = group.charge
+    return charges
+
+
+def _plane_normal(s: Structure, acceptor: Atom) -> Vec | None:
+    """Return the unit normal of the lone-pair plane of an sp2 acceptor, or ``None`` when it has none."""
+    if acceptor.elem.upper() == "O":
+        (anchor,) = s.heavy_neighbors(acceptor)
+        others = [n for n in s.bonded(anchor) if n.key != acceptor.key]
+        if len(others) < 2:  # noqa: PLR2004
+            return None
+        normal = cross(sub(others[0].coord, anchor.coord), sub(others[1].coord, anchor.coord))
+        length = norm(normal)
+        return scale(normal, 1.0 / length) if length > 0.0 else None
+    # A ring N has at most two bonded atoms, so exactly one 5- or 6-ring holds it; take the
+    # smallest if malformed input ever gives two.
+    rings = [r for r in _cached_rings(s, acceptor.side) if any(m.key == acceptor.key for m in r.atoms)]
+    return min(rings, key=lambda r: len(r.atoms)).normal if rings else None
+
+
+def _hax_badness(value: float) -> int:
+    grade = grade_value(CRITERIA["hbond"]["hax"], value)
+    return _INTERACTION_GRADES.index(grade) if grade else len(_INTERACTION_GRADES)
+
+
+def _hbond_note(*, charge_assisted: bool, d_a: float, h_a: float) -> str:
+    if charge_assisted:
+        return "short charge-assisted (Steiner strong)" if d_a < _STEINER_SHORT else "charge-assisted"
+    return "shorter than typical; check for a clash" if h_a < _SHORT_H_A else ""
+
+
+def detect_hbond(s: Structure, grid: Grid, heavy: bool = False) -> list[Interaction]:
+    """Return one row per polar hydrogen and acceptor pair across sides 1 and 2.
+
+    A donor with two acceptors in range gives two rows. ``grid`` indexes the participant
+    atoms. With ``heavy`` the drawn end on the donor side is the donor heavy atom, not the H.
+    """
+    charges = _group_charges(s)
+    rows: list[Interaction] = []
+    for h in sorted((a for a in s.atoms if a.side in (1, 2) and is_polar_h(s, a)), key=lambda a: (a.side, a.key)):
+        donor = next(n for n in s.heavy_neighbors(h) if n.elem.upper() in ("N", "O", "S"))
+        for acc in sorted(grid.near(h.coord, _HBOND_SEARCH_RADIUS), key=lambda a: a.key):
+            if acc.side != 3 - h.side or not is_acceptor(s, acc):
+                continue
+            h_a = dist(h.coord, acc.coord)
+            d_a = dist(donor.coord, acc.coord)
+            dha = angle(donor.coord, h.coord, acc.coord)
+            hax = [angle(h.coord, acc.coord, x.coord) for x in s.heavy_neighbors(acc)]
+            oop: float | None = None
+            if is_sp2_acceptor(s, acc):
+                normal = _plane_normal(s, acc)
+                if normal is not None:
+                    oop = abs(_PLANE_ANGLE - vector_angle(sub(h.coord, acc.coord), normal))
+            charge_assisted = charges.get(donor.key, 0) > 0 and charges.get(acc.key, 0) < 0
+            grade = grade_hbond(h_a, d_a, dha, hax, oop=oop, charge_assisted=charge_assisted)
+            if grade is None:
+                continue
+            measures = {"h_a": h_a, "d_a": d_a, "dha": dha}
+            if hax:
+                # The worst angle is the one that grades worst, so report that one.
+                measures["hax"] = max(hax, key=_hax_badness)
+            if oop is not None:
+                measures["oop"] = oop
+            donor_labels: tuple[str, ...] = (donor.label(), h.label())
+            acceptor_labels: tuple[str, ...] = (acc.label(),)
+            donor_end = donor.key if heavy else h.key
+            if h.side == 1:
+                atoms1, atoms2, end1, end2 = donor_labels, acceptor_labels, donor_end, acc.key
+            else:
+                atoms1, atoms2, end1, end2 = acceptor_labels, donor_labels, acc.key, donor_end
+            note = _hbond_note(charge_assisted=charge_assisted, d_a=d_a, h_a=h_a)
+            rows.append(Interaction("hbond", grade, atoms1, atoms2, measures, note, end1, end2))
+    return rows
+
+
+def grade_salt_bridge(min_dist: float, cen_dist: float) -> str | None:
+    """Return the grade of a salt bridge from its closest heteroatom distance and centroid distance.
+
+    Good needs *min* below 3.2 and *cen* below 4.0. Medium is *min* in [3.2, 4.0), or
+    *min* below 3.2 with *cen* of 4.0 or more (an N-O bridge). Poor is *min* of 4.0 or more
+    with *cen* below 5.5. Anything else is not a salt bridge.
+    """
+    if min_dist < _SALT_MIN_GOOD:
+        return "good" if cen_dist < _SALT_CEN_GOOD else "medium"
+    if min_dist < _SALT_MIN_MEDIUM:
+        return "medium"
+    return "poor" if cen_dist < _SALT_CEN_POOR else None
+
+
+def detect_salt_bridge(s: Structure, grid: Grid) -> list[Interaction]:
+    """Return one row per cationic and anionic charged-group pair across sides 1 and 2.
+
+    The drawn ends are the closest heteroatom pair of the two groups. The measures are
+    ``min`` (that distance) and ``cen`` (the distance between the group centroids).
+    """
+    groups1 = [g for g in charged_groups(s, 1) if g.heteroatoms]
+    groups2 = [g for g in charged_groups(s, 2) if g.heteroatoms]
+    owner2 = {a.key: j for j, g in enumerate(groups2) for a in g.heteroatoms}
+    rows: list[Interaction] = []
+    for g1 in groups1:
+        # Collect candidate partners from the grid so that distant groups are never compared.
+        partners = {
+            owner2[a.key] for h1 in g1.heteroatoms for a in grid.near(h1.coord, _SALT_SEARCH_RADIUS) if a.key in owner2
+        }
+        for j in sorted(partners):
+            g2 = groups2[j]
+            if g1.charge * g2.charge >= 0:
+                continue
+            min_dist, a1, a2 = min(
+                ((dist(x.coord, y.coord), x, y) for x in g1.heteroatoms for y in g2.heteroatoms),
+                key=lambda item: item[0],
+            )
+            cen_dist = dist(g1.center, g2.center)
+            grade = grade_salt_bridge(min_dist, cen_dist)
+            if grade is None:
+                continue
+            rows.append(
+                Interaction(
+                    "salt_bridge",
+                    grade,
+                    (g1.label(),),
+                    (g2.label(),),
+                    {"min": min_dist, "cen": cen_dist},
+                    "",
+                    a1.key,
+                    a2.key,
+                )
+            )
+    return rows
+
+
+# Each detector is called as ``fn(structure, grid)``; ``detect_hbond`` also takes the
+# keyword ``heavy``, which the adapter passes only to the detectors that accept it.
+DETECTORS: dict[str, Callable[..., list[Interaction]]] = {
+    "hbond": detect_hbond,
+    "salt_bridge": detect_salt_bridge,
+}

@@ -91,3 +91,42 @@ def test_script_imports_under_python_310_without_pymol():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+WATER_DIMER_HBOND = (
+    "import importlib.util, sys\n"
+    "spec = importlib.util.spec_from_file_location('pymol_interactions', sys.argv[1])\n"
+    "m = importlib.util.module_from_spec(spec)\n"
+    "sys.modules[spec.name] = m\n"
+    "spec.loader.exec_module(m)\n"
+    "def atom(key, elem, coord, side, name):\n"
+    "    return m.Atom(key=('m', key), elem=elem, name=name, resn='HOH', resi='1', chain='A',\n"
+    "                  coord=coord, side=side)\n"
+    "def bond(a, b):\n"
+    "    a.neighbors.append((b.key, 1))\n"
+    "    b.neighbors.append((a.key, 1))\n"
+    "acceptor = atom(1, 'O', (0.0, 0.0, 0.0), 2, 'O')\n"
+    "acceptor_h = [atom(2, 'H', (-0.3, 0.9, 0.0), 2, 'H1'), atom(3, 'H', (-0.3, -0.9, 0.0), 2, 'H2')]\n"
+    "donor = atom(4, 'O', (2.9, 0.0, 0.0), 1, 'O')\n"
+    "donor_h = [atom(5, 'H', (1.9, 0.0, 0.0), 1, 'H1'), atom(6, 'H', (3.3, 0.9, 0.0), 1, 'H2')]\n"
+    "for h in acceptor_h:\n"
+    "    bond(acceptor, h)\n"
+    "for h in donor_h:\n"
+    "    bond(donor, h)\n"
+    "s = m.Structure([acceptor, donor, *acceptor_h, *donor_h])\n"
+    "rows = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))\n"
+    "print(','.join(r.grade for r in rows))\n"
+)
+
+
+def test_script_classifies_an_hbond_under_python_310():
+    interpreter = python310()
+    result = subprocess.run(
+        [interpreter, "-I", "-c", WATER_DIMER_HBOND, str(SCRIPT_PATH)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "good"
