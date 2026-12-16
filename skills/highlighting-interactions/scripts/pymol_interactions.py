@@ -274,7 +274,7 @@ _FIVE_RING = 5
 _RING_DEGREE = 2
 # A resonance group needs at least two terminals; this is not the ring degree.
 _MIN_GROUP_TERMINALS = 2
-# Bond-order sum from which an N has no lone-pair-free valence left for an O-H on its O.
+# Bond-order sum at which an N is quaternary or oxidised, so its terminal O carries no H.
 _SATURATED_N_BOND_SUM = 4
 
 
