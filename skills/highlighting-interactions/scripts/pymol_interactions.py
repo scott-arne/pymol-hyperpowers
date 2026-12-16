@@ -547,6 +547,24 @@ CRITERIA: dict[str, dict[str, Bands]] = {
         "d": (("poor", 0.0, 3.4), ("good", 3.4, 4.2), ("medium", 4.2, 5.0), ("poor", 5.0, 6.0)),
         "angle": (("good", 0.0, 25.0), ("medium", 25.0, 40.0), ("poor", 40.0, 60.0)),
     },
+    # Delta is the metal-donor distance minus the Harding target. Na and K have wider bands
+    # because their targets are less well determined.
+    "metal": {
+        "delta": (
+            ("poor", -_INF, -0.25),
+            ("medium", -0.25, -0.15),
+            ("good", -0.15, 0.15),
+            ("medium", 0.15, 0.40),
+            ("poor", 0.40, 0.75),
+        ),
+        "delta_alkali": (
+            ("poor", -_INF, -0.35),
+            ("medium", -0.35, -0.25),
+            ("good", -0.25, 0.25),
+            ("medium", 0.25, 0.50),
+            ("poor", 0.50, 0.75),
+        ),
+    },
 }
 
 # Salt-bridge rule edges (angstrom): Good below MIN_GOOD and CEN_GOOD; Medium between
@@ -889,6 +907,138 @@ def detect_cation_pi(s: Structure, grid: Grid) -> list[Interaction]:  # noqa: AR
     return rows
 
 
+# Harding 2006 Table 4 targets (angstrom) by metal and donor type. A missing entry has no target.
+METAL_TARGETS: dict[str, dict[str, float]] = {
+    "NA": {"OH2": 2.41, "ASPGLU_O": 2.41, "CO": 2.38},
+    "MG": {"OH2": 2.07, "ASPGLU_O": 2.07, "CO": 2.26},
+    "K": {"OH2": 2.81, "ASPGLU_O": 2.82, "CO": 2.74},
+    "CA": {"OH2": 2.39, "ASPGLU_O": 2.36, "CO": 2.36},
+    "MN": {"OH2": 2.19, "ASPGLU_O": 2.15, "CO": 2.19, "HIS_N": 2.21, "CYS_S": 2.35},
+    "FE": {"OH2": 2.09, "ASPGLU_O": 2.04, "CO": 2.04, "HIS_N": 2.16, "CYS_S": 2.30},
+    "CO": {"OH2": 2.09, "ASPGLU_O": 2.05, "CO": 2.08, "HIS_N": 2.14, "CYS_S": 2.25},
+    "CU": {"OH2": 2.13, "ASPGLU_O": 1.99, "CO": 2.04, "HIS_N": 2.02, "CYS_S": 2.15},
+    "ZN": {"OH2": 2.09, "ASPGLU_O": 1.99, "CO": 2.07, "HIS_N": 2.03, "CYS_S": 2.31},
+    # Bazayeva 2024 (Ni-His Nepsilon2), not Harding; low confidence.
+    "NI": {"HIS_N": 2.10},
+}
+_ALKALI = frozenset({"NA", "K"})
+# A metal-donor pair with no target is listed, but not graded, below this distance.
+_METAL_UNGRADED_MAX = 3.0
+# The grid search must reach the largest distance that can still be graded.
+_METAL_SEARCH_RADIUS = max(max(targets.values()) for targets in METAL_TARGETS.values()) + max(
+    high for bands in CRITERIA["metal"].values() for _g, _low, high in bands
+)
+_EXTERNAL_SIDE = 3
+_METAL_DONORS = frozenset({"O", "N", "S"})
+_ANIONIC_CENTRALS = frozenset({"C", "P", "S"})
+
+
+def _terminal_oxygens(s: Structure, central: Atom) -> list[Atom]:
+    """Return the O atoms bonded to ``central`` that have no other heavy neighbour."""
+    return [o for o in s.bonded(central) if o.elem.upper() == "O" and len(s.heavy_neighbors(o)) == 1]
+
+
+def donor_type(s: Structure, a: Atom) -> tuple[str, str]:
+    """Return the Harding donor type of ``a`` and a note.
+
+    The type is one of ``OH2``, ``ASPGLU_O``, ``CO``, ``HIS_N`` and ``CYS_S``. An O that is
+    neither water, anionic, carboxylate nor carbonyl uses the water target, and an N outside
+    an aromatic ring uses the histidine target; the note says so in both cases.
+    """
+    elem = a.elem.upper()
+    if elem == "S":
+        return "CYS_S", ""
+    if elem == "N":
+        in_ring = a.side in (1, 2) and any(a.key == m.key for ring in _cached_rings(s, a.side) for m in ring.atoms)
+        return ("HIS_N", "") if in_ring else ("HIS_N", "His N target used")
+    if a.is_water:
+        return "OH2", ""
+    heavy = s.heavy_neighbors(a)
+    if len(heavy) == 1 and not s.hydrogens(a):
+        central = heavy[0]
+        if central.elem.upper() in _ANIONIC_CENTRALS:
+            # The charge may sit on a resonance partner, so check every terminal O of the central atom.
+            terminals = _terminal_oxygens(s, central)
+            if a.formal_charge < 0 or any(o.formal_charge < 0 for o in terminals):
+                return "ASPGLU_O", ""
+            # Asp and Glu usually carry no formal charge, so a C with two hydrogen-free O is a carboxylate.
+            oxygens = [o for o in s.heavy_neighbors(central) if o.elem.upper() == "O"]
+            if (
+                central.elem.upper() == "C"
+                and len(oxygens) == len(terminals) == 2  # noqa: PLR2004
+                and not any(s.hydrogens(o) for o in oxygens)
+            ):
+                return "ASPGLU_O", ""
+        double_c = central.elem.upper() == "C" and any(k == central.key and order == 2 for k, order in a.neighbors)  # noqa: PLR2004
+        if double_c or (a.is_protein and a.name == "O"):
+            return "CO", ""
+    return "OH2", "OH2 target used"
+
+
+def _metal_grade(metal: Atom, donor: Atom, dtype: str) -> tuple[str, dict[str, float]] | None:
+    """Return the grade and measures of a metal-donor pair, or ``None`` when it gives no row."""
+    d = dist(metal.coord, donor.coord)
+    target = METAL_TARGETS[metal.elem.upper()].get(dtype)
+    if target is None:
+        return ("ungraded", {"d": d}) if d < _METAL_UNGRADED_MAX else None
+    delta = d - target
+    bands = CRITERIA["metal"]["delta_alkali" if metal.elem.upper() in _ALKALI else "delta"]
+    grade = grade_value(bands, delta)
+    if grade is None:
+        return None
+    return grade, {"d": d, "target": target, "delta": delta}
+
+
+def _is_bidentate(s: Structure, metal: Atom, donor: Atom, dtype: str) -> bool:
+    """Return whether another carboxylate O of the donor's group also coordinates ``metal``."""
+    if dtype != "ASPGLU_O":
+        return False
+    for central in s.heavy_neighbors(donor):
+        for other in _terminal_oxygens(s, central):
+            if (
+                other.key != donor.key
+                and other.side == donor.side
+                and donor_type(s, other)[0] == "ASPGLU_O"
+                and _metal_grade(metal, other, "ASPGLU_O") is not None
+            ):
+                return True
+    return False
+
+
+def detect_metal(s: Structure, grid: Grid) -> list[Interaction]:
+    """Return one row per metal and donor atom pair, graded by distance from the Harding target.
+
+    A pair is a metal and a donor on sides 1 and 2, or a side-3 metal and a donor on side 1
+    or 2. A pair with no target is ``ungraded`` and carries only its distance. The drawn ends
+    are the metal and the donor; an external metal goes in ``side3`` and its row lists only
+    the donor.
+    """
+    rows: list[Interaction] = []
+    metals = sorted((a for a in s.atoms if a.side in (1, 2, 3) and a.elem.upper() in METALS), key=lambda a: a.key)
+    for metal in metals:
+        for donor in sorted(grid.near(metal.coord, _METAL_SEARCH_RADIUS), key=lambda a: a.key):
+            if donor.side not in (1, 2) or donor.side == metal.side or donor.elem.upper() not in _METAL_DONORS:
+                continue
+            dtype, note = donor_type(s, donor)
+            graded = _metal_grade(metal, donor, dtype)
+            if graded is None:
+                continue
+            grade, measures = graded
+            notes = [note] if note else []
+            if grade != "ungraded" and _is_bidentate(s, metal, donor, dtype):
+                notes.append("bidentate")
+            # An external metal is not a participant on either side, so only the donor is labelled.
+            external = (metal.key,) if metal.side == _EXTERNAL_SIDE else ()
+            metal_label: tuple[str, ...] = () if external else (metal.label(),)
+            donor_label: tuple[str, ...] = (donor.label(),)
+            if donor.side == 1:
+                labels1, labels2, end1, end2 = donor_label, metal_label, donor.key, metal.key
+            else:
+                labels1, labels2, end1, end2 = metal_label, donor_label, metal.key, donor.key
+            rows.append(Interaction("metal", grade, labels1, labels2, measures, "; ".join(notes), end1, end2, external))
+    return rows
+
+
 # Each detector is called as ``fn(structure, grid)``; ``detect_hbond`` also takes the
 # keyword ``heavy``, which the adapter passes only to the detectors that accept it.
 DETECTORS: dict[str, Callable[..., list[Interaction]]] = {
@@ -897,4 +1047,5 @@ DETECTORS: dict[str, Callable[..., list[Interaction]]] = {
     "halogen": detect_halogen,
     "pi_pi": detect_pi_pi,
     "cation_pi": detect_cation_pi,
+    "metal": detect_metal,
 }
