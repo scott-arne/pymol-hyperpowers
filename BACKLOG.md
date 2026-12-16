@@ -37,3 +37,17 @@ Source: [docs/hyperpowers/specs/2026-12-15-highlighting-interactions-design.md](
 - SKILL.md does not say that clash rows are suppressed for pairs that form a halogen bond or metal contact.
 
 Source: [docs/hyperpowers/specs/2026-12-15-highlighting-interactions-design.md](docs/hyperpowers/specs/2026-12-15-highlighting-interactions-design.md), docs/hyperpowers/plans/2026-12-15-highlighting-interactions.md (task reviews of Tasks 5, 8, 10, 11, 15)
+
+# 2026-12-16: Interaction classifier follow-ups from the final review
+
+- Backbone helper overrides persist after a rerun or `delete interactions`: the command does not record or restore each atom's prior setting, so old overrides stay attached after the interactions change. SKILL.md says so.
+- A very large table (a chain interface with `classes=all`) can exceed the MCP `do` output limit of 8,000 characters, which keeps the head and tail only. The command has no pagination or structured export.
+- A rerun deletes the old group before drawing the new one, so a failure mid-draw loses the prior results and can leave ungrouped reserved objects that make the retry refuse the name. Building under temporary names and swapping on success would make it atomic.
+- Ring and charged-group labels carry no alternate location, so A/B ring conformers give two rows with one label.
+- The order-4 trigger for charged resonance groups reads any order-4 bond on a terminal, not only the central-to-terminal bond.
+- With `heavy=1`, a placed-H row and a virtual row for one pair are drawn as one dash.
+- A nitro group with +1 on N but no -1 on an O gives both O one H.
+- `_RING_DEGREE` is reused as the minimum terminal count for charged groups.
+- A charged group with formal charges but no bond orders now takes the per-atom fallback (carboxylate [0, 1], amidinium [3, 2]) where the floor gave [0, 0] and [2, 2]; those rows already carry `bond orders missing`.
+
+Source: [docs/hyperpowers/specs/2026-12-15-highlighting-interactions-design.md](docs/hyperpowers/specs/2026-12-15-highlighting-interactions-design.md), docs/hyperpowers/plans/2026-12-15-highlighting-interactions.md (final review, its re-review and the final Codex gate)

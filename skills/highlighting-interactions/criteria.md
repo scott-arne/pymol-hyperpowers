@@ -352,7 +352,7 @@ This class covers any atom pair across the sides, hydrogens included. It exclude
 
 These are Maestro's bad and ugly ratios; Maestro's good-contact ratio, 1.30, is not used.
 
-The radii are PyMOL's, not Maestro's, and the table header says so. Maestro also excludes H-bonded pairs by default.
+The radii are PyMOL's, not Maestro's, and a note under the table says so. Maestro also excludes H-bonded pairs by default.
 
 ## Tool differences
 
