@@ -529,7 +529,7 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
 
 **Files:**
 - Modify: `skills/highlighting-interactions/scripts/pymol_interactions.py`
-- Test: `tests/unit/test_interactions_hydrogens.py` (new), `tests/unit/test_interactions_adapter.py`, `tests/unit/test_interactions_perception.py`
+- Test: `tests/unit/test_interactions_hydrogens.py` (new), `tests/unit/test_interactions_adapter.py`, `tests/unit/test_interactions_perception.py`, `tests/unit/test_interactions_aromatic.py`, `tests/unit/test_interactions_metal.py`
 
 **Interfaces:**
 - Consumes: `Atom`, `Structure`, `aromatic_rings`, `charged_groups`, `is_donor`, `is_acceptor`, `is_sp2_acceptor`, `donor_type`, `validate`, `read_structure`, `ensure_ch_hydrogens` and `interactions` (Tasks 1–7).
@@ -546,13 +546,16 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
   - `read_structure(cmd, sel1, sel2, classes, state, hydrogens: str = "auto") -> Structure`: reads `byres ((sel1) extend 1 or (sel2) extend 1) or <external>`; sides are assigned exactly as before; under `heavy` it drops every hydrogen; it returns `Structure(atoms, hydrogens)`.
   - `interactions(sel1, sel2, classes="default", name="interactions", heavy=0, quiet=0, hydrogens="auto")`: `hydrogens` parsed with `parse_hydrogens` before any scene change.
   - `ensure_ch_hydrogens` is deleted, with its unit test; nothing calls it after this task (spec decision: C–H without `h_add`).
+  - `compose_note(parts: Iterable[str]) -> str`: orders and joins notes per the spec's "Notes on one row", dropping empties and duplicates.
+  - `perception_notes(s: Structure, atoms: Iterable[Atom]) -> list[str]`: for the N, O and S atoms among `atoms` (a row's donor and acceptor atoms, or a metal row's donor atom), returns `"tautomer unknown"` when any is tautomer unknown and `"bond orders missing"` when any has an implicit count and `lacks_bond_orders`. Every detector whose rows depend on donor or acceptor perception passes its participants through it and builds its note with `compose_note`: this task retrofits `detect_halogen` (the acceptor) and `detect_metal` (the donor), and Tasks 9–12 use it for theirs.
 
 Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), superseded by decision 14 (Hydrogen handling); decision 9 (The script reads each selection extended by one bond) keeps its side assignment but the read widens to whole residues. Both are recorded in the spec.
 
 **Mirror:** `parse_flag` for `parse_hydrogens`; the existing perception tests in `tests/unit/test_interactions_perception.py` for test shape.
 
 - [ ] **Step 1: Write the failing tests** in `tests/unit/test_interactions_hydrogens.py`, building molecules with `atom` and `bond` from `tests/support/interactions.py`. Each implicit-count case builds the residue with no hydrogens:
-  - `test_implicit_counts`, parametrized: Lys NZ with charge +1 and one C neighbour → 3; a backbone N (bonded to CA and to C, where C=O has order 2) → 1; a Pro-like N with three heavy neighbours → 0; Arg NH1 with order-2 bond to CZ and charge +1 → 2, and NH2 with order 1 and charge 0 → 2; carboxylate O with charge −1 → 0; carbonyl O (order 2) → 0; hydroxyl O (order 1) → 1; pyridine N with Kekulé orders → 0 and with two order-4 bonds → 0; a Cys-like SG with one C neighbour → 1.
+  - `test_implicit_counts`, parametrized: Lys NZ with charge +1 and one C neighbour → 3; a backbone N (bonded to CA and to C, where C=O has order 2) → 1; a Pro-like N with three heavy neighbours → 0; carboxylate O with charge −1 → 0; carbonyl O (order 2) → 0; hydroxyl O (order 1) → 1; pyridine N with Kekulé orders → 0 and with two order-4 bonds → 0; a Cys-like SG with one C neighbour → 1.
+  - `test_arg_counts_both_kekule`, parametrized over the two assignments (order-2 bond and +1 charge on NH1, or on NH2): NH1 and NH2 each count 2 in both, and NE counts 1.
   - `test_trp_ne1_counts_one`: an indole built with Kekulé orders, and again with order-4 ring bonds; NE1 → 1 both times.
   - `test_neutral_his_tautomer_unknown`: an imidazole ring (Kekulé orders, no charges): `is_tautomer_unknown` is true for both ring N, each `is_donor` and `is_acceptor`, and `hydrogen_count` is 1.
   - `test_charged_his_both_donors`: the same ring with +1 on one N: both N count 1, neither is tautomer unknown, and neither is an acceptor.
@@ -562,6 +565,10 @@ Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), supe
   - `test_heavy_mode_ignores_placed_h`: the same residue in `Structure(atoms, "heavy")` with the H removed by the test (as `read_structure` would) gives the implicit counts.
   - `test_lacks_bond_orders`: a ligand with only order-1 bonds → true; one with a C=O of order 2 → false; a water → false.
   - `test_perception_context_amide_n`: a backbone N on side 1 whose carbonyl O is on side 0 is planar input for later tasks: its residue's N counts 1, and `perception_rings` finds a ring whose atoms are split across sides 1 and 0.
+  - `test_compose_note_order`: `compose_note(["charge-assisted", "bond orders missing", "graded from heavy atoms", "either may donate", ""])` → `"graded from heavy atoms; either may donate; bond orders missing; charge-assisted"`.
+  - `test_perception_notes`: a neutral imidazole N → `["tautomer unknown"]`; a carbonyl O in a ligand with no bond orders → `["bond orders missing"]`; a protein backbone O → `[]`.
+  - `test_halogen_row_bond_orders_missing` (in `tests/unit/test_interactions_aromatic.py`): a Good C–Cl···O halogen bond whose acceptor O is in a ligand residue with no bond above order 1 → the row's note contains `bond orders missing`.
+  - `test_metal_row_tautomer_unknown` (in `tests/unit/test_interactions_metal.py`): a Zn at 2.03 Å from a neutral imidazole N with no H → the metal row's note contains `tautomer unknown`.
   - `test_hydroxyl_sp2_by_bond_order`: under an all-implicit residue that has bond orders, an O with an order-1 bond to a carbon with three heavy neighbours is not sp2; a C=O oxygen is.
   - In `tests/unit/test_interactions_adapter.py`: `test_parse_hydrogens` ("auto", " Heavy ", "explicit" accepted and normalised; "none" and 1 raise the message above); replace the polar-hydrogen error case with `test_no_hydrogens_is_not_an_error` (the stub reports zero polar H and `validate` returns); `test_read_structure_selection_text` asserts the `get_model` selection string starts with `byres ((` and keeps both user selections parenthesised; `test_heavy_mode_drops_hydrogens` (a stub model with H returns a structure with none and `hydrogens == "heavy"`).
 
@@ -587,16 +594,15 @@ Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), supe
 - Test: `tests/unit/test_interactions_hydrogens.py`, `tests/unit/test_interactions_polar.py`, `tests/unit/test_interactions_adapter.py`
 
 **Interfaces:**
-- Consumes: `hydrogen_count`, `is_tautomer_unknown`, `lacks_bond_orders`, `perception_rings`, `Structure.hydrogens` and `parse_hydrogens` (Task 8); `grade_hbond`, `detect_hbond` and `format_table` (Tasks 3 and 6).
+- Consumes: `hydrogen_count`, `is_tautomer_unknown`, `lacks_bond_orders`, `perception_rings`, `compose_note`, `perception_notes`, `Structure.hydrogens` and `parse_hydrogens` (Task 8); `grade_hbond`, `detect_hbond` and `format_table` (Tasks 3 and 6).
 - Produces:
   - `is_planar_n(s: Structure, a: Atom) -> bool`, per the spec.
   - `virtual_hydrogens(s: Structure, a: Atom) -> list[Vec]`: the virtual H positions for a planar N with a fixed pattern (N–H 1.01 Å) and for a carbon whose H positions are fixed (C–H 1.08 Å: sp2 with one or two heavy neighbours, sp3 with two or three), in the spec's constructions; `[]` for anything else, including a methyl carbon and every O and S. The count returned equals `hydrogen_count` for the patterns it covers.
   - `donor_kind(s: Structure, a: Atom) -> str`: `"placed"`, `"virtual"` or `"rotatable"`, per the spec's "How a donor is graded".
   - `trusted_hydrogens(s: Structure, a: Atom) -> list[Atom]`: the placed H of `a` that the mode trusts (empty under `heavy`, and under `auto` for anything but a planar N or a non-methyl carbon). Tasks 10 and 12 use it.
-  - `compose_note(parts: Iterable[str]) -> str`: orders and joins notes per the spec's "Notes on one row", dropping empties and duplicates.
   - `CRITERIA["hbond_heavy"]` with the keys `"d_a"`, `"xda"`, `"dax"` and `"oop"`, transcribed from the spec's heavy-atom table.
   - `grade_hbond_heavy(d_a: float, xda: Sequence[float], dax: Sequence[float], *, oop: float | None, charge_assisted: bool = False) -> str | None`.
-  - `detect_hbond(s, grid, heavy=False)`: placed rows as before (from trusted H only); virtual rows from each virtual H (donor labels `(donor label,)`, drawn from the donor heavy atom, note `virtual H`); rotatable rows graded by `grade_hbond_heavy`, one per donor–acceptor pair, with the both-directions rule; `tautomer unknown` and `bond orders missing` notes; every note through `compose_note`. Under `heavy` mode, `heavy` is treated as true.
+  - `detect_hbond(s, grid, heavy=False)`: placed rows as before (from trusted H only); virtual rows from each virtual H (donor labels `(donor label,)`, drawn from the donor heavy atom, note `virtual H`); rotatable rows graded by `grade_hbond_heavy`, one per donor–acceptor pair, with the both-directions rule; `tautomer unknown` and `bond orders missing` from `perception_notes`; every note through `compose_note`. Under `heavy` mode, `heavy` is treated as true.
   - `format_table` adds one footer line: `hydrogens: <mode>; <n> rows graded from heavy atoms; <m> rows with a virtual H`. `interactions` passes the mode.
 
 - [ ] **Step 1: Write the failing unit tests.**
@@ -612,7 +618,6 @@ Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), supe
   - `test_methyl_has_no_virtual_h`: `virtual_hydrogens` of a methyl C → `[]`.
   - `test_placed_nh_used_under_auto`: a backbone N–H with a placed H → a placed row (donor labels include the H; `end1` is the H).
   - `test_tautomer_unknown_note`: a neutral imidazole N to a carbonyl O at Good geometry along the bisector → a row whose note contains `tautomer unknown`.
-  - `test_note_order`: `compose_note(["charge-assisted", "bond orders missing", "graded from heavy atoms", "either may donate", ""])` → `"graded from heavy atoms; either may donate; bond orders missing; charge-assisted"`.
   - `test_footer_counts`: `format_table` on one virtual row and two heavy rows prints `hydrogens: auto; 2 rows graded from heavy atoms; 1 rows with a virtual H`.
 
 - [ ] **Step 2: Run them.** Expected: FAIL.
@@ -647,7 +652,7 @@ Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), supe
 - Test: `tests/unit/test_interactions_weak.py`
 
 **Interfaces:**
-- Consumes: `aromatic_rings`, `is_acceptor`, `Interaction`, `CRITERIA`, `DETECTORS`, `CH_CLASSES`, and from Task 9 `trusted_hydrogens`, `virtual_hydrogens` and `compose_note`.
+- Consumes: `aromatic_rings`, `is_acceptor`, `Interaction`, `CRITERIA`, `DETECTORS`, `CH_CLASSES`, from Task 9 `trusted_hydrogens` and `virtual_hydrogens`, and from Task 8 `compose_note` and `perception_notes`, through which every row's acceptor (`aromatic_hbond`) passes.
 - Correction (2026-12-16), decision 10 (Classes that need C–H hydrogens add them when they are missing), superseded by decision 15 (C–H without `h_add`): these detectors take each C–H from `trusted_hydrogens` or, failing that, `virtual_hydrogens`; a methyl carbon without a trusted H is graded by the heavy-atom CH–π rule. Nothing is added to the model. Rows from a virtual H or a methyl are drawn from the C.
 - Produces `DETECTORS` entries with these measures:
 
@@ -661,6 +666,7 @@ Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), supe
 - [ ] **Step 1: Write the failing tests.** Each class gets a Good, a Medium, a Poor and a miss case, using the spec's values:
   - `test_aromatic_hbond_grades`: H···A 2.4 and C–H···A 150 → good; 2.6 → medium; 2.75 → poor; C···A 3.8 → no row. A non-aromatic C–H at Good geometry → no row.
   - `test_ch_pi_grades`: C···centroid 3.8, angle 160, projection 0.5 → good; 4.1 → medium; 4.4 → poor; projection 1.5 → no row.
+  - `test_aromatic_hbond_bond_orders_missing`: the Good geometry with the acceptor O in a ligand with no bond above order 1 → the note contains `bond orders missing`.
   - `test_aromatic_hbond_virtual_h`: the Good geometry with the ring's H removed → `good`, note `virtual H`, `end1` is the C's key.
   - `test_ch_pi_methyl_heavy`: a methyl with no H over a benzene, C···centroid 3.8 and C projection 1.0 → `good` with `graded from heavy atoms`; C projection exactly 2.1 → no row; C···centroid 4.4 → `poor`. `CRITERIA["ch_pi_heavy"]` equals the literal from the spec's methyl table.
   - `test_ch_pi_methyl_placed_h_ignored_under_auto`: the same methyl with placed H pointing away from the ring → still the heavy-atom row under `auto`; under `explicit` the placed H decide (no row).
@@ -684,7 +690,7 @@ Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), supe
 - Test: `tests/unit/test_interactions_sigma_pi.py`
 
 **Interfaces:**
-- Consumes: `aromatic_rings`, `charged_groups`, `is_acceptor`, `Interaction`, `CRITERIA` and `DETECTORS`.
+- Consumes: `aromatic_rings`, `charged_groups`, `is_acceptor`, `Interaction`, `CRITERIA` and `DETECTORS`, and from Task 8 `compose_note` and `perception_notes`. `detect_chalcogen` passes its acceptor through `perception_notes`.
 - Produces:
   - `is_electron_poor(s: Structure, ring: Ring) -> bool`: the spec's rule is a pyridine-type N in the ring, or at least two F substituents.
   - `DETECTORS` entries with these measures:
@@ -697,6 +703,7 @@ Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), supe
     | `detect_anion_pi` | `"d"`, `"angle"` |
 
 - [ ] **Step 1: Write the failing tests.**
+  - `test_chalcogen_bond_orders_missing`: a Good S···O contact whose acceptor O is in a ligand with no bond above order 1 → the note contains `bond orders missing`.
   - `test_chalcogen_grades`: S in a thiazole. S···O 3.1 with C–S···O 160 → good; 3.25 → medium; 3.4 → poor; C–S···O 115 → no row. A thiophene S (no ring N) → no row.
   - `test_amide_pi_grades`: perpendicular 3.5, plane angle 10, offset 1.0 → good; perpendicular 3.8 → medium; offset 2.5 → poor; plane angle 35 → no row.
   - `test_sulfur_pi_grades`: a Cys S. 3.8 at 10° → good; 4.5 at 30° → medium; 5.2 at 85° → poor; 6.2 → no row. A Met-like thioether S → no row.
@@ -719,7 +726,7 @@ Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), supe
 - Test: `tests/unit/test_interactions_water_clash.py`
 
 **Interfaces:**
-- Consumes: `is_donor`, `is_acceptor`, `Structure.bonded`, `detect_hbond`, `detect_salt_bridge`, `Interaction` and `DETECTORS`, and from Task 9 `donor_kind`, `trusted_hydrogens`, `virtual_hydrogens` and `compose_note`.
+- Consumes: `is_donor`, `is_acceptor`, `Structure.bonded`, `detect_hbond`, `detect_salt_bridge`, `Interaction` and `DETECTORS`, from Task 9 `donor_kind`, `trusted_hydrogens` and `virtual_hydrogens`, and from Task 8 `compose_note` and `perception_notes`, through which each leg's atom passes.
 - Hydrogen handling (spec, amended 2026-12-16): the θ check and the H drawn end use the donor's trusted H, or its virtual H when it has none. A rotatable donor, and every donor under `hydrogens=heavy`, has no H to check: its leg is graded by distance alone and drawn from the donor heavy atom. A bridge with a leg that used a virtual H carries `virtual H` once. `detect_clash` leaves out placed hydrogens that `trusted_hydrogens` does not return under `auto` (those on rotatable donors).
 - Produces:
   - `detect_water_bridge(s, grid, heavy: bool = False) -> list[Interaction]`: one row per (side-1 atom, water, side-2 atom). The measures are `"leg1"` and `"leg2"`, plus `"theta1"` and `"theta2"` when the leg's atom is a donor with H. For such a donor the leg uses the bonded hydrogen with the largest D–H···Ow angle, both for θ and as the drawn end. `end1` and `end2` are the two leg ends on sides 1 and 2. The water's key goes in `side3`, and the adapter draws two dashes, each from the leg end to the water O.
@@ -730,6 +737,7 @@ Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), supe
   - `test_water_bridge_picks_best_hydrogen`, on `Structure(atoms, "explicit")` (under `auto` an NZ is rotatable): a Lys-like NZ with three H, one of which points at the water (D–H···Ow 170) while the other two are at 60–70° → one row with `theta` ≈ 170, and its drawn end is that hydrogen's key.
   - `test_water_bridge_needs_side3_water`: the same geometry with the water on side 1 → no water-bridge row.
   - `test_water_bridge_virtual_and_rotatable_legs`: a backbone N with no H whose virtual H points at the water → a row with `virtual H` and `theta` from the virtual H, drawn from the N; a hydroxyl O whose placed H points away (D–H···Ow 60) → under `auto` the leg is graded by distance alone and a row is reported; under `explicit` → no row.
+  - `test_water_bridge_tautomer_unknown`: a neutral imidazole N leg at 2.8 Å from the water → the bridge's note contains `tautomer unknown`.
   - `test_clash_rotatable_h_mode`: a placed hydroxyl H at ratio 0.80 to a side-2 carbon → no clash row under `auto`, a `bad` row under `explicit`; under `heavy` (structure without H) → no row.
   - `test_clash_grades`: ratio 0.70 → `ugly`; 0.80 → `bad`; 0.95 → no row.
   - `test_clash_excludes_hbond_and_bonded`: an H-bonded pair at a ratio of 0.8 → no clash row. A covalently bonded cross-side pair (a covalent ligand) and its 1-3 and 1-4 partners → no clash rows.
