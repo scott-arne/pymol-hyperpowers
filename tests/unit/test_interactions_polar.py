@@ -376,10 +376,15 @@ def test_hbond_just_past_the_outermost_edges(key, edge, above):
 
 def test_sulfur_is_not_a_hbond_acceptor():
     m, s, grid, atoms = hbond_pair(acceptor="S")
+    # A thiolate: with no charge a one-neighbour S counts one hydrogen and is a thiol.
+    atoms[0].formal_charge = -1
     assert m.is_acceptor(s, atoms[0])
     assert m.detect_hbond(s, grid) == []
     assert [r.grade for r in _hbond_rows(acceptor="O")] == ["good"]
-    assert [r.grade for r in _hbond_rows(acceptor="N")] == ["good"]
+    # An imine N (order-2 bond) counts one hydrogen and keeps a free lone pair; a single-bonded
+    # one is an amine NH2, which the hydrogen count now excludes.
+    assert [r.grade for r in _hbond_rows(acceptor="N", kind="carbonyl")] == ["good"]
+    assert _hbond_rows(acceptor="N") == []
 
 
 def test_hbond_angle_bands_include_180():

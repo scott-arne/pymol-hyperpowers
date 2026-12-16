@@ -23,6 +23,7 @@ class StubCmd:
         self.queries = []
         self.calls = []
         self.model_states = []
+        self.get_model_selections = []
 
     def count_atoms(self, sel):
         self.queries.append(sel)
@@ -62,6 +63,7 @@ class StubCmd:
     def get_model(self, sel, state):
         self.queries.append(sel)
         self.model_states.append(state)
+        self.get_model_selections.append(sel)
         return self.model
 
     def __getattr__(self, name):
@@ -126,10 +128,6 @@ def test_parse_flag_rejects(value):
         ({"(lig)": 0}, "sel1 matched no atoms"),
         ({"(lig)": 3, "(site)": 0}, "sel2 matched no atoms"),
         ({"(lig)": 3, "(site)": 4, "((lig) and (site))": 1}, "sel1 and sel2 overlap"),
-        (
-            {"(lig)": 3, "(site)": 4, "((lig) and (site))": 0, "has:elem H": 0},
-            "no polar hydrogens; add them as in the using-pymol skill",
-        ),
     ],
 )
 def test_validate_errors(counts, message):
@@ -142,6 +140,24 @@ def test_validate_errors(counts, message):
 def test_validate_passes():
     m = load_script()
     m.validate(StubCmd({"(lig)": 3, "(site)": 4, "has:elem H": 2}), "lig", "site")
+
+
+def test_no_hydrogens_is_not_an_error():
+    m = load_script()
+    m.validate(StubCmd({"(lig)": 3, "(site)": 4, "has:elem H": 0}), "lig", "site")
+
+
+@pytest.mark.parametrize(("value", "expected"), [("auto", "auto"), (" Heavy ", "heavy"), ("explicit", "explicit")])
+def test_parse_hydrogens(value, expected):
+    assert load_script().parse_hydrogens(value) == expected
+
+
+@pytest.mark.parametrize("value", ["none", 1, ""])
+def test_parse_hydrogens_rejects(value):
+    m = load_script()
+    with pytest.raises(m.CmdException) as info:
+        m.parse_hydrogens(value)
+    assert str(info.value) == "hydrogens must be one of auto, explicit, heavy"
 
 
 def test_selection_text_is_parenthesized():
@@ -160,10 +176,6 @@ def test_selection_text_is_parenthesized():
     m.read_structure(stub, sel1, sel2, ["metal", "hbond"], 1)
     assert stub.queries
     assert_parenthesized(stub.queries, [sel1, sel2])
-    stub = StubCmd({"has:elem H": 1, "has:elem C": 1})
-    m.ensure_ch_hydrogens(stub, sel1, sel2)
-    assert_parenthesized(stub.queries, [sel1, sel2])
-    assert_parenthesized([str(c) for c in stub.calls], [sel1, sel2])
 
 
 def _model_atom(index, symbol, name, coord, *, resn="LIG", resi="1", chain="A", charge=0):
@@ -223,6 +235,38 @@ def test_read_structure_sides_and_atoms():
     assert by_index[3].coord == (3.0, 0.0, 0.0)
     assert ("m", 2) in [k for k, _o in by_index[1].neighbors]
     assert stub.model_states == [1]
+
+
+def test_read_structure_selection_text():
+    _m, stub, _s = _read()
+    assert stub.get_model_selections
+    for sel in stub.get_model_selections:
+        assert sel.startswith("byres ((")
+        assert "(lig) extend 1" in sel
+        assert "(site) extend 1" in sel
+
+
+def test_heavy_mode_drops_hydrogens():
+    m = load_script()
+    index_sets = {"(lig)": [("m", 1), ("m", 2)], "(site)": [("m", 3)], "end:polymer.protein": [], "end:solvent": []}
+    stub = StubCmd(model=_stub_model(), index_sets=index_sets)
+    s = m.read_structure(stub, "lig", "site", ["hbond"], 1, "heavy")
+    assert s.hydrogen_mode == "heavy"
+    assert not [a for a in s.atoms if a.elem == "H"]
+    oxygen = next(a for a in s.atoms if a.key == ("m", 1))
+    assert all(s.get(k).elem != "H" for k, _o in oxygen.neighbors)
+    keep = m.read_structure(stub, "lig", "site", ["hbond"], 1)
+    assert keep.hydrogen_mode == "auto"
+    assert [a for a in keep.atoms if a.elem == "H"]
+
+
+def test_interactions_rejects_bad_hydrogens_before_mutation(monkeypatch):
+    m = load_script()
+    stub = StubCmd({"(lig)": 3, "(site)": 4}, model=SimpleNamespace(atom=[], bond=[]))
+    monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
+    with pytest.raises(m.CmdException, match="hydrogens must be one of"):
+        m.interactions("lig", "site", hydrogens="none")
+    assert stub.calls == []
 
 
 def test_read_structure_drops_metal_bonds():

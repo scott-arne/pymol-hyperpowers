@@ -350,8 +350,13 @@ def test_protonated_carboxylic_oh_is_not_sp2():
 def test_residue_without_bond_orders_falls_back_to_neighbour_count():
     m = load_script()
     atoms = _oxygen_on_carbon(o_order=1)
+    # The residue has a placed hydrogen (on C2), so the O's count is a placed 0; with none
+    # placed, a single-bonded O would read as a hydroxyl and the fallback would not apply.
+    atoms.append(atom(5, "H", (2.6, 2.1, 0), side=1, name="H2", resn="LIG"))
+    bond(atoms, 2, 4)
     s = m.Structure(atoms)
     assert m.is_sp2_acceptor(s, atoms[0])
+    assert not m.is_sp2_acceptor(m.Structure(_oxygen_on_carbon(o_order=1)), atoms[0])
     # The fallback does not apply to an O that carries a hydrogen.
     with_h = _oxygen_on_carbon(o_order=1, o_hydrogen=True)
     assert not m.is_sp2_acceptor(m.Structure(with_h), with_h[0])

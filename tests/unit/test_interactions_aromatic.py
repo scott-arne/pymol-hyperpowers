@@ -123,6 +123,15 @@ def test_halogen_grades(kwargs, grade):
     assert [r.grade for r in rows] == ([grade] if grade else [])
 
 
+def test_halogen_row_bond_orders_missing():
+    m, s, grid, atoms = halogen_pair()
+    # A ligand acceptor whose bonds are all single: its carbonyl O would read as a hydroxyl.
+    for a in atoms[2:]:
+        a.neighbors = [(k, 1) for k, _o in a.neighbors]
+    (row,) = m.detect_halogen(s, grid)
+    assert "bond orders missing" in row.note
+
+
 def test_halogen_row_shape():
     m, s, grid, atoms = halogen_pair()
     (row,) = m.detect_halogen(s, grid)

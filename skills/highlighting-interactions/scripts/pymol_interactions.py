@@ -25,8 +25,10 @@ except ImportError:
 
 Vec = tuple[float, float, float]
 AtomKey = tuple[str, int]
+ResidueKey = tuple[str, str, str, str]
 Bands = tuple[tuple[str, float, float], ...]
 
+HYDROGEN_MODES: tuple[str, ...] = ("auto", "explicit", "heavy")
 GRADE_ORDER: tuple[str, ...] = ("good", "medium", "poor", "ugly", "bad", "ungraded")
 _INTERACTION_GRADES: tuple[str, ...] = ("good", "medium", "poor")
 
@@ -154,13 +156,22 @@ class Atom:
 class Structure:
     """A set of atoms with bond-graph lookups."""
 
-    def __init__(self, atoms: Iterable[Atom]) -> None:
+    def __init__(self, atoms: Iterable[Atom], hydrogen_mode: str = "auto") -> None:
         self.atoms: list[Atom] = list(atoms)
         self._by_key: dict[AtomKey, Atom] = {a.key: a for a in self.atoms}
-        # Ring perception is repeated for every ring-N acceptor query, so it is cached per side.
+        # The ``hydrogens`` argument of the command. It is not called ``hydrogens`` because
+        # the method of that name returns the hydrogens bonded to one atom.
+        self.hydrogen_mode: str = hydrogen_mode
+        # The pi detectors ask for each side's rings repeatedly, so they are cached per side.
         self.ring_cache: dict[int, list[Ring]] = {}
-        # Whether each residue has any bond above order 1, filled on first use.
-        self.residue_orders: dict[tuple[str, str, str, str], bool] = {}
+        # Rings over every atom whatever its side, filled on first use.
+        self.perception_ring_cache: list[Ring] | None = None
+        # Per residue: heavy atom count, any bond above order 1, any hydrogen. Filled on first use.
+        self.residue_stats: dict[ResidueKey, tuple[int, bool, bool]] = {}
+        # Hydrogen count and tautomer flag of each N, O, S and C asked about, plus the ring
+        # overrides they share.
+        self.count_cache: dict[AtomKey, tuple[int, bool]] = {}
+        self.ring_n_overrides: dict[AtomKey, tuple[int, bool]] | None = None
 
     def get(self, key: AtomKey) -> Atom:
         """Return the atom with ``key``."""
@@ -251,6 +262,12 @@ _AROMATIC_ORDERS = (2, 4)  # PyMOL reports aromatic bonds as order 4.
 _MAX_ACCEPTOR_N_BONDS = 2
 _MAX_ACCEPTOR_S_HEAVY = 2
 _SP2_NEIGHBOR_COUNT = 3
+_MIN_RESIDUE_HEAVY = 2
+_VALENCE = {"N": 3, "O": 2, "S": 2, "C": 4}
+_AROMATIC_BOND = 4
+_AROMATIC_BOND_VALENCE = 1.5
+_FIVE_RING = 5
+_RING_DEGREE = 2
 
 
 def is_polar_h(s: Structure, a: Atom) -> bool:
@@ -258,26 +275,188 @@ def is_polar_h(s: Structure, a: Atom) -> bool:
     return a.elem.upper() == "H" and any(n.elem.upper() in ("N", "O", "S") for n in s.bonded(a))
 
 
+def _residue_key(a: Atom) -> ResidueKey:
+    return (a.key[0], a.chain, a.resi, a.resn)
+
+
+def _residue_info(s: Structure, a: Atom) -> tuple[int, bool, bool]:
+    """Return the heavy atom count, any bond above order 1 and any hydrogen in the residue of ``a``."""
+    stats = s.residue_stats
+    if not stats:
+        for x in s.atoms:
+            key = _residue_key(x)
+            heavy, orders, hydrogen = stats.get(key, (0, False, False))
+            is_h = x.elem.upper() == "H"
+            stats[key] = (
+                heavy + (0 if is_h else 1),
+                orders or any(order > 1 for _k, order in x.neighbors),
+                hydrogen or is_h,
+            )
+    return stats.get(_residue_key(a), (0, False, False))
+
+
+def _residue_has_bond_orders(s: Structure, a: Atom) -> bool:
+    """Return whether any bond of ``a``'s residue has an order above 1."""
+    return _residue_info(s, a)[1]
+
+
+def lacks_bond_orders(s: Structure, a: Atom) -> bool:
+    """Return whether ``a``'s residue has two or more heavy atoms, is not water and has no bond above order 1."""
+    heavy, orders, _hydrogen = _residue_info(s, a)
+    return heavy >= _MIN_RESIDUE_HEAVY and not a.is_water and not orders
+
+
+def _uses_placed_hydrogens(s: Structure, a: Atom) -> bool:
+    """Return whether the count of ``a`` comes from placed hydrogens: the mode trusts them and the residue has some."""
+    return s.hydrogen_mode != "heavy" and _residue_info(s, a)[2]
+
+
+def _bond_order_sum(s: Structure, a: Atom) -> float:
+    """Return the sum of the bond orders of ``a`` to covalent heavy neighbours, an aromatic bond counting 1.5."""
+    covalent = {n.key for n in _covalent_heavy(s, a)}
+    return sum(_AROMATIC_BOND_VALENCE if o == _AROMATIC_BOND else o for k, o in a.neighbors if k in covalent)
+
+
+def _implicit_count(s: Structure, a: Atom) -> int:
+    """Return the hydrogens that fill the valence of ``a`` after its heavy bonds, adjusted by its charge."""
+    elem = a.elem.upper()
+    target = _VALENCE[elem] + (0 if elem == "C" else a.formal_charge)
+    return max(0, math.floor(target - _bond_order_sum(s, a)))
+
+
+def _ring_only(s: Structure, a: Atom, members: set[AtomKey]) -> bool:
+    """Return whether ``a`` has two covalent heavy neighbours and both are in the ring."""
+    heavy = _covalent_heavy(s, a)
+    return len(heavy) == _RING_DEGREE and all(n.key in members for n in heavy)
+
+
+def _ring_n_overrides(s: Structure) -> dict[AtomKey, tuple[int, bool]]:
+    """Return ``(count, tautomer unknown)`` for each ring N that the ring rules decide.
+
+    PyMOL's Kekule orders pick a histidine tautomer arbitrarily and aromatic flags give none,
+    so the bond-order count is unreliable for these N and the ring decides instead.
+    """
+    if s.ring_n_overrides is not None:
+        return s.ring_n_overrides
+    found: dict[AtomKey, tuple[int, bool]] = {}
+    for ring in perception_rings(s):
+        members = {m.key for m in ring.atoms}
+        ring_n = [m for m in ring.atoms if m.elem.upper() == "N" and _ring_only(s, m, members)]
+        if len(ring.atoms) == _FIVE_RING:
+            chalcogen = any(m.elem.upper() in ("O", "S") and _ring_only(s, m, members) for m in ring.atoms)
+            positive = sum(m.formal_charge for m in ring.atoms) > 0
+            if chalcogen:
+                result = (0, False)
+            elif len(ring_n) == 1:
+                result = (1, False)
+            else:
+                result = (1, not positive)
+            for n in ring_n:
+                found.setdefault(n.key, result)
+        elif all(o == 1 for m in ring.atoms for k, o in m.neighbors if k in members):
+            for n in ring_n:
+                found.setdefault(n.key, (1 if n.formal_charge == 1 else 0, False))
+    s.ring_n_overrides = found
+    return found
+
+
+def _count_and_flag(s: Structure, a: Atom) -> tuple[int, bool]:
+    """Return the hydrogen count of ``a`` and whether its tautomer is unknown, cached."""
+    cached = s.count_cache.get(a.key)
+    if cached is not None:
+        return cached
+    elem = a.elem.upper()
+    if elem == "C":
+        placed = len(s.hydrogens(a)) if s.hydrogen_mode != "heavy" else 0
+        result = (placed, False) if placed else (_implicit_count(s, a), False)
+    elif elem in ("N", "O", "S"):
+        if _uses_placed_hydrogens(s, a):
+            result = (len(s.hydrogens(a)), False)
+        else:
+            override = _ring_n_overrides(s).get(a.key) if elem == "N" else None
+            result = override if override is not None else (_implicit_count(s, a), False)
+    else:
+        result = (0, False)
+    s.count_cache[a.key] = result
+    return result
+
+
+def hydrogen_count(s: Structure, a: Atom) -> int:
+    """Return the number of hydrogens on an N, O, S or C.
+
+    A polar atom in a residue with placed hydrogens (and a mode that trusts them) has its
+    placed count. Otherwise the count comes from the valence, the formal charge and the
+    bond orders, with the ring rules for the N of five- and six-membered aromatic rings.
+    A carbon uses its own placed hydrogens when it has any.
+    """
+    return _count_and_flag(s, a)[0]
+
+
+def is_tautomer_unknown(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` is a ring N of a neutral azole whose N-H position the structure does not give."""
+    return a.elem.upper() == "N" and _count_and_flag(s, a)[1]
+
+
 def is_donor(s: Structure, a: Atom) -> bool:
-    """Return whether ``a`` is an N, O or S carrying a polar hydrogen."""
-    return a.elem.upper() in ("N", "O", "S") and bool(s.hydrogens(a))
+    """Return whether ``a`` is an N, O or S with a hydrogen count of at least 1."""
+    return a.elem.upper() in ("N", "O", "S") and hydrogen_count(s, a) >= 1
 
 
 def is_acceptor(s: Structure, a: Atom) -> bool:
     """Return whether ``a`` can accept a hydrogen bond (or, for S, a halogen bond).
 
     Every O qualifies. An N qualifies with formal charge 0 or below and at most two
-    bonded atoms, hydrogens included, which excludes amide and ammonium nitrogens. An S
-    qualifies with at most two heavy neighbours and no hydrogen.
+    bonded atoms counting its hydrogens, which excludes amide and ammonium nitrogens; a
+    tautomer-unknown ring N qualifies as well. An S qualifies with at most two heavy
+    neighbours and no hydrogen.
     """
     elem = a.elem.upper()
     if elem == "O":
         return True
     if elem == "N":
-        return a.formal_charge <= 0 and len(s.bonded(a)) <= _MAX_ACCEPTOR_N_BONDS
+        if is_tautomer_unknown(s, a):
+            return True
+        return a.formal_charge <= 0 and len(s.heavy_neighbors(a)) + hydrogen_count(s, a) <= _MAX_ACCEPTOR_N_BONDS
     if elem == "S":
-        return len(s.heavy_neighbors(a)) <= _MAX_ACCEPTOR_S_HEAVY and not s.hydrogens(a)
+        return len(s.heavy_neighbors(a)) <= _MAX_ACCEPTOR_S_HEAVY and hydrogen_count(s, a) == 0
     return False
+
+
+def _has_implicit_count(s: Structure, a: Atom) -> bool:
+    return a.elem.upper() in ("N", "O", "S") and not _uses_placed_hydrogens(s, a)
+
+
+_NOTE_ORDER = ("virtual H", "graded from heavy atoms", "either may donate", "tautomer unknown", "bond orders missing")
+
+
+def compose_note(parts: Iterable[str]) -> str:
+    """Join row notes in the spec's order, dropping empty and repeated ones.
+
+    The grading basis comes first, then ``either may donate``, ``tautomer unknown`` and
+    ``bond orders missing``; the class's own notes follow in the order given.
+    """
+    seen: list[str] = []
+    for part in parts:
+        if part and part not in seen:
+            seen.append(part)
+    ordered = [n for n in _NOTE_ORDER if n in seen]
+    return "; ".join(ordered + [p for p in seen if p not in _NOTE_ORDER])
+
+
+def perception_notes(s: Structure, atoms: Iterable[Atom]) -> list[str]:
+    """Return the notes that the perception of a row's N, O and S atoms calls for.
+
+    :param atoms: The donor and acceptor atoms of one row; other elements are ignored.
+    :returns: ``tautomer unknown`` when any is a tautomer-unknown N, and ``bond orders missing``
+        when any has an implicit count in a residue that lacks bond orders.
+    """
+    polar = [a for a in atoms if a.elem.upper() in ("N", "O", "S")]
+    notes = []
+    if any(is_tautomer_unknown(s, a) for a in polar):
+        notes.append("tautomer unknown")
+    if any(_has_implicit_count(s, a) and lacks_bond_orders(s, a) for a in polar):
+        notes.append("bond orders missing")
+    return notes
 
 
 def is_hbond_acceptor(s: Structure, a: Atom) -> bool:
@@ -286,17 +465,6 @@ def is_hbond_acceptor(s: Structure, a: Atom) -> bool:
     Sulfur acceptors belong to the halogen-bond class only, so they are excluded here.
     """
     return a.elem.upper() in ("O", "N") and is_acceptor(s, a)
-
-
-def _residue_has_bond_orders(s: Structure, a: Atom) -> bool:
-    """Return whether any bond of ``a``'s residue has an order above 1."""
-    rkey = (a.key[0], a.chain, a.resi, a.resn)
-    cache = s.residue_orders
-    if not cache:
-        for x in s.atoms:
-            k = (x.key[0], x.chain, x.resi, x.resn)
-            cache[k] = cache.get(k, False) or any(order > 1 for _k, order in x.neighbors)
-    return cache.get(rkey, False)
 
 
 def _is_terminal(s: Structure, a: Atom) -> bool:
@@ -322,7 +490,7 @@ def is_sp2_acceptor(s: Structure, a: Atom) -> bool:
         order = next((o for k, o in a.neighbors if k == centre.key), 1)
         if order == 2:  # noqa: PLR2004
             return True
-        if s.hydrogens(a):
+        if hydrogen_count(s, a) > 0:
             return False
         # Hydrogens are often absent on carbon, so a carbon with three heavy neighbours is
         # not necessarily sp2; bond orders decide whenever the structure provides them.
@@ -332,7 +500,7 @@ def is_sp2_acceptor(s: Structure, a: Atom) -> bool:
                 return True
         return not _residue_has_bond_orders(s, a) and len(s.bonded(centre)) == _SP2_NEIGHBOR_COUNT
     if elem == "N":
-        return any(a.key == m.key for ring in _cached_rings(s, a.side) for m in ring.atoms)
+        return any(a.key == m.key for ring in perception_rings(s) for m in ring.atoms)
     return False
 
 
@@ -354,6 +522,18 @@ def _cached_rings(s: Structure, side: int) -> list[Ring]:
     if side not in s.ring_cache:
         s.ring_cache[side] = aromatic_rings(s, side)
     return s.ring_cache[side]
+
+
+def perception_rings(s: Structure) -> list[Ring]:
+    """Return the aromatic rings over every atom of ``s``, whatever its side, cached on ``s``.
+
+    Perception (hydrogen counts, ring-N acceptors, acceptor planes) must see a ring whose
+    atoms are only partly selected, so it ignores ``side``. Whether a ring needs bond orders
+    is decided per residue, so a ligand without orders keeps its rings beside a protein with them.
+    """
+    if s.perception_ring_cache is None:
+        s.perception_ring_cache = _find_rings(s.atoms, lambda a: _residue_has_bond_orders(s, a))
+    return s.perception_ring_cache
 
 
 def _polygon_area(points: Sequence[Vec]) -> float:
@@ -419,14 +599,21 @@ def aromatic_rings(s: Structure, side: int) -> list[Ring]:
     atom on this side has a bond above order 1 (ligands loaded without bond orders).
     A polygon with no defined plane is rejected, so degenerate coordinates never pass as planar.
     """
-    candidates = {a.key: a for a in s.side(side) if a.elem.upper() in _RING_ELEMENTS}
+    members = s.side(side)
+    has_orders = any(order > 1 for a in members for _k, order in a.neighbors)
+    return _find_rings(members, lambda _a: has_orders)
+
+
+def _find_rings(members: Iterable[Atom], has_orders: Callable[[Atom], bool]) -> list[Ring]:
+    """Return the aromatic rings among ``members``; ``has_orders(a)`` says whether ``a`` has bond orders to test."""
+    candidates = {a.key: a for a in members if a.elem.upper() in _RING_ELEMENTS}
     graph = {key: [k for k, _order in a.neighbors if k in candidates and k != key] for key, a in candidates.items()}
-    has_orders = any(order > 1 for a in s.side(side) for _k, order in a.neighbors)
     rings: list[Ring] = []
     for cycle in _find_cycles(graph):
         atoms = tuple(candidates[k] for k in cycle)
-        if has_orders and any(
-            a.elem.upper() == "C" and not any(order in _AROMATIC_ORDERS for _k, order in a.neighbors) for a in atoms
+        if any(
+            a.elem.upper() == "C" and has_orders(a) and not any(order in _AROMATIC_ORDERS for _k, order in a.neighbors)
+            for a in atoms
         ):
             continue
         points = [a.coord for a in atoms]
@@ -684,7 +871,7 @@ def _plane_normal(s: Structure, acceptor: Atom) -> Vec | None:
         return scale(normal, 1.0 / length) if length > 0.0 else None
     # A ring N has at most two bonded atoms, so exactly one 5- or 6-ring holds it; take the
     # smallest if malformed input ever gives two.
-    rings = [r for r in _cached_rings(s, acceptor.side) if any(m.key == acceptor.key for m in r.atoms)]
+    rings = [r for r in perception_rings(s) if any(m.key == acceptor.key for m in r.atoms)]
     return min(rings, key=lambda r: len(r.atoms)).normal if rings else None
 
 
@@ -847,7 +1034,8 @@ def detect_halogen(s: Structure, grid: Grid) -> list[Interaction]:
             }
             labels1, labels2 = ((x.label(),), (acc.label(),)) if x.side == 1 else ((acc.label(),), (x.label(),))
             end1, end2 = (x.key, acc.key) if x.side == 1 else (acc.key, x.key)
-            rows.append(Interaction("halogen", grade, labels1, labels2, measures, "", end1, end2))
+            note = compose_note(perception_notes(s, [acc]))
+            rows.append(Interaction("halogen", grade, labels1, labels2, measures, note, end1, end2))
     return rows
 
 
@@ -983,6 +1171,11 @@ def _covalent_heavy(s: Structure, a: Atom) -> list[Atom]:
     return [n for n in s.heavy_neighbors(a) if n.elem.upper() not in METALS]
 
 
+def _placed_hydrogens(s: Structure, a: Atom) -> list[Atom]:
+    """Return the hydrogens bonded to ``a`` that the mode trusts (none under ``heavy``)."""
+    return [] if s.hydrogen_mode == "heavy" else s.hydrogens(a)
+
+
 def _terminal_oxygens(s: Structure, central: Atom) -> list[Atom]:
     """Return the O atoms bonded to ``central`` that have no other covalent heavy neighbour."""
     return [o for o in s.bonded(central) if o.elem.upper() == "O" and len(_covalent_heavy(s, o)) == 1]
@@ -999,12 +1192,14 @@ def donor_type(s: Structure, a: Atom) -> tuple[str, str]:
     if elem == "S":
         return "CYS_S", ""
     if elem == "N":
-        in_ring = a.side in (1, 2) and any(a.key == m.key for ring in _cached_rings(s, a.side) for m in ring.atoms)
+        in_ring = any(a.key == m.key for ring in perception_rings(s) for m in ring.atoms)
         return ("HIS_N", "") if in_ring else ("HIS_N", "His N target used")
     if a.is_water:
         return "OH2", ""
     heavy = _covalent_heavy(s, a)
-    if len(heavy) == 1 and not s.hydrogens(a):
+    # An acid O reads as a hydroxyl only when its H is placed. An implicit count cannot tell
+    # an Asp or Glu carboxylate, whose O usually carries no formal charge, from an acid.
+    if len(heavy) == 1 and not _placed_hydrogens(s, a):
         central = heavy[0]
         if central.elem.upper() in _ANIONIC_CENTRALS:
             # The charge may sit on a resonance partner, so check every terminal O of the central atom.
@@ -1016,7 +1211,7 @@ def donor_type(s: Structure, a: Atom) -> tuple[str, str]:
             if (
                 central.elem.upper() == "C"
                 and len(oxygens) == len(terminals) == 2  # noqa: PLR2004
-                and not any(s.hydrogens(o) for o in oxygens)
+                and not any(_placed_hydrogens(s, o) for o in oxygens)
             ):
                 return "ASPGLU_O", ""
         double_c = central.elem.upper() == "C" and any(k == central.key and order == 2 for k, order in a.neighbors)  # noqa: PLR2004
@@ -1074,7 +1269,7 @@ def detect_metal(s: Structure, grid: Grid) -> list[Interaction]:
             if graded is None:
                 continue
             grade, measures = graded
-            notes = [note] if note else []
+            notes = [*perception_notes(s, [donor]), note]
             if grade != "ungraded" and _is_bidentate(s, metal, donor, dtype):
                 notes.append("bidentate")
             # An external metal is not a participant on either side, so only the donor is labelled.
@@ -1085,7 +1280,9 @@ def detect_metal(s: Structure, grid: Grid) -> list[Interaction]:
                 labels1, labels2, end1, end2 = donor_label, metal_label, donor.key, metal.key
             else:
                 labels1, labels2, end1, end2 = metal_label, donor_label, metal.key, donor.key
-            rows.append(Interaction("metal", grade, labels1, labels2, measures, "; ".join(notes), end1, end2, external))
+            rows.append(
+                Interaction("metal", grade, labels1, labels2, measures, compose_note(notes), end1, end2, external)
+            )
     return rows
 
 
@@ -1198,8 +1395,19 @@ def parse_flag(value: object, name: str) -> bool:
     raise CmdException(f"{name} must be 0 or 1")
 
 
+def parse_hydrogens(value: object) -> str:
+    """Normalise the ``hydrogens`` argument to one of :data:`HYDROGEN_MODES`.
+
+    :raises CmdException: When the value is not one of the three modes.
+    """
+    mode = str(value).strip().lower()
+    if mode in HYDROGEN_MODES:
+        return mode
+    raise CmdException(f"hydrogens must be one of {', '.join(HYDROGEN_MODES)}")
+
+
 def validate(cmd: Any, sel1: str, sel2: str) -> None:  # noqa: ANN401  # PyMOL's cmd module has no stubs
-    """Check that both selections have atoms, do not overlap, and carry polar hydrogens.
+    """Check that both selections have atoms and do not overlap.
 
     :raises CmdException: With a one-line message for the first failed check.
     """
@@ -1210,9 +1418,6 @@ def validate(cmd: Any, sel1: str, sel2: str) -> None:  # noqa: ANN401  # PyMOL's
         raise CmdException("sel2 matched no atoms")
     if cmd.count_atoms(f"({p1} and {p2})") > 0:
         raise CmdException("sel1 and sel2 overlap")
-    polar = f"(({p1} extend 1) or ({p2} extend 1)) and elem H and (neighbor (elem N+O+S))"
-    if cmd.count_atoms(polar) == 0:
-        raise CmdException("no polar hydrogens; add them as in the using-pymol skill")
 
 
 _NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -1289,16 +1494,25 @@ def _index_set(cmd: Any, sel: str) -> set[AtomKey]:  # noqa: ANN401
     return {(obj, int(idx)) for obj, idx in cmd.index(sel)}
 
 
-def read_structure(cmd: Any, sel1: str, sel2: str, classes: Sequence[str], state: int) -> Structure:  # noqa: ANN401
-    """Read the selections, their one-bond extension and any external waters and metals.
+def read_structure(  # noqa: PLR0917  # the adapter passes its arguments in this order
+    cmd: Any,  # noqa: ANN401
+    sel1: str,
+    sel2: str,
+    classes: Sequence[str],
+    state: int,
+    hydrogens: str = "auto",
+) -> Structure:
+    """Read the selections' whole residues around their one-bond extension, and any external waters and metals.
 
-    Sides follow the spec: 1 and 2 for the selections (a hydrogen bonded to a selection atom
-    joins it), 3 for external waters and metals, 0 for every other atom read. Bonds to a metal
-    are dropped because PyMOL creates them from LINK and CONECT records and they would distort
-    the neighbour counts that perception uses; the metal detector works from distances.
+    The read is wider than the one-bond extension so that perception sees the bond graph it
+    needs: a selected backbone N's carbonyl O and the rest of an aromatic ring. Sides follow
+    the spec: 1 and 2 for the selections (a hydrogen bonded to a selection atom joins it), 3 for
+    external waters and metals, 0 for every other atom read. Bonds to a metal are dropped because
+    PyMOL creates them from LINK and CONECT records and they would distort the neighbour counts
+    that perception uses; the metal detector works from distances. Under ``heavy`` every
+    hydrogen is dropped.
     """
     p1, p2 = f"({sel1})", f"({sel2})"
-    parts = [f"{p1} extend 1", f"{p2} extend 1"]
     external = ""
     externals = []
     if "water_bridge" in classes:
@@ -1309,8 +1523,8 @@ def read_structure(cmd: Any, sel1: str, sel2: str, classes: Sequence[str], state
         externals.append(f"(({metal} {p1}) and ({metal} {p2}))")
     if externals:
         external = " or ".join(externals)
-        parts.append(external)
-    full = "(" + " or ".join(f"({part})" for part in parts) + ")"
+    extended = f"{p1} extend 1 or {p2} extend 1"
+    full = f"(byres ({extended}) or ({external}))" if external else f"(byres ({extended}))"
     set1, set2 = _index_set(cmd, p1), _index_set(cmd, p2)
     protein = _index_set(cmd, f"{full} and polymer.protein")
     waters = _index_set(cmd, f"{full} and solvent")
@@ -1318,7 +1532,9 @@ def read_structure(cmd: Any, sel1: str, sel2: str, classes: Sequence[str], state
 
     atoms: list[Atom] = []
     for obj in cmd.get_object_list(full):
-        model = cmd.get_model(f"{obj} and {full}", state)
+        # Restricting inside the byres keeps the string a plain byres selection for one object.
+        wanted = f"byres (({extended}) and {obj})" + (f" or (({external}) and {obj})" if external else "")
+        model = cmd.get_model(wanted, state)
         block = [
             Atom(
                 key=(obj, int(a.index)),
@@ -1343,9 +1559,14 @@ def read_structure(cmd: Any, sel1: str, sel2: str, classes: Sequence[str], state
             block[j].neighbors.append((block[i].key, int(b.order)))
         atoms.extend(block)
 
+    if hydrogens == "heavy":
+        hydrogen_keys = {a.key for a in atoms if a.elem == "H"}
+        atoms = [a for a in atoms if a.key not in hydrogen_keys]
+        for a in atoms:
+            a.neighbors = [(k, o) for k, o in a.neighbors if k not in hydrogen_keys]
     for a in atoms:
         a.side = _assign_side(a, set1, set2, external_set)
-    return Structure(atoms)
+    return Structure(atoms, hydrogens)
 
 
 def _assign_side(a: Atom, set1: set[AtomKey], set2: set[AtomKey], external: set[AtomKey]) -> int:
@@ -1360,25 +1581,6 @@ def _assign_side(a: Atom, set1: set[AtomKey], set2: set[AtomKey], external: set[
             if key in set2:
                 return 2
     return 3 if a.key in external else 0
-
-
-def ensure_ch_hydrogens(cmd: Any, sel1: str, sel2: str) -> bool:  # noqa: ANN401
-    """Add hydrogens to selected carbons that have none, and hide them.
-
-    :returns: Whether any hydrogens were added.
-    """
-    carbons = f"((({sel1}) or ({sel2})) and elem C)"
-    missing = f"({carbons} and not (neighbor elem H))"
-    if cmd.count_atoms(missing) == 0:
-        return False
-    holder = "hp_ch_missing"
-    before = cmd.count_atoms("elem H")
-    cmd.select(holder, missing, 0)
-    cmd.h_add(holder)
-    added = bool(cmd.count_atoms("elem H") > before)
-    cmd.hide("everything", f"(elem H and (neighbor {holder}))")
-    cmd.delete(holder)
-    return added
 
 
 def _color_key(row: Interaction) -> str:
@@ -1619,6 +1821,7 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
     name: str = "interactions",
     heavy: object = 0,
     quiet: object = 0,
+    hydrogens: object = "auto",
 ) -> list[dict[str, Any]]:
     """Classify, grade and draw the non-covalent interactions between two selections.
 
@@ -1628,20 +1831,22 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
     :param name: The prefix of every object made, and the group that holds them.
     :param heavy: 1 to draw donor dashes from the heavy atom instead of the hydrogen.
     :param quiet: 1 to suppress the printed table.
+    :param hydrogens: ``auto``, ``explicit`` or ``heavy``; ``heavy`` reads the structure without
+        hydrogens, so every class works from heavy atoms.
     :returns: One dict per interaction, with the keys ``class``, ``grade``, ``atoms1``,
         ``atoms2``, ``via``, ``measures``, ``note``, ``drawn`` and ``object``.
-    :raises CmdException: On a bad argument or ``name``, an empty or overlapping selection, a
-        model with no polar hydrogens, or an unknown class.
+    :raises CmdException: On a bad argument or ``name``, an empty or overlapping selection, or an
+        unknown class.
     """
     from pymol import cmd
 
     use_heavy = parse_flag(heavy, "heavy")
     be_quiet = parse_flag(quiet, "quiet")
+    mode = parse_hydrogens(hydrogens)
     chosen = parse_classes(classes)
     validate_name(cmd, name)
     validate(cmd, sel1, sel2)
-    added = ensure_ch_hydrogens(cmd, sel1, sel2) if CH_CLASSES & set(chosen) else False
-    s = read_structure(cmd, sel1, sel2, chosen, cmd.get_state())
+    s = read_structure(cmd, sel1, sel2, chosen, cmd.get_state(), mode)
     grid = Grid([a for a in s.atoms if a.side in (1, 2, 3)])
     rows: list[Interaction] = []
     for cls in chosen:
@@ -1650,8 +1855,6 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
     drawn = draw(cmd, name, rows, s)
     changed = apply_backbone_overrides(cmd, rows, drawn, s)
     extras = ["Backbone helper overrides: " + (", ".join(changed) if changed else "none")]
-    if CH_CLASSES & set(chosen):
-        extras.append("C-H hydrogens added: " + ("yes" if added else "no"))
     if not be_quiet:
         print(format_table(rows, drawn, extras, s))
     return [to_dict(row, drawn[i], s) for i, row in enumerate(rows)]

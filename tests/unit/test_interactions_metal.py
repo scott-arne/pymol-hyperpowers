@@ -196,7 +196,8 @@ def test_graded_row_contents():
     assert row.end2 == ("m", 10)
     assert row.side3 == ()
     assert row.measures == {"d": pytest.approx(2.30), "target": 2.03, "delta": pytest.approx(0.27)}
-    assert row.note == ""
+    # The fixture's residue has no bond above order 1 and the N counts implicitly.
+    assert row.note == "bond orders missing"
 
 
 def test_metal_on_side_two_swaps_the_ends():
@@ -370,13 +371,16 @@ def test_bidentate_note_with_explicit_metal_bonds():
     assert all("OH2 target used" not in r.note for r in rows)
 
 
-@pytest.mark.parametrize(("kind", "dtype"), [("backbone", "CO"), ("his", "HIS_N"), ("water", "OH2")])
-def test_metal_bonded_donor_rows_have_no_note(kind, dtype):
+@pytest.mark.parametrize(
+    ("kind", "dtype", "note"),
+    [("backbone", "CO", "bond orders missing"), ("his", "HIS_N", "bond orders missing"), ("water", "OH2", "")],
+)
+def test_metal_bonded_donor_rows_have_no_fallback_note(kind, dtype, note):
     m, s, grid, atoms = _site("ZN", kind, 2.05)
     bond(atoms, 0, 1)
     (row,) = m.detect_metal(s, grid)
     assert row.measures["target"] == m.METAL_TARGETS["ZN"][dtype]
-    assert row.note == ""
+    assert row.note == note
 
 
 # Each band's low end for the 8-metal column and for Na/K, with the target of a water O.
@@ -408,3 +412,29 @@ def test_metal_just_inside_the_outer_edge(metal, target, delta):
     d = _on_edge(target, delta)
     assert _grade(metal, "water", math.nextafter(d, 0.0)) == "poor"
     assert _grade(metal, "water", d + 0.01) is None
+
+
+def test_metal_row_tautomer_unknown():
+    m = load_script()
+    # A neutral imidazole with Kekule orders and no H: the coordinating N is tautomer unknown.
+    cx, r = 2.03 + 1.19, 1.19
+    ring = [
+        atom(
+            10 + i,
+            e,
+            (cx - r * math.cos(2 * math.pi * i / 5), r * math.sin(2 * math.pi * i / 5), 0.0),
+            side=2,
+            name=f"{e}{i}",
+            resn="HIS",
+            resi="7",
+            protein=True,
+        )
+        for i, e in enumerate(["N", "C", "N", "C", "C"])
+    ]
+    for i, order in enumerate([2, 1, 1, 2, 1]):
+        bond(ring, i, (i + 1) % 5, order)
+    zinc = atom(0, "ZN", (0.0, 0.0, 0.0), side=1, name="ZN", resn="ZN")
+    atoms = [zinc, *ring]
+    s = m.Structure(atoms)
+    (row,) = m.detect_metal(s, m.Grid(atoms))
+    assert "tautomer unknown" in row.note.split("; ")
