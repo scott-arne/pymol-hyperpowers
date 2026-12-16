@@ -1333,12 +1333,32 @@ def _object_name(name: str, row: Interaction) -> str | None:
     return f"{name}_{row.kind}_poor" if row.grade == "poor" else f"{name}_{row.kind}"
 
 
+def _release_foreign_members(cmd: Any, name: str, owned: Sequence[str]) -> None:  # noqa: ANN401
+    """Move every member of the group ``name`` that this command did not create to the top level.
+
+    PyMOL deletes a group's members along with the group, so anything a user put into the
+    group must leave it before the group is deleted. A nested group keeps its own members.
+    """
+    present = [n for n in cmd.get_names("all") if n != name]
+    for member, group in _group_of(cmd, present).items():
+        if group != name or member in owned:
+            continue
+        # ``ungroup`` on a group name acts on that group's members, so a nested group is
+        # raised instead, which keeps its members inside it.
+        if cmd.get_type(member) == "object:group":
+            cmd.group(member, action="raise")
+        else:
+            cmd.ungroup(member)
+
+
 def draw(cmd: Any, name: str, rows: Sequence[Interaction], s: Structure) -> dict[int, str | None]:  # noqa: ANN401, ARG001
     """Replace the group ``name`` with one distance object per class and visible grade group.
 
     :returns: The object name of each row by position, or ``None`` for a row that is not drawn.
     """
     owned = validate_name(cmd, name)
+    if name in cmd.get_names("all"):
+        _release_foreign_members(cmd, name, owned)
     for stale in owned:
         cmd.delete(stale)
     if name in cmd.get_names("all"):

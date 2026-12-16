@@ -444,6 +444,36 @@ def test_draw_rerun_replaces_members_then_draws():
     assert names.index("distance") > max(i for i, n in enumerate(names) if n == "delete")
 
 
+def test_draw_rerun_moves_foreign_members_out_before_deleting_the_group():
+    m = load_script()
+    stub = StubCmd(
+        objects={
+            "foo": "object:group",
+            "foo_hbond": "object:distance",
+            "my_obj": "object:molecule",
+            "other": "object:molecule",
+        },
+        groups={"foo_hbond": "foo", "my_obj": "foo", "other": ""},
+    )
+    row = m.Interaction("hbond", "good", (), (), {}, "", ("m", 1), ("m", 2))
+    m.draw(stub, "foo", [row], _structure())
+    calls = [(c[0], c[1][0]) for c in stub.calls if c[0] in ("ungroup", "delete")]
+    assert calls == [("ungroup", "my_obj"), ("delete", "foo_hbond"), ("delete", "foo")]
+    assert ("delete", "my_obj") not in calls
+
+
+def test_draw_moves_foreign_nested_group_out_without_deleting_it():
+    m = load_script()
+    stub = StubCmd(
+        objects={"foo": "object:group", "sub": "object:group", "sub_a": "object:molecule"},
+        groups={"sub": "foo", "sub_a": "sub"},
+    )
+    m.draw(stub, "foo", [], _structure())
+    moves = [(c[0], c[1][0], c[2]) for c in stub.calls if c[0] in ("ungroup", "group", "delete")]
+    # A group is raised to the top level; ungroup would act on its members instead.
+    assert moves == [("group", "sub", {"action": "raise"}), ("delete", "foo", {})]
+
+
 @pytest.mark.parametrize(
     ("objects", "groups"),
     [
