@@ -415,7 +415,8 @@ def charged_groups(s: Structure, side: int) -> list[ChargedGroup]:
     A charged atom joins the other same-element atoms bonded to the same central C, P
     or S, together with that central atom (carboxylate, guanidinium, phosphate). Two
     charged atoms sharing a central atom form one group. A charged atom with no such
-    partner (Lys NZ) is a group on its own.
+    partner (Lys NZ) is a group on its own. Every atom of a group is on ``side``: a
+    central atom on another side contributes neither itself nor its partners.
     """
     members = {a.key: a for a in s.side(side)}
     groups: list[set[AtomKey]] = []
@@ -424,7 +425,8 @@ def charged_groups(s: Structure, side: int) -> list[ChargedGroup]:
             continue
         group = {a.key}
         for central in s.bonded(a):
-            if central.elem.upper() not in _CENTRAL_ELEMENTS:
+            # An extension-only central atom (side 0) or one on the other side must not join the group.
+            if central.key not in members or central.elem.upper() not in _CENTRAL_ELEMENTS:
                 continue
             partners = [
                 p for p in s.bonded(central) if p.key in members and p.elem.upper() == a.elem.upper() and p is not a

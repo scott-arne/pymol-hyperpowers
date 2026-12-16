@@ -49,6 +49,14 @@ def test_grid_near_matches_brute_force():
         assert {a.key for a in grid.near(point, 4.0)} == expected
 
 
+def test_grid_near_radius_limited_to_cell():
+    m = load_script()
+    grid = m.Grid([atom(0, "C", (0, 0, 0), side=1)])
+    assert [a.key[1] for a in grid.near((3.0, 0, 0), grid.cell)] == [0]
+    with pytest.raises(ValueError, match="exceeds the grid cell"):
+        grid.near((0, 0, 0), grid.cell + 0.1)
+
+
 def test_benzene_is_one_aromatic_ring():
     m = load_script()
     atoms = _benzene()
@@ -186,6 +194,23 @@ def test_carboxylate_group():
     assert {a.key[1] for a in group.heteroatoms} == {1, 2}
     assert group.center == pytest.approx(m.centroid([a.coord for a in group.atoms]))
     assert group.label() == "B/ASP 29/-"
+
+
+@pytest.mark.parametrize("central_side", [0, 2])
+def test_charged_group_atoms_stay_on_requested_side(central_side):
+    m = load_script()
+    atoms = [
+        atom(0, "C", (0, 0, 0), side=central_side, name="CG"),
+        atom(1, "O", (1.2, 0.5, 0), side=1, charge=-1, name="OD1"),
+        atom(2, "O", (-1.2, 0.5, 0), side=1, name="OD2"),
+    ]
+    bond(atoms, 0, 1)
+    bond(atoms, 0, 2, 2)
+    groups = m.charged_groups(m.Structure(atoms), 1)
+    assert len(groups) == 1
+    assert {a.key[1] for a in groups[0].atoms} == {1}
+    assert all(a.side == 1 for a in groups[0].atoms)
+    assert groups[0].charge == -1
 
 
 def test_guanidinium_group():
