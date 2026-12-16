@@ -1,0 +1,91 @@
+import subprocess
+
+import pytest
+
+from support.interactions import SCRIPT_PATH, atom, bond, load_script
+from support.py310 import python310
+
+IMPORT_BY_PATH = (
+    "import importlib.util, sys\n"
+    "spec = importlib.util.spec_from_file_location('pymol_interactions', sys.argv[1])\n"
+    "module = importlib.util.module_from_spec(spec)\n"
+    "sys.modules[spec.name] = module\n"
+    "spec.loader.exec_module(module)\n"
+    "print('ok')\n"
+)
+
+
+def test_band_low_end_included_high_end_excluded():
+    m = load_script()
+    bands = (("good", 1.7, 2.1), ("medium", 2.1, 2.5), ("poor", 2.5, 2.8))
+    assert m.grade_value(bands, 1.7) == "good"
+    assert m.grade_value(bands, 2.1) == "medium"
+    assert m.grade_value(bands, 2.5) == "poor"
+    assert m.grade_value(bands, 2.8) is None
+    assert m.grade_value(bands, 1.69) is None
+
+
+def test_angle_band_ending_at_180_includes_180():
+    m = load_script()
+    assert m.grade_value((("good", 150.0, 180.0),), 180.0) == "good"
+
+
+def test_open_top_band_is_unbounded():
+    m = load_script()
+    assert m.grade_value((("poor", 3.0, m.math.inf),), 1.0e6) == "poor"
+
+
+def test_worst_grade_and_missing_criterion():
+    m = load_script()
+    assert m.worst(["good", "poor", "medium"]) == "poor"
+    assert m.worst(["good", None]) is None
+
+
+def test_vectors():
+    m = load_script()
+    assert m.angle((1, 0, 0), (0, 0, 0), (0, 1, 0)) == pytest.approx(90.0)
+    assert m.plane_deviation([(0, 0, 0.1), (1, 0, -0.1), (1, 1, 0.1), (0, 1, -0.1)]) == pytest.approx(0.1, abs=1e-6)
+    n = m.newell_normal([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)])
+    assert abs(n[2]) == pytest.approx(1.0)
+    assert m.vector_angle((1, 0, 0), (-1, 0, 0)) == pytest.approx(180.0)
+    assert m.centroid([(0, 0, 0), (2, 2, 2)]) == (1.0, 1.0, 1.0)
+
+
+def test_structure_lookup_and_neighbours():
+    m = load_script()
+    atoms = [
+        atom(1, "C", (0, 0, 0), side=1, name="CA", resn="ASP", resi="29", chain="B"),
+        atom(2, "O", (1.2, 0, 0), side=1),
+        atom(3, "H", (0, 1, 0), side=1),
+    ]
+    bond(atoms, 0, 1, 2)
+    bond(atoms, 0, 2)
+    s = m.Structure(atoms)
+    assert s.get(("m", 1)) is atoms[0]
+    assert atoms[0].label() == "B/ASP 29/CA"
+    assert [a.key for a in s.bonded(atoms[0])] == [("m", 2), ("m", 3)]
+    assert [a.key for a in s.heavy_neighbors(atoms[0])] == [("m", 2)]
+    assert [a.key for a in s.hydrogens(atoms[0])] == [("m", 3)]
+    assert len(s.side(1)) == 3
+    assert s.side(2) == []
+
+
+def test_script_compiles_under_python_310():
+    interpreter = python310()
+    result = subprocess.run(
+        [interpreter, "-I", "-m", "py_compile", str(SCRIPT_PATH)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_script_imports_under_python_310_without_pymol():
+    interpreter = python310()
+    result = subprocess.run(
+        [interpreter, "-I", "-c", IMPORT_BY_PATH, str(SCRIPT_PATH)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"

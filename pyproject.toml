@@ -32,6 +32,7 @@ extend-exclude = ["docs"]  # the spec and plan are prose; ruff would reformat th
 [tool.ruff.per-file-target-version]
 # PyMOL embeds Python 3.10, and the plugin runs inside it.
 "src/pymol_hyperpowers/plugin.py" = "py310"
+"skills/highlighting-interactions/scripts/pymol_interactions.py" = "py310"
 
 [tool.ruff.lint]
 select = ["ALL"]
@@ -66,11 +67,14 @@ ignore = [
 # parameters become its named arguments, so PyMOL-sized argument lists stay as they are.
 "src/pymol_hyperpowers/tools/*.py" = ["A002", "PLR0917"]
 "src/pymol_hyperpowers/cli.py" = ["T201"]
+# A standalone script run inside PyMOL: it prints the interaction table (T201), imports PyMOL
+# lazily so that it loads without PyMOL (PLC0415), and sits outside any package (INP001).
+"skills/highlighting-interactions/scripts/pymol_interactions.py" = ["T201", "PLC0415", "INP001"]
 
 [tool.mypy]
 strict = true
 python_version = "3.12"
-files = ["src"]
+files = ["src", "skills/highlighting-interactions/scripts/pymol_interactions.py"]
 
 [[tool.mypy.overrides]]
 # PyMOL, chempy and numpy exist only inside PyMOL; the plugin imports them lazily.
