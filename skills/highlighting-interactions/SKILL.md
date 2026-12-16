@@ -9,7 +9,7 @@ description: Use when showing, highlighting, analysing or grading interactions b
 
 A classifier script ships with this skill. `interactions` finds the non-covalent interactions between two selections, grades each one Good, Medium or Poor against literature geometry, draws it in a colour that names its class, and prints a table. Report from that table. Do not measure distances and angles by hand, and do not invent thresholds: the script already applies the criteria, and measuring by hand has gone wrong (a halogen bond's C-X...A angle read at the wrong atom made a good bond look poor).
 
-"Like Maestro" means the interaction colours in the legend below, not a black background or carbon colours.
+"Like Maestro" means the interaction colours in the legend below. A black background and Maestro-like carbon colours may go on top, but on their own they are not Maestro-style.
 
 A request from the user overrides any default here.
 
@@ -106,7 +106,7 @@ The first six colours, plus `aromatic_hbond` and the clash colours, follow Maest
 |---|---|---|
 | Ligand charges not set | No ligand salt bridge or cation-pi, silently | `alter` the ligand's carboxylate, amine and so on before calling, even when the user wants it quick |
 | Measuring angles by hand | Wrong atom: the halogen-bond angle taken at the acceptor instead of the halogen, a Good bond called Poor | Report the grade the table gives |
-| Colouring every class yellow, or reading "Maestro-style" as a background | Classes cannot be told apart | Use the legend; the script sets the colours |
+| Colouring every class yellow, or reading "Maestro-style" as only a background | Classes cannot be told apart | Use the legend; the script sets the colours |
 | Quoting your own rules of thumb for grades | Ungrounded thresholds | The bands are in `criteria.md`; cite them |
 | Selections that share atoms | Error: the selections overlap | Make them disjoint, for example `site` as `byres (polymer.protein within 4 of lig)` and `lig` as the ligand only |
 | Enabling the Poor objects unasked | The picture is cluttered with contacts the user did not ask for | Leave them disabled; mention them from the table |
