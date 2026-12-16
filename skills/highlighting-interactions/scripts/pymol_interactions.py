@@ -25,7 +25,7 @@ except ImportError:
 
 Vec = tuple[float, float, float]
 AtomKey = tuple[str, int]
-ResidueKey = tuple[str, str, str, str]
+ResidueKey = tuple[str, str, str, str, str]
 Bands = tuple[tuple[str, float, float], ...]
 
 HYDROGEN_MODES: tuple[str, ...] = ("auto", "explicit", "heavy")
@@ -147,6 +147,7 @@ class Atom:
     is_water: bool = False
     is_protein: bool = False
     neighbors: list[tuple[AtomKey, int]] = field(default_factory=list)
+    segi: str = ""
 
     def label(self) -> str:
         """Return ``chain/resn resi/name``, for example ``B/ASP 29/N``."""
@@ -276,7 +277,7 @@ def is_polar_h(s: Structure, a: Atom) -> bool:
 
 
 def _residue_key(a: Atom) -> ResidueKey:
-    return (a.key[0], a.chain, a.resi, a.resn)
+    return (a.key[0], a.segi, a.chain, a.resi, a.resn)
 
 
 def _residue_info(s: Structure, a: Atom) -> tuple[int, bool, bool]:
@@ -1550,6 +1551,7 @@ def read_structure(  # noqa: PLR0917  # the adapter passes its arguments in this
                 resn=a.resn,
                 resi=str(a.resi),
                 chain=a.chain,
+                segi=getattr(a, "segi", ""),
                 coord=(float(a.coord[0]), float(a.coord[1]), float(a.coord[2])),
                 formal_charge=int(a.formal_charge),
                 vdw=float(a.vdw),

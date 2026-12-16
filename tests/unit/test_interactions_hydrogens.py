@@ -255,6 +255,42 @@ def test_heavy_mode_ignores_placed_h():
     assert {a.name: m.hydrogen_count(s, a) for a in stripped if a.elem == "O"} == {"OG": 1, "O": 0, "OD": 1}
 
 
+def _segment_ser(first, segi, *, with_h=False, double=False):
+    """CA CB OG [HG] of one Ser-like residue in segment ``segi``; ``double`` adds a C=O."""
+    elems = ["C", "C", "O"] + (["H"] if with_h else []) + (["C", "O"] if double else [])
+    names = ["CA", "CB", "OG"] + (["HG"] if with_h else []) + (["C", "O"] if double else [])
+    atoms = [
+        atom(first + i, e, (1.5 * i, 0.0, 0.0), side=1, name=n, resn="SER", resi="5", chain="A", segi=segi)
+        for i, (e, n) in enumerate(zip(elems, names, strict=True))
+    ]
+    bond(atoms, 0, 1)
+    bond(atoms, 1, 2)
+    if with_h:
+        bond(atoms, 2, 3)
+    if double:
+        bond(atoms, 0, len(atoms) - 2)
+        bond(atoms, len(atoms) - 2, len(atoms) - 1, 2)
+    return atoms
+
+
+def test_segments_do_not_share_residue_stats():
+    m = load_script()
+    seg_a = _segment_ser(0, "SA", with_h=True)
+    seg_b = _segment_ser(10, "SB")
+    s = m.Structure(seg_a + seg_b)
+    # Segment B has no placed H, so its OG keeps the implicit count instead of inheriting A's zero.
+    assert m.hydrogen_count(s, seg_a[2]) == 1
+    assert m.hydrogen_count(s, seg_b[2]) == 1
+
+    with_order = _segment_ser(20, "SA", double=True)
+    singles = _segment_ser(30, "SB", double=True)
+    for a in singles:
+        a.neighbors = [(k, 1) for k, _o in a.neighbors]
+    s = m.Structure(with_order + singles)
+    assert not m.lacks_bond_orders(s, with_order[0])
+    assert m.lacks_bond_orders(s, singles[0])
+
+
 def test_structure_default_mode_is_auto():
     m = load_script()
     assert m.Structure([]).hydrogen_mode == "auto"
