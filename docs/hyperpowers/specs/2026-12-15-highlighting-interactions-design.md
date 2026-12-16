@@ -25,7 +25,7 @@ The Python package does not change. The base spec forbids prescriptive science i
 - **Detection limits are the outer edges of the Poor bands, not Maestro's cutoffs.** Each class has its own grading bands, so a separate detection cutoff would only add a second number to keep in step with them. Where this differs from Maestro (π–cation: 6.0 Å here, 6.6 Å in Maestro), `criteria.md` says so.
 - **Each criterion is graded separately; the interaction takes its worst criterion grade.** An interaction outside every band of any one criterion is not reported. This keeps one rule for every class and makes each band table read the same way. Rejected: weighted scores, which need weights that no source gives.
 - Superseded (2026-12-16) by the **hydrogen-handling** decision at the end of this list. **The classifier needs polar hydrogens in the model and stops with an error when there are none.** Donor and acceptor perception counts the hydrogens on N and O. A Lys NZ with three H, an amide N with one and a pyridine N with none cannot be told apart reliably from heavy atoms alone in a ligand with no bond orders. The error names the `using-pymol` hydrogen steps. When the user asked for no hydrogens, `heavy=1` grades from the hydrogens but draws the dashes from the donor heavy atom, so the hydrogens can stay hidden. Rejected: a heavy-atom fallback that guesses donors, which silently grades the wrong pairs.
-- **The script reads each selection extended by one bond (`(sel) extend 1`).** Hydrogens bonded to a selection's atoms belong to that side, even when the selection was named before `h_add` and so lacks them (the stale-selection trap described in `using-pymol`).
+- **The script reads each selection extended by one bond (`(sel) extend 1`).** Correction (2026-12-16): sides are still assigned this way, but the model read also includes whole residues around the extended selections as perception context (Adapter step 4). Hydrogens bonded to a selection's atoms belong to that side, even when the selection was named before `h_add` and so lacks them (the stale-selection trap described in `using-pymol`).
 - Superseded (2026-12-16) by the **C–H without `h_add`** decision at the end of this list. **Classes that need C–H hydrogens add them when they are missing.** These are the aromatic C–H···O/N and CH–π classes. The script runs `h_add` on the carbons of both selections, hides the new hydrogens and prints that it did so. `using-pymol` allows nonpolar hydrogens in the model as long as they are hidden. Rejected: computing virtual hydrogens, which is exact for aromatic C–H but ambiguous for CH2 and CH3.
 - **The two selections must not share atoms.** The script stops with an error if they overlap. With disjoint sides each pair is counted once and no intra-residue pair can appear. Rejected: deduplicating overlapping selections.
 - **The script turns the side-chain helper off for backbone atoms in drawn interactions.** `using-pymol` rule 4 shows a backbone atom only when it takes part in a highlighted interaction. The script knows which atoms those are, so for each drawn interaction it turns the helper off for that backbone atom, its hydrogen and the path to CA, and prints what it changed. Poor interactions do not trigger it. Rejected: leaving this to the agent, which needs two `iterate` checks that the script has already done.
@@ -183,11 +183,13 @@ After the table come:
   - **Charged groups:** an atom with a nonzero formal charge, plus its resonance partners. These are the other atoms of the same element bonded to the same central C, P or S, together with that central atom. A carboxylate is {C, O, O}, a guanidinium {CZ, NE, NH1, NH2} and Lys {NZ}. The group's sign is the sum of the formal charges, and its centroid is the mean of its atoms. Two charged atoms that share a central atom form one group.
   - **Metal:** element Na, K, Mg, Ca, Mn, Fe, Co, Ni, Cu or Zn.
 - **Grading:** a band table maps a criterion to an ordered list of `(grade, low, high)` intervals. Grading a measure returns the first interval containing it, or nothing. An interaction's grade is the worst grade across its criteria. If any criterion returns nothing, the pair is not an interaction.
-- **Detectors:** one function per class, `detect_<class>(structure, grid) -> list[Interaction]`. Each finds candidate pairs across the two sides and computes the measures. It then grades them, fills the note, and records the atoms to draw between. Rings and centroids are drawn as centroid points.
+- **Detectors:** one function per class, `detect_<class>(structure, grid) -> list[Interaction]`. Each finds candidate pairs across the two sides and computes the measures. It then grades them, fills the note, and records the atoms to draw between. Rings and centroids are drawn as centroid points. The `hydrogens` mode is an attribute of the structure, `Structure.hydrogens` (default `"auto"`), set by the adapter when it reads the model, so every detector that depends on the mode (`hbond`, `aromatic_hbond`, `ch_pi`, `water_bridge`, `clash`) reads it there and the detector signature does not change (amended 2026-12-16).
 
 ### Hydrogen handling (added 2026-12-16)
 
 This subsection defines the hydrogen count used by Perception and which hydrogens each class grades with, for the three `hydrogens` modes. Under `heavy` the structure is read without hydrogens, so no detector sees them.
+
+**Perception context.** Hydrogen counts, planar-N tests, virtual H, aromatic-ring membership of an acceptor or donor, the five-membered-ring rule and acceptor planes all use every atom the adapter read, whatever its side. Side numbers decide only which atoms take part in an interaction. So an atom-limited selection (one backbone N, say) is perceived exactly as it is when its whole residue is selected.
 
 **Hydrogen count of an N, O or S.**
 
@@ -223,15 +225,19 @@ A placed H on a rotatable donor is ignored under `auto` for grading, drawing and
   - sp3 with two heavy neighbours u₁ and u₂: with b the unit vector along −(u₁ + u₂) and n the unit vector along u₁ × u₂, the two H are at 1.08·(cos 54.75°·b ± sin 54.75°·n), the tetrahedral pair.
 - A **methyl** carbon (sp3, one heavy neighbour) is rotatable. Only `ch_pi` can use one; it is graded by the heavy-atom CH–π rule.
 
-Rows that use a virtual C–H carry `virtual H`; rows from a methyl graded from heavy atoms carry `graded from heavy atoms`.
+Rows that use a virtual C–H carry `virtual H`; rows from a methyl graded from heavy atoms carry `graded from heavy atoms`. Both are drawn from the C, since there is no placed H to draw to.
+
+**Notes on one row.** A row can need several notes. They are joined with `"; "` in this order, each at most once: the grading basis (`virtual H` or `graded from heavy atoms`), `either may donate`, `tautomer unknown`, `bond orders missing`, then the class's own notes in the order its section gives them (for H-bonds: `charge-assisted` or `short charge-assisted (Steiner strong)`, or `shorter than typical; check for a clash`).
+
+**Counts in the table footer.** A row counts as graded from heavy atoms when its note contains `graded from heavy atoms`, and as using a virtual H when it contains `virtual H`.
 
 ### Adapter (PyMOL)
 
 1. Normalise the arguments: `heavy` and `quiet` arrive as strings when the command is typed (`"0"` is truthy), so each is converted with `int()` and must be 0 or 1; `classes` is split on `+` and validated; `hydrogens` is stripped, lowercased and must be one of the three modes.
 2. Check the selections: they are non-empty and disjoint. (Polar hydrogens are no longer required.)
 3. Removed 2026-12-16: the script no longer runs `h_add` (decision: C–H without `h_add`).
-4. Read `cmd.get_model(f"({sel1}) extend 1 or ({sel2}) extend 1 or <external>", state)`, where `<external>` is the water and metal selection below. Assign sides: atoms in `(sel1) extend 1` that are in `sel1` or are hydrogens bonded to a `sel1` atom are side 1, likewise side 2; external waters and metals are side 3; every other atom read is side 0. Under `hydrogens=heavy`, hydrogens are dropped here.
-5. Run the detectors, passing the `hydrogens` mode to those that grade from hydrogens.
+4. Read `cmd.get_model(f"byres (({sel1}) extend 1 or ({sel2}) extend 1) or <external>", state)`, where `<external>` is the water and metal selection below. Correction (2026-12-16): this read `({sel1}) extend 1 or ({sel2}) extend 1`, which cuts the bond graph that hydrogen perception needs: a selected backbone N's carbonyl O, the rest of an aromatic ring. Whole residues around the extended selections supply it, including the neighbouring residue across a peptide bond. Assign sides: atoms in `(sel1) extend 1` that are in `sel1` or are hydrogens bonded to a `sel1` atom are side 1, likewise side 2; external waters and metals are side 3; every other atom read is side 0. Under `hydrogens=heavy`, hydrogens are dropped here.
+5. Set `Structure.hydrogens` to the mode and run the detectors.
 6. Delete the old group.
 7. Make the pseudoatoms and add the distances.
 8. Set the colours, hide the labels and disable the Poor objects.
@@ -570,7 +576,7 @@ The donor is a carbonyl O, and the acceptor is the carbonyl C of a C=O on the ot
 
 ### Water bridge (`water_bridge`, guide 2)
 
-A bridge is one water O with one polar leg to each side. A leg runs from an N or O donor or acceptor on that side to the water O. Each leg is graded by its distance; a leg whose atom is a donor with a hydrogen must also have D–H···Ow ≥ 100° (PLIP's θ). Since 2026-12-16 that check uses a placed H the mode trusts or a virtual H (Hydrogen handling); a rotatable donor, and every donor under `hydrogens=heavy`, has no H to check, and its leg is graded by distance alone. Legs drawn from a virtual or rotatable donor start at the donor heavy atom. The bridge takes the grade of its worse leg.
+A bridge is one water O with one polar leg to each side. A leg runs from an N or O donor or acceptor on that side to the water O. Each leg is graded by its distance; a leg whose atom is a donor with a hydrogen must also have D–H···Ow ≥ 100° (PLIP's θ). Since 2026-12-16 that check uses a placed H the mode trusts or a virtual H (Hydrogen handling); a rotatable donor, and every donor under `hydrogens=heavy`, has no H to check, and its leg is graded by distance alone. Legs drawn from a virtual or rotatable donor start at the donor heavy atom. A bridge with a leg that used a virtual H carries the note `virtual H` once; a leg graded by distance alone adds no note, because acceptor legs have always been graded that way. The bridge takes the grade of its worse leg.
 
 | Criterion | Good | Medium | Poor |
 |---|---|---|---|
@@ -692,7 +698,10 @@ The work is one plan in three stages, each ending with its tests passing:
     - virtual H positions: a backbone N–H on the external bisector at 1.01 Å, an Arg NH₂ pair at 120° in the guanidinium plane, an aromatic C–H on the bisector at 1.08 Å, and an sp3 CH₂ pair at the tetrahedral angles;
     - the heavy-atom table's band edges (X–D···A at 89.5, 129.5, 143.5 and 150.5; a water donor with no X–D···A), the charge-assisted rule on it, and the both-directions rule (two hydroxyls give one row with `either may donate`);
     - under `auto`, a hydroxyl with a misplaced H (the 1HSG MK1 geometry: H···A–X 89°) is still found from heavy atoms; under `explicit` it is not;
-    - the methyl CH–π heavy rule at the 2.1 Å projection edge.
+    - the methyl CH–π heavy rule at the 2.1 Å projection edge;
+    - note composition: a row that is rotatable, `either may donate`, `bond orders missing` and charge-assisted carries those notes in the stated order, joined with `"; "`;
+    - `clash` under `auto` leaves out a placed hydroxyl H that `explicit` reports;
+    - perception context: an amide N whose carbonyl O is side 0 is still planar.
   - **Detectors:** each graded class gets synthetic geometries for Good, Medium and Poor, plus one miss just outside the bands; `clash` gets bad, ugly and a miss; `metal` also gets an ungraded pair (Mg and N). They are built from ideal coordinates, for example a formamide dimer, a chlorobenzene–carbonyl pair at set angles, a benzene dimer at set offsets, a Zn site and a guanidinium–carboxylate pair.
   - **Errors:** an empty `sel1`, an empty `sel2`, overlapping selections, an unknown class, `heavy` or `quiet` other than 0 or 1, and a `hydrogens` value other than the three modes each raise their error. A model with no hydrogens raises nothing (amended 2026-12-16). These run against a small fake standing in for the adapter's model reader.
 - **Python 3.10:** run the script under the interpreter from `support.py310.python310()`. It compiles, imports with no PyMOL present, and classifies one synthetic H-bond. This is the same pattern as the plugin tests.
@@ -720,7 +729,8 @@ The work is one plan in three stages, each ending with its tests passing:
     - a water outside both selections bridges them, and a Zn outside both selections is graded against both sides;
     - an Mg–N contact returns `ungraded`, `drawn` false and `object` None;
     - `clash` creates `_clash_bad` and `_clash_ugly` with their two colours;
-    - requesting `ch_pi` on a model without C–H hydrogens finds the contact from a virtual H and leaves the model's atom count unchanged (amended 2026-12-16; it first said the script adds and hides hydrogens);
+    - requesting `ch_pi` on a model without C–H hydrogens finds the methyl contact from heavy atoms, with `graded from heavy atoms` in its note, and leaves the model's atom count unchanged (amended 2026-12-16; it first said the script adds and hides hydrogens);
+    - an atom-limited selection (a backbone N and its H only) gives the same `hbond` row, with the same grade and note, as selecting the whole residue, under `auto` and under `heavy`;
     - `hydrogens=heavy` and `hydrogens=explicit`, typed, are accepted, and `hydrogens=none` raises the error naming the three modes;
     - helper overrides are applied for a backbone N–H donor, a backbone O acceptor, and a backbone carbonyl C endpoint (an `n_pi_star` contact), each with its path to CA.
 - **Skill tests (the hyperpowers:writing-skills cycle, the same procedure used for `using-pymol`):** each scenario runs as a fresh subagent on a headless or GUI PyMOL session; the transcript and the final screenshot are kept in the SDD workspace as evidence.
