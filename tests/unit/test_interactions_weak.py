@@ -395,6 +395,23 @@ def test_ch_pi_methyl_heavy():
     assert [r.grade for r in _pi_rows(kind="methyl", c_cen=4.1, c_proj=2.0)] == ["medium"]
 
 
+def test_ch_pi_nitrile_is_not_methyl():
+    m, s, grid, atoms = ch_pi_case(kind="methyl")
+    (row,) = m.detect_ch_pi(s, grid)
+    assert row.note == "graded from heavy atoms"
+    # The same geometry with the C-C bond at order 3 and a terminal N: a nitrile carbon.
+    atoms[7] = atom(7, "N", atoms[7].coord, side=0, name="NN", resn="LIG")
+    atoms[6].neighbors.clear()
+    atoms[7].neighbors.clear()
+    bond(atoms, 6, 7, order=3)
+    nitrile = m.Structure(atoms, "auto")
+    assert m.detect_ch_pi(nitrile, m.Grid(nitrile.side(1) + nitrile.side(2))) == []
+    assert m.virtual_hydrogens(nitrile, atoms[6]) == []
+    heavy = m.Structure(atoms, "heavy")
+    assert m.detect_ch_pi(heavy, m.Grid(heavy.side(1) + heavy.side(2))) == []
+    assert [r.note for r in _pi_rows(kind="methyl", mode="heavy")] == ["graded from heavy atoms"]
+
+
 def test_ch_pi_methyl_placed_h_ignored_under_auto():
     # The placed H points away from the ring: its own geometry would give no row.
     (row,) = _pi_rows(kind="methyl", away_h=True, mode="auto")

@@ -1056,8 +1056,12 @@ def virtual_hydrogens(s: Structure, a: Atom) -> list[Vec]:
 
 
 def _is_methyl(s: Structure, a: Atom) -> bool:
-    """Return whether ``a`` is an sp3 carbon with one heavy neighbour."""
-    return a.elem.upper() == "C" and len(_covalent_heavy(s, a)) == 1 and not _is_sp2_atom(s, a)
+    """Return whether ``a`` is a carbon with one heavy neighbour whose valence takes three hydrogens.
+
+    The valence count, not the placed hydrogens, decides: a nitrile, alkyne or carbonyl carbon
+    fills its valence with fewer than three and so is not a rotatable methyl.
+    """
+    return a.elem.upper() == "C" and len(_covalent_heavy(s, a)) == 1 and _implicit_count(s, a) == _RING_DEGREE + 1
 
 
 def trusted_hydrogens(s: Structure, a: Atom) -> list[Atom]:
@@ -1905,6 +1909,7 @@ _MEASURE_LABELS = {
     "c_a": "C..A",
     "c_cen": "C..cen",
     "ch_cen": "C-H..cen",
+    "proj": "H proj",
     "c_proj": "C proj",
     "f_c": "F..C",
     "f_c_o": "F..C=O",

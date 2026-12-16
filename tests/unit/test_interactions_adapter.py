@@ -832,3 +832,9 @@ def test_format_table_heavy_angles_print_as_integers():
     assert "X-D..A 112" in text
     assert "D..A-X 125" in text
     assert "112.4" not in text
+
+
+def test_format_table_labels_the_h_projection():
+    m = load_script()
+    row = m.Interaction("ch_pi", "good", ("a",), ("b",), {"proj": 0.5}, "", ("m", 1), ("m", 2))
+    assert "H proj 0.50" in m.format_table([row], {0: "t_ch_pi"}, [], _structure())
