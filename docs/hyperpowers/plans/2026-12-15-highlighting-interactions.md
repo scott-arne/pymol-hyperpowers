@@ -535,7 +535,7 @@ def test_script_imports_under_python_310_without_pymol():  # -I import by path p
 - Consumes: `Atom`, `Structure`, `aromatic_rings`, `charged_groups`, `is_donor`, `is_acceptor`, `is_sp2_acceptor`, `donor_type`, `validate`, `read_structure`, `ensure_ch_hydrogens` and `interactions` (Tasks 1–7).
 - Produces:
   - `HYDROGEN_MODES: tuple[str, ...] = ("auto", "explicit", "heavy")`.
-  - `Structure.__init__(self, atoms: Iterable[Atom], hydrogens: str = "auto")`, storing `self.hydrogens`. Existing callers keep working unchanged.
+  - `Structure.__init__(self, atoms: Iterable[Atom], hydrogen_mode: str = "auto")`, storing `self.hydrogen_mode`. The name avoids the existing `Structure.hydrogens(atom)` method, which keeps its meaning (placed hydrogens bonded to an atom). Existing callers keep working unchanged.
   - `parse_hydrogens(value: object) -> str`: strips and lowercases; anything not in `HYDROGEN_MODES` raises `CmdException("hydrogens must be one of auto, explicit, heavy")`.
   - `perception_rings(s: Structure) -> list[Ring]`: aromatic rings over every atom in the structure, whatever its side, cached on the structure. `aromatic_rings(s, side)` is unchanged and still serves the π classes.
   - `hydrogen_count(s: Structure, a: Atom) -> int` for N, O, S and C, following the spec's Hydrogen handling rules (placed count when the residue has placed H and the mode is not `heavy`; otherwise implicit from the target valence, formal charge and bond orders, order 4 counting 1.5, rounded down, floored at 0; the five-membered-ring override; carbons use their own placed H when they have any).
@@ -570,7 +570,7 @@ Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), supe
   - `test_halogen_row_bond_orders_missing` (in `tests/unit/test_interactions_aromatic.py`): a Good C–Cl···O halogen bond whose acceptor O is in a ligand residue with no bond above order 1 → the row's note contains `bond orders missing`.
   - `test_metal_row_tautomer_unknown` (in `tests/unit/test_interactions_metal.py`): a Zn at 2.03 Å from a neutral imidazole N with no H → the metal row's note contains `tautomer unknown`.
   - `test_hydroxyl_sp2_by_bond_order`: under an all-implicit residue that has bond orders, an O with an order-1 bond to a carbon with three heavy neighbours is not sp2; a C=O oxygen is.
-  - In `tests/unit/test_interactions_adapter.py`: `test_parse_hydrogens` ("auto", " Heavy ", "explicit" accepted and normalised; "none" and 1 raise the message above); replace the polar-hydrogen error case with `test_no_hydrogens_is_not_an_error` (the stub reports zero polar H and `validate` returns); `test_read_structure_selection_text` asserts the `get_model` selection string starts with `byres ((` and keeps both user selections parenthesised; `test_heavy_mode_drops_hydrogens` (a stub model with H returns a structure with none and `hydrogens == "heavy"`).
+  - In `tests/unit/test_interactions_adapter.py`: `test_parse_hydrogens` ("auto", " Heavy ", "explicit" accepted and normalised; "none" and 1 raise the message above); replace the polar-hydrogen error case with `test_no_hydrogens_is_not_an_error` (the stub reports zero polar H and `validate` returns); `test_read_structure_selection_text` asserts the `get_model` selection string starts with `byres ((` and keeps both user selections parenthesised; `test_heavy_mode_drops_hydrogens` (a stub model with H returns a structure with none and `hydrogen_mode == "heavy"`).
 
 - [ ] **Step 2: Run `uv run pytest tests/unit/test_interactions_hydrogens.py tests/unit/test_interactions_adapter.py -v`.** Expected: FAIL (names not defined; the old error still raised).
 
@@ -594,7 +594,7 @@ Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), supe
 - Test: `tests/unit/test_interactions_hydrogens.py`, `tests/unit/test_interactions_polar.py`, `tests/unit/test_interactions_adapter.py`
 
 **Interfaces:**
-- Consumes: `hydrogen_count`, `is_tautomer_unknown`, `lacks_bond_orders`, `perception_rings`, `compose_note`, `perception_notes`, `Structure.hydrogens` and `parse_hydrogens` (Task 8); `grade_hbond`, `detect_hbond` and `format_table` (Tasks 3 and 6).
+- Consumes: `hydrogen_count`, `is_tautomer_unknown`, `lacks_bond_orders`, `perception_rings`, `compose_note`, `perception_notes`, `Structure.hydrogen_mode` and `parse_hydrogens` (Task 8); `grade_hbond`, `detect_hbond` and `format_table` (Tasks 3 and 6).
 - Produces:
   - `is_planar_n(s: Structure, a: Atom) -> bool`, per the spec.
   - `virtual_hydrogens(s: Structure, a: Atom) -> list[Vec]`: the virtual H positions for a planar N with a fixed pattern (N–H 1.01 Å) and for a carbon whose H positions are fixed (C–H 1.08 Å: sp2 with one or two heavy neighbours, sp3 with two or three), in the spec's constructions; `[]` for anything else, including a methyl carbon and every O and S. The count returned equals `hydrogen_count` for the patterns it covers.

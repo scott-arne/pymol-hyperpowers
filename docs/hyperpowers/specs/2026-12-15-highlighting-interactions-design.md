@@ -183,7 +183,7 @@ After the table come:
   - **Charged groups:** an atom with a nonzero formal charge, plus its resonance partners. These are the other atoms of the same element bonded to the same central C, P or S, together with that central atom. A carboxylate is {C, O, O}, a guanidinium {CZ, NE, NH1, NH2} and Lys {NZ}. The group's sign is the sum of the formal charges, and its centroid is the mean of its atoms. Two charged atoms that share a central atom form one group.
   - **Metal:** element Na, K, Mg, Ca, Mn, Fe, Co, Ni, Cu or Zn.
 - **Grading:** a band table maps a criterion to an ordered list of `(grade, low, high)` intervals. Grading a measure returns the first interval containing it, or nothing. An interaction's grade is the worst grade across its criteria. If any criterion returns nothing, the pair is not an interaction.
-- **Detectors:** one function per class, `detect_<class>(structure, grid) -> list[Interaction]`. Each finds candidate pairs across the two sides and computes the measures. It then grades them, fills the note, and records the atoms to draw between. Rings and centroids are drawn as centroid points. The `hydrogens` mode is an attribute of the structure, `Structure.hydrogens` (default `"auto"`), set by the adapter when it reads the model, so every detector that depends on the mode (`hbond`, `aromatic_hbond`, `ch_pi`, `water_bridge`, `clash`) reads it there and the detector signature does not change (amended 2026-12-16).
+- **Detectors:** one function per class, `detect_<class>(structure, grid) -> list[Interaction]`. Each finds candidate pairs across the two sides and computes the measures. It then grades them, fills the note, and records the atoms to draw between. Rings and centroids are drawn as centroid points. The `hydrogens` mode is an attribute of the structure, `Structure.hydrogen_mode` (default `"auto"`), set by the adapter when it reads the model, so every detector that depends on the mode (`hbond`, `aromatic_hbond`, `ch_pi`, `water_bridge`, `clash`) reads it there and the detector signature does not change (amended 2026-12-16).
 
 ### Hydrogen handling (added 2026-12-16)
 
@@ -238,7 +238,7 @@ Rows that use a virtual C–H carry `virtual H`; rows from a methyl graded from 
 2. Check the selections: they are non-empty and disjoint. (Polar hydrogens are no longer required.)
 3. Removed 2026-12-16: the script no longer runs `h_add` (decision: C–H without `h_add`).
 4. Read `cmd.get_model(f"byres (({sel1}) extend 1 or ({sel2}) extend 1) or <external>", state)`, where `<external>` is the water and metal selection below. Correction (2026-12-16): this read `({sel1}) extend 1 or ({sel2}) extend 1`, which cuts the bond graph that hydrogen perception needs: a selected backbone N's carbonyl O, the rest of an aromatic ring. Whole residues around the extended selections supply it, including the neighbouring residue across a peptide bond. Assign sides: atoms in `(sel1) extend 1` that are in `sel1` or are hydrogens bonded to a `sel1` atom are side 1, likewise side 2; external waters and metals are side 3; every other atom read is side 0. Under `hydrogens=heavy`, hydrogens are dropped here.
-5. Set `Structure.hydrogens` to the mode and run the detectors.
+5. Set `Structure.hydrogen_mode` to the mode and run the detectors.
 6. Delete the old group.
 7. Make the pseudoatoms and add the distances.
 8. Set the colours, hide the labels and disable the Poor objects.
