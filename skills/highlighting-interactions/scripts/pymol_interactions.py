@@ -1200,17 +1200,35 @@ def _group_of(cmd: Any, names: Sequence[str]) -> dict[str, str]:  # noqa: ANN401
     return {e[0]: e[-1] if isinstance(e[-1], str) else "" for e in entries if e}
 
 
+# ``cmd.pseudoatom`` gives every atom resn PSD and elem PS, and ``draw`` names them c1, c2, ...
+_CENTROID_ATOMS = "resn PSD and elem PS and name c*"
+
+
+def _is_own_output(cmd: Any, name: str, obj: str) -> bool:  # noqa: ANN401
+    """Whether the reserved object ``obj`` has the type ``draw`` would have created it with.
+
+    A molecule's type alone cannot prove it is the centroids object, so its atoms must also all
+    be pseudoatoms as ``draw`` makes them.
+    """
+    if obj != f"{name}_centroids":
+        return bool(cmd.get_type(obj) == "object:measurement")
+    if cmd.get_type(obj) != "object:molecule":
+        return False
+    return bool(cmd.count_atoms(f"({obj}) and not ({_CENTROID_ATOMS})") == 0)
+
+
 def validate_name(cmd: Any, name: str) -> list[str]:  # noqa: ANN401  # PyMOL's cmd module has no stubs
     """Check that ``name`` is safe and that a run would only replace objects it owns.
 
     The name is the root of everything a rerun deletes, so wildcards and selection operators
     must never reach ``cmd.delete``. An object is owned only when it is a member of the existing
-    ``name`` group; a same-named object outside that group is never deleted.
+    ``name`` group and has the type ``draw`` gives it; any other object with a reserved name is
+    never deleted.
 
     :returns: The existing member objects of the ``name`` group that a rerun replaces.
     :raises CmdException: When ``name`` is not letters, digits and underscores starting with a
         non-digit, names an existing object that is not a group, or when an object the run would
-        create already exists outside the ``name`` group.
+        create already exists outside the ``name`` group or inside it with another type.
     """
     if not isinstance(name, str) or _NAME_PATTERN.fullmatch(name) is None:
         raise CmdException("name must be letters, digits and underscores, not starting with a digit")
@@ -1223,6 +1241,8 @@ def validate_name(cmd: Any, name: str) -> list[str]:  # noqa: ANN401  # PyMOL's 
     for obj, group in groups.items():
         if not is_group or group != name:
             raise CmdException(f"object {obj!r} already exists and is not part of group {name!r}; choose another name")
+        if not _is_own_output(cmd, name, obj):
+            raise CmdException(f"object {obj!r} in group {name!r} was not created by this command; choose another name")
     return list(groups)
 
 

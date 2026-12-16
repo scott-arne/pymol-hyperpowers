@@ -404,9 +404,9 @@ def test_draw_deletes_only_this_commands_objects():
     stub = StubCmd(
         objects={
             "interactions": "object:group",
-            "interactions_hbond": "object:distance",
-            "interactions_hbond_poor": "object:distance",
-            "interactions_clash_ugly": "object:distance",
+            "interactions_hbond": "object:measurement",
+            "interactions_hbond_poor": "object:measurement",
+            "interactions_clash_ugly": "object:measurement",
             "interactions_centroids": "object:molecule",
             "interactions_old": "object:molecule",
             "interactions_mysurface": "object:surface",
@@ -434,7 +434,7 @@ def test_draw_deletes_only_this_commands_objects():
 def test_draw_rerun_replaces_members_then_draws():
     m = load_script()
     stub = StubCmd(
-        objects={"foo": "object:group", "foo_hbond": "object:distance", "foo_old": "object:molecule"},
+        objects={"foo": "object:group", "foo_hbond": "object:measurement", "foo_old": "object:molecule"},
         groups={"foo_hbond": "foo"},
     )
     row = m.Interaction("hbond", "good", (), (), {}, "", ("m", 1), ("m", 2))
@@ -449,7 +449,7 @@ def test_draw_rerun_moves_foreign_members_out_before_deleting_the_group():
     stub = StubCmd(
         objects={
             "foo": "object:group",
-            "foo_hbond": "object:distance",
+            "foo_hbond": "object:measurement",
             "my_obj": "object:molecule",
             "other": "object:molecule",
         },
@@ -477,9 +477,9 @@ def test_draw_moves_foreign_nested_group_out_without_deleting_it():
 @pytest.mark.parametrize(
     ("objects", "groups"),
     [
-        ({"foo_hbond": "object:distance"}, {}),
-        ({"foo": "object:group", "foo_hbond": "object:distance"}, {}),
-        ({"foo": "object:group", "foo_hbond": "object:distance"}, {"foo_hbond": "other"}),
+        ({"foo_hbond": "object:measurement"}, {}),
+        ({"foo": "object:group", "foo_hbond": "object:measurement"}, {}),
+        ({"foo": "object:group", "foo_hbond": "object:measurement"}, {"foo_hbond": "other"}),
         ({"foo_centroids": "object:molecule"}, {"foo_centroids": "foo"}),
     ],
 )
@@ -491,13 +491,67 @@ def test_draw_refuses_unowned_child_without_mutation(objects, groups):
     assert stub.calls == []
 
 
+@pytest.mark.parametrize(
+    ("objects", "groups", "counts"),
+    [
+        # A nested group: deleting it would also delete everything inside it.
+        (
+            {"foo": "object:group", "foo_hbond": "object:group", "inner": "object:molecule"},
+            {"foo_hbond": "foo", "inner": "foo_hbond"},
+            {},
+        ),
+        ({"foo": "object:group", "foo_hbond": "object:molecule"}, {"foo_hbond": "foo"}, {}),
+        ({"foo": "object:group", "foo_clash_bad": "object:molecule"}, {"foo_clash_bad": "foo"}, {}),
+        # A molecule named like the centroids object whose atoms are not centroid pseudoatoms.
+        (
+            {"foo": "object:group", "foo_centroids": "object:molecule"},
+            {"foo_centroids": "foo"},
+            {"has:(foo_centroids) and not": 12},
+        ),
+        ({"foo": "object:group", "foo_centroids": "object:measurement"}, {"foo_centroids": "foo"}, {}),
+    ],
+)
+def test_draw_refuses_reserved_member_of_wrong_type(objects, groups, counts):
+    m = load_script()
+    stub = StubCmd(counts, objects=objects, groups=groups)
+    reserved = next(n for n in objects if n.startswith("foo_"))
+    with pytest.raises(m.CmdException, match=f"{reserved}.*choose another name"):
+        m.draw(stub, "foo", [], _structure())
+    assert stub.calls == []
+
+
+def test_genuine_centroids_object_is_checked_for_pseudoatoms():
+    m = load_script()
+    stub = StubCmd(
+        objects={"foo": "object:group", "foo_centroids": "object:molecule"},
+        groups={"foo_centroids": "foo"},
+    )
+    m.draw(stub, "foo", [], _structure())
+    assert "(foo_centroids) and not (resn PSD and elem PS and name c*)" in stub.queries
+    assert [c[1][0] for c in stub.calls if c[0] == "delete"] == ["foo_centroids", "foo"]
+
+
+def test_interactions_rejects_reserved_molecule_in_group_before_mutation(monkeypatch):
+    m = load_script()
+    stub = StubCmd(
+        {"(lig)": 3, "(site)": 4, "has:elem H": 2},
+        model=SimpleNamespace(atom=[], bond=[]),
+        objects={"foo": "object:group", "foo_hbond": "object:molecule"},
+        groups={"foo_hbond": "foo"},
+    )
+    monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
+    with pytest.raises(m.CmdException, match=r"foo_hbond.*choose another name"):
+        m.interactions("lig", "site", name="foo", classes="all", quiet="1")
+    assert stub.calls == []
+
+
 @pytest.mark.parametrize("child", ["foo_hbond", "foo_clash_bad", "foo_centroids", "foo_ch_pi_poor"])
 def test_interactions_rejects_unowned_child_before_mutation(monkeypatch, child):
     m = load_script()
     stub = StubCmd(
         {"(lig)": 3, "(site)": 4, "has:elem H": 2},
         model=SimpleNamespace(atom=[], bond=[]),
-        objects={child: "object:distance"},
+        objects={child: "object:measurement"},
     )
     monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
     with pytest.raises(m.CmdException, match=f"{child}.*choose another name"):
