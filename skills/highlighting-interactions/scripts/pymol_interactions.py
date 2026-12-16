@@ -1152,9 +1152,12 @@ def _hbond_row(  # noqa: PLR0917  # one row from its already computed parts
     return Interaction("hbond", grade, acceptor_labels, donor_labels, measures, row_note, acc.key, donor_end)
 
 
-def _merge_directions(candidates: list[tuple[Interaction, int]]) -> Interaction:
-    """Keep the better direction of one rotatable pair; on a tie, the one whose donor is on side 1."""
-    best, _side = min(candidates, key=lambda c: (_INTERACTION_GRADES.index(c[0].grade), c[1]))
+def _merge_directions(candidates: list[tuple[Interaction, AtomKey]]) -> Interaction:
+    """Keep the better direction of one rotatable pair; on a tie, the one whose donor has the lower key.
+
+    The key is independent of which selection is side 1, so swapping the selections keeps the same donor.
+    """
+    best, _donor_key = min(candidates, key=lambda c: (_INTERACTION_GRADES.index(c[0].grade), c[1]))
     if len(candidates) > 1:
         best.note = compose_note([best.note, "either may donate"])
     return best
@@ -1173,7 +1176,7 @@ def detect_hbond(s: Structure, grid: Grid, heavy: bool = False) -> list[Interact
     draw_heavy = heavy or s.hydrogen_mode == "heavy"
     donors = sorted((a for a in s.atoms if a.side in (1, 2) and is_donor(s, a)), key=lambda a: (a.side, a.key))
     rows: list[Interaction] = []
-    rotatable: dict[frozenset[AtomKey], list[tuple[Interaction, int]]] = {}
+    rotatable: dict[frozenset[AtomKey], list[tuple[Interaction, AtomKey]]] = {}
     for donor in donors:
         kind = donor_kind(s, donor)
         radius = _HBOND_HEAVY_SEARCH_RADIUS if kind == "rotatable" else _HBOND_DONOR_SEARCH_RADIUS
@@ -1203,7 +1206,7 @@ def detect_hbond(s: Structure, grid: Grid, heavy: bool = False) -> list[Interact
                 if graded is not None:
                     notes = ["graded from heavy atoms", *perception]
                     row = _hbond_row(donor, acc, (donor.label(),), donor.key, graded, notes)
-                    rotatable.setdefault(frozenset((donor.key, acc.key)), []).append((row, donor.side))
+                    rotatable.setdefault(frozenset((donor.key, acc.key)), []).append((row, donor.key))
     rows.extend(_merge_directions(found) for found in rotatable.values())
     return rows
 
@@ -1626,12 +1629,14 @@ _WATER_RADIUS = 4.1
 _METAL_RADIUS = 3.5
 _BACKBONE_NAMES = frozenset({"N", "C", "O", "CA"})
 _OVERRIDE_GRADES = ("good", "medium")
-_ANGLE_KEYS = frozenset({"dha", "hax", "oop", "theta1", "theta2", "plane_angle", "angle"})
+_ANGLE_KEYS = frozenset({"dha", "hax", "xda", "dax", "oop", "theta1", "theta2", "plane_angle", "angle"})
 _MEASURE_LABELS = {
     "h_a": "H..A",
     "d_a": "D..A",
     "dha": "D-H..A",
     "hax": "H..A-X",
+    "xda": "X-D..A",
+    "dax": "D..A-X",
     "plane_angle": "plane",
 }
 

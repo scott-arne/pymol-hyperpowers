@@ -412,9 +412,13 @@ def test_hydrogens_typed_and_error(tmp_path):
     body = (
         _load("hbond_pair.pdb")
         + """
+good = {}
 for mode in ("explicit", "heavy"):
-    cmd.do(f"interactions lig, site, hydrogens={mode}")
-good = cmd.get_names("all")
+    cmd.delete("interactions*")
+    run_output = io.StringIO()
+    with contextlib.redirect_stdout(run_output):
+        cmd.do(f"interactions lig, site, hydrogens={mode}")
+    good[mode] = {"names": cmd.get_names("all"), "output": run_output.getvalue()}
 cmd.delete("interactions*")
 buffer = io.StringIO()
 with contextlib.redirect_stdout(buffer):
@@ -423,7 +427,10 @@ emit({"good": good, "output": buffer.getvalue(), "names": cmd.get_names("all")})
 """
     )
     out = probe(tmp_path, body)
-    assert "interactions_hbond" in out["good"]
+    for mode in ("explicit", "heavy"):
+        assert "interactions_hbond" in out["good"][mode]["names"], mode
+        assert "must be one of" not in out["good"][mode]["output"], mode
+        assert "error" not in out["good"][mode]["output"].lower(), mode
     for mode in ("auto", "explicit", "heavy"):
         assert mode in out["output"]
     assert not [n for n in out["names"] if n.startswith("interactions")]

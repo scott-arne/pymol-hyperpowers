@@ -740,14 +740,14 @@ def _all_defaults_structure(swap=False):
         a.neighbors.append((b.key, order))
         b.neighbors.append((a.key, order))
 
-    # H-bond: alcohol donor on side 1, carbonyl acceptor on side 2. The acceptor is not a hydroxyl,
-    # because two hydroxyls give one row whose measures depend on which side is side 1.
+    # H-bond: alcohol donor on side 1, alcohol acceptor on side 2. Both can donate, so this also
+    # covers the bidirectional tie, which must not depend on which selection is side 1.
     d = at("O", (-1.0, 0.0, 0.0), 1, name="OD", resn="DON", resi="1")
     h = at("H", (0.0, 0.0, 0.0), 1, name="H", resn="DON", resi="1")
     link(d, h)
     acc = at("O", (1.9, 0.0, 0.0), 2, name="OA", resn="ACC", resi="2", chain="B")
     cc = at("C", (2.5, 1.0, 0.0), 2, name="CA", resn="ACC", resi="2", chain="B")
-    link(acc, cc, 2)
+    link(acc, cc)
     # Salt bridge: Lys-like cation against a carboxylate.
     at("N", (30.0, 0.0, 0.0), 1, name="NZ", resn="LYS", resi="3", charge=1)
     c = at("C", (33.6, 0.5, 0.0), 2, name="CG", resn="ASP", resi="4", chain="B")
@@ -822,3 +822,13 @@ def test_footer_counts():
     text = m.format_table(rows, drawn, ["Backbone overrides: none"], _structure())
     assert "hydrogens: auto; 2 rows graded from heavy atoms; 1 rows with a virtual H" in text
     assert text.splitlines()[-1] == "Backbone overrides: none"
+
+
+def test_format_table_heavy_angles_print_as_integers():
+    m = load_script()
+    measures = {"d_a": 2.83, "xda": 112.4, "dax": 124.6}
+    row = m.Interaction("hbond", "good", ("a",), ("b",), measures, "graded from heavy atoms", ("m", 1), ("m", 2))
+    text = m.format_table([row], {0: "t_hbond"}, [], _structure())
+    assert "X-D..A 112" in text
+    assert "D..A-X 125" in text
+    assert "112.4" not in text

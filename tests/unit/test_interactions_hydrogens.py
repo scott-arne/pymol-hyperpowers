@@ -470,6 +470,65 @@ def test_hbond_heavy_band_edges(kwargs, grade):
         assert rows[0].measures["xda"] == pytest.approx(kwargs.get("xda", 109.5))
 
 
+def _oop_pair(oop):
+    """Return a hydroxyl donor and a carbonyl acceptor whose plane makes ``oop`` degrees with the D...A line.
+
+    The acceptor sits at the origin with its carbonyl C and two further C neighbours in the xy
+    plane; the donor is lifted ``oop`` degrees out of that plane. D...A is 2.8 and D...A-X is 120.
+    """
+    m = load_script()
+    lift = math.radians(oop)
+    u = (math.cos(lift), 0.0, math.sin(lift))
+    phi = math.degrees(math.acos(-0.5 / math.cos(lift)))
+    anchor = _polar(0, phi, 1.25)
+    donor_pos = tuple(2.8 * c for c in u)
+    # The donor's C lies at 109.5 degrees from the D->A direction, tilted towards +y, so X-D...A is exact.
+    back = tuple(-c for c in u)
+    along, across = math.cos(math.radians(109.5)), math.sin(math.radians(109.5))
+    d_c = tuple(p + 1.43 * (along * b + across * v) for p, b, v in zip(donor_pos, back, (0.0, 1.0, 0.0), strict=True))
+    atoms = [
+        atom(0, "O", donor_pos, side=1, name="OH", resn="DON"),
+        atom(1, "C", d_c, side=1, name="C", resn="DON"),
+        atom(10, "O", (0.0, 0.0, 0.0), side=2, name="OA", resn="ACC", resi="2"),
+        atom(11, "C", anchor, side=2, name="CA", resn="ACC", resi="2"),
+        atom(12, "C", _plus(anchor, (1.3, 0.0, 0.0)), side=2, name="CB", resn="ACC", resi="2"),
+        atom(13, "C", _plus(anchor, (0.0, -1.3, 0.0)), side=2, name="CC", resn="ACC", resi="2"),
+    ]
+    bond(atoms, 0, 1)
+    bond(atoms, 2, 3, 2)
+    bond(atoms, 3, 4)
+    bond(atoms, 3, 5)
+    return m, m.Structure(atoms)
+
+
+# Angles sit 1e-6 above the edge because an angle recomputed from coordinates is not exact.
+_NUDGE = 1e-6
+_DETECTOR_EDGES = [
+    ("d_a", 2.4, "poor"),
+    ("d_a", 2.5, "medium"),
+    ("d_a", 2.6, "good"),
+    ("d_a", 3.0, "medium"),
+    ("d_a", 3.3, "poor"),
+    ("dax", 90.0 + _NUDGE, "medium"),
+    ("dax", 110.0 + _NUDGE, "good"),
+    ("dax", 150.0 + _NUDGE, "medium"),
+    ("oop", 25.0 + _NUDGE, "medium"),
+    ("oop", 40.0 + _NUDGE, "poor"),
+]
+
+
+@pytest.mark.parametrize(("key", "value", "grade"), _DETECTOR_EDGES)
+def test_detector_heavy_band_edges(key, value, grade):
+    if key == "oop":
+        m, s = _oop_pair(value)
+        rows = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    else:
+        rows = _heavy_rows(**{key: value})
+    (row,) = rows
+    assert row.grade == grade
+    assert row.measures[key] == pytest.approx(value, abs=1e-4)
+
+
 def test_water_donor_has_no_xda():
     (row,) = _heavy_rows(donor="water")
     assert row.grade == "good"
@@ -483,16 +542,35 @@ def test_heavy_charge_assisted_short():
     assert "short charge-assisted (Steiner strong)" in row.note
 
 
-def test_two_hydroxyls_one_row():
-    m = load_script()
+def _two_hydroxyls(donor_angle=109.5, acceptor_angle=109.5, *, swap=False):
+    """Return two hydroxyls 2.8 A apart; ``swap`` exchanges which one is on side 1.
+
+    The O-C bond of the first makes ``donor_angle`` with the O..O line and that of the second
+    makes ``acceptor_angle``, so the two directions grade the same but measure differently.
+    """
+    side_a, side_b = (2, 1) if swap else (1, 2)
     atoms = [
-        atom(0, "O", (0, 0, 0), side=1, name="O1", resn="ONE"),
-        atom(1, "C", _polar(0, 109.5, 1.43), side=1, name="C1", resn="ONE"),
-        atom(2, "O", (2.8, 0, 0), side=2, name="O2", resn="TWO", resi="2"),
-        atom(3, "C", _plus((2.8, 0, 0), _polar(0, 70.5, 1.43)), side=2, name="C2", resn="TWO", resi="2"),
+        atom(0, "O", (0, 0, 0), side=side_a, name="O1", resn="ONE"),
+        atom(1, "C", _polar(0, donor_angle, 1.43), side=side_a, name="C1", resn="ONE"),
+        atom(2, "O", (2.8, 0, 0), side=side_b, name="O2", resn="TWO", resi="2"),
+        atom(
+            3,
+            "C",
+            _plus((2.8, 0, 0), _polar(0, 180.0 - acceptor_angle, 1.43)),
+            side=side_b,
+            name="C2",
+            resn="TWO",
+            resi="2",
+        ),
     ]
     bond(atoms, 0, 1)
     bond(atoms, 2, 3)
+    return atoms
+
+
+def test_two_hydroxyls_one_row():
+    m = load_script()
+    atoms = _two_hydroxyls()
     s = m.Structure(atoms)
     (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
     assert row.atoms1 == (atoms[0].label(),)
@@ -500,6 +578,26 @@ def test_two_hydroxyls_one_row():
     assert (row.end1, row.end2) == (atoms[0].key, atoms[2].key)
     assert "either may donate" in row.note
     assert row.note.index("graded from heavy atoms") < row.note.index("either may donate")
+
+
+def test_two_hydroxyls_swap_symmetric():
+    m = load_script()
+    rows = []
+    for swap in (False, True):
+        atoms = _two_hydroxyls(115.0, 125.0, swap=swap)
+        s = m.Structure(atoms)
+        (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+        assert row.grade == "good"
+        assert {row.end1, row.end2} == {atoms[0].key, atoms[2].key}
+        # O1 has the lower key, so it donates in both runs: the worst X-D..A is its 115 degrees.
+        assert row.measures["xda"] == pytest.approx(115.0)
+        assert row.measures["dax"] == pytest.approx(125.0)
+        rows.append(row)
+    first, second = rows
+    assert set(first.atoms1 + first.atoms2) == set(second.atoms1 + second.atoms2)
+    assert first.measures == pytest.approx(second.measures)
+    # Only the sides differ, so the drawn ends are mirrored.
+    assert (first.end1, first.end2) == (second.end2, second.end1)
 
 
 def _misplaced_hydroxyl():
@@ -645,6 +743,48 @@ def test_virtual_arg_nh2_pair():
         assert m.angle(h, n, cz) == pytest.approx(120.0)
         assert h[2] == pytest.approx(0.0, abs=1e-9)
     assert m.donor_kind(s, atoms[3]) == "virtual"
+
+
+def _arg_with_acceptor(m, acceptor_deg=20.0):
+    """Return an Arg-like guanidinium with its NH2 (index 3) and a carbonyl acceptor on side 2."""
+    atoms = _mol(["C", "N", "N", "N", "C"], [(0, 1, 1), (0, 2, 2), (0, 3, 1), (1, 4, 1)], {2: 1}, resn="ARG")
+    for i, deg in ((1, 90.0), (2, 210.0), (3, 330.0)):
+        atoms[i].coord = _polar(0, deg, 1.33)
+    atoms[0].coord = (0.0, 0.0, 0.0)
+    atoms[4].coord = _plus(atoms[1].coord, _polar(0, 150.0, 1.46))
+    position = _plus(atoms[3].coord, _polar(0, acceptor_deg, 2.9))
+    atoms.append(atom(10, "O", position, side=2, name="OA", resn="ACC", resi="2"))
+    atoms.append(
+        atom(11, "C", _plus(position, _polar(0, acceptor_deg + 60.0, 1.25)), side=2, name="CA", resn="ACC", resi="2")
+    )
+    bond(atoms, 5, 6, 2)
+    return m.Structure(atoms), atoms
+
+
+def test_virtual_nh2_gives_one_row_per_acceptor(monkeypatch):
+    m = load_script()
+    s, atoms = _arg_with_acceptor(m)
+    first, second = m.virtual_hydrogens(s, atoms[3])
+    # A planar NH2 cannot put both H within the D-H..A >= 120 limit of one acceptor, so the
+    # two grades are stubbed: the worse H is listed first to show the choice is not first-wins.
+    grades = {first: "medium", second: "good"}
+
+    def graded(_s, _donor, point, _acc, *, charge_assisted):
+        return grades[point], {"h_a": 1.9, "d_a": 2.9, "dha": 160.0}, ""
+
+    monkeypatch.setattr(m, "_hbond_from_point", graded)
+    (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    assert row.grade == "good"
+    assert (row.end1, row.end2) == (atoms[3].key, atoms[5].key)
+    assert row.note == "virtual H"
+
+
+def test_virtual_nh2_with_one_passing_h_gives_one_row():
+    m = load_script()
+    s, atoms = _arg_with_acceptor(m)
+    (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    assert row.end1 == atoms[3].key
+    assert row.note == "virtual H"
 
 
 def test_virtual_aromatic_ch():
