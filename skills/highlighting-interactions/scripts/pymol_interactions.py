@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Any, Union
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
 try:
     from pymol import CmdException
@@ -1059,3 +1059,470 @@ DETECTORS: dict[str, Callable[..., list[Interaction]]] = {
     "cation_pi": detect_cation_pi,
     "metal": detect_metal,
 }
+
+
+# --- PyMOL adapter ---------------------------------------------------------------------------
+
+CLASS_ORDER: tuple[str, ...] = (
+    "hbond",
+    "salt_bridge",
+    "halogen",
+    "pi_pi",
+    "cation_pi",
+    "metal",
+    "aromatic_hbond",
+    "ch_pi",
+    "cf_carbonyl",
+    "chalcogen",
+    "amide_pi",
+    "sulfur_pi",
+    "anion_pi",
+    "n_pi_star",
+    "water_bridge",
+    "clash",
+)
+DEFAULT_CLASSES: tuple[str, ...] = CLASS_ORDER[:6]
+CH_CLASSES = frozenset({"aromatic_hbond", "ch_pi"})
+# Detectors that draw from the donor heavy atom when ``heavy`` is set.
+_HEAVY_CLASSES = frozenset({"hbond", "water_bridge"})
+
+# RGB on a 0-255 scale, from the spec's class table. A clash has one colour per grade.
+COLORS: dict[str, Vec] = {
+    "hbond": (255, 255, 0),
+    "salt_bridge": (249, 86, 239),
+    "halogen": (170, 0, 255),
+    "pi_pi": (6, 197, 255),
+    "cation_pi": (70, 140, 0),
+    "metal": (128, 128, 128),
+    "aromatic_hbond": (152, 254, 255),
+    "ch_pi": (0, 160, 160),
+    "cf_carbonyl": (160, 220, 0),
+    "chalcogen": (160, 160, 0),
+    "amide_pi": (90, 110, 200),
+    "sulfur_pi": (200, 160, 0),
+    "anion_pi": (150, 75, 0),
+    "n_pi_star": (255, 170, 200),
+    "water_bridge": (0, 0, 255),
+    "clash_bad": (255, 136, 0),
+    "clash_ugly": (255, 0, 0),
+}
+
+_WATER_RADIUS = 4.1
+_METAL_RADIUS = 3.5
+_BACKBONE_NAMES = frozenset({"N", "C", "O", "CA"})
+_OVERRIDE_GRADES = ("good", "medium")
+_ANGLE_KEYS = frozenset({"dha", "hax", "oop", "theta1", "theta2", "plane_angle", "angle"})
+_MEASURE_LABELS = {
+    "h_a": "H..A",
+    "d_a": "D..A",
+    "dha": "D-H..A",
+    "hax": "H..A-X",
+    "plane_angle": "plane",
+}
+
+
+def valid_classes() -> list[str]:
+    """Return the class names that have a registered detector, in table order."""
+    return [name for name in CLASS_ORDER if name in DETECTORS]
+
+
+def parse_classes(text: str) -> list[str]:
+    """Expand a ``+``-separated class list (``default`` and ``all`` allowed) into class names.
+
+    :param text: The ``classes`` argument, for example ``default+water_bridge``.
+    :returns: The distinct names in table order.
+    :raises CmdException: When a name is not a class with a registered detector.
+    """
+    valid = valid_classes()
+    chosen: set[str] = set()
+    for part in text.split("+"):
+        word = part.strip()
+        if word == "default":
+            chosen.update(DEFAULT_CLASSES)
+        elif word == "all":
+            chosen.update(valid)
+        elif word in valid:
+            chosen.add(word)
+        else:
+            raise CmdException(f"unknown class {word!r}; valid classes: {', '.join(valid)}")
+    return [name for name in CLASS_ORDER if name in chosen]
+
+
+def parse_flag(value: object, name: str) -> bool:
+    """Convert a 0/1 argument, which arrives as a string when typed in PyMOL, to a bool.
+
+    :raises CmdException: When the value is not 0 or 1.
+    """
+    if str(value).strip() in ("0", "1"):
+        return str(value).strip() == "1"
+    raise CmdException(f"{name} must be 0 or 1")
+
+
+def validate(cmd: Any, sel1: str, sel2: str) -> None:  # noqa: ANN401  # PyMOL's cmd module has no stubs
+    """Check that both selections have atoms, do not overlap, and carry polar hydrogens.
+
+    :raises CmdException: With a one-line message for the first failed check.
+    """
+    p1, p2 = f"({sel1})", f"({sel2})"
+    if cmd.count_atoms(p1) == 0:
+        raise CmdException("sel1 matched no atoms")
+    if cmd.count_atoms(p2) == 0:
+        raise CmdException("sel2 matched no atoms")
+    if cmd.count_atoms(f"({p1} and {p2})") > 0:
+        raise CmdException("sel1 and sel2 overlap")
+    polar = f"(({p1} extend 1) or ({p2} extend 1)) and elem H and (neighbor (elem N+O+S))"
+    if cmd.count_atoms(polar) == 0:
+        raise CmdException("no polar hydrogens; add them as in the using-pymol skill")
+
+
+def _index_set(cmd: Any, sel: str) -> set[AtomKey]:  # noqa: ANN401
+    return {(obj, int(idx)) for obj, idx in cmd.index(sel)}
+
+
+def read_structure(cmd: Any, sel1: str, sel2: str, classes: Sequence[str], state: int) -> Structure:  # noqa: ANN401
+    """Read the selections, their one-bond extension and any external waters and metals.
+
+    Sides follow the spec: 1 and 2 for the selections (a hydrogen bonded to a selection atom
+    joins it), 3 for external waters and metals, 0 for every other atom read. Bonds to a metal
+    are dropped because PyMOL creates them from LINK and CONECT records and they would distort
+    the neighbour counts that perception uses; the metal detector works from distances.
+    """
+    p1, p2 = f"({sel1})", f"({sel2})"
+    parts = [f"{p1} extend 1", f"{p2} extend 1"]
+    external = ""
+    externals = []
+    if "water_bridge" in classes:
+        water = f"(solvent and elem O) within {_WATER_RADIUS} of"
+        externals.append(f"(({water} {p1}) and ({water} {p2}))")
+    if "metal" in classes:
+        externals.append(f"((metals) within {_METAL_RADIUS} of ({p1} or {p2}))")
+    if externals:
+        external = " or ".join(externals)
+        parts.append(external)
+    full = "(" + " or ".join(f"({part})" for part in parts) + ")"
+    set1, set2 = _index_set(cmd, p1), _index_set(cmd, p2)
+    protein = _index_set(cmd, f"{full} and polymer.protein")
+    waters = _index_set(cmd, f"{full} and solvent")
+    external_set = _index_set(cmd, f"({external})") if external else set()
+
+    atoms: list[Atom] = []
+    for obj in cmd.get_object_list(full):
+        model = cmd.get_model(f"{obj} and {full}", state)
+        block = [
+            Atom(
+                key=(obj, int(a.index)),
+                elem=a.symbol.upper(),
+                name=a.name,
+                resn=a.resn,
+                resi=str(a.resi),
+                chain=a.chain,
+                coord=(float(a.coord[0]), float(a.coord[1]), float(a.coord[2])),
+                formal_charge=int(a.formal_charge),
+                vdw=float(a.vdw),
+                is_water=(obj, int(a.index)) in waters,
+                is_protein=(obj, int(a.index)) in protein,
+            )
+            for a in model.atom
+        ]
+        for b in model.bond:
+            i, j = b.index
+            if block[i].elem in METALS or block[j].elem in METALS:
+                continue
+            block[i].neighbors.append((block[j].key, int(b.order)))
+            block[j].neighbors.append((block[i].key, int(b.order)))
+        atoms.extend(block)
+
+    for a in atoms:
+        a.side = _assign_side(a, set1, set2, external_set)
+    return Structure(atoms)
+
+
+def _assign_side(a: Atom, set1: set[AtomKey], set2: set[AtomKey], external: set[AtomKey]) -> int:
+    if a.key in set1:
+        return 1
+    if a.key in set2:
+        return 2
+    if a.elem == "H":
+        for key, _order in a.neighbors:
+            if key in set1:
+                return 1
+            if key in set2:
+                return 2
+    return 3 if a.key in external else 0
+
+
+def ensure_ch_hydrogens(cmd: Any, sel1: str, sel2: str) -> bool:  # noqa: ANN401
+    """Add hydrogens to selected carbons that have none, and hide them.
+
+    :returns: Whether any hydrogens were added.
+    """
+    carbons = f"((({sel1}) or ({sel2})) and elem C)"
+    missing = f"({carbons} and not (neighbor elem H))"
+    if cmd.count_atoms(missing) == 0:
+        return False
+    holder = "hp_ch_missing"
+    before = cmd.count_atoms("elem H")
+    cmd.select(holder, missing, 0)
+    cmd.h_add(holder)
+    added = bool(cmd.count_atoms("elem H") > before)
+    cmd.hide("everything", f"(elem H and (neighbor {holder}))")
+    cmd.delete(holder)
+    return added
+
+
+def _color_key(row: Interaction) -> str:
+    return f"clash_{row.grade}" if row.kind == "clash" else row.kind
+
+
+def _object_name(name: str, row: Interaction) -> str | None:
+    if row.grade == "ungraded":
+        return None
+    if row.kind == "clash":
+        return f"{name}_clash_{row.grade}"
+    return f"{name}_{row.kind}_poor" if row.grade == "poor" else f"{name}_{row.kind}"
+
+
+def draw(cmd: Any, name: str, rows: Sequence[Interaction], s: Structure) -> dict[int, str | None]:  # noqa: ANN401, ARG001
+    """Replace the group ``name`` with one distance object per class and visible grade group.
+
+    :returns: The object name of each row by position, or ``None`` for a row that is not drawn.
+    """
+    cmd.delete(f"{name}_*")
+    cmd.delete(name)
+    centroid_object = f"{name}_centroids"
+    centroid_names: dict[tuple[str, Vec], str] = {}
+
+    def locate(end: Endpoint) -> str:
+        if isinstance(end, Centroid):
+            ident = (end.label, end.coord)
+            if ident not in centroid_names:
+                centroid_names[ident] = f"c{len(centroid_names) + 1}"
+                cmd.pseudoatom(centroid_object, name=centroid_names[ident], pos=list(end.coord))
+            return f"({centroid_object} and name {centroid_names[ident]})"
+        return f"({end[0]} and index {end[1]})"
+
+    drawn: dict[int, str | None] = {}
+    colour_of: dict[str, str] = {}
+    for i, row in enumerate(rows):
+        obj = _object_name(name, row)
+        drawn[i] = obj
+        if obj is None:
+            continue
+        cmd.distance(obj, locate(row.end1), locate(row.end2))
+        cmd.hide("labels", obj)
+        colour_of.setdefault(obj, _color_key(row))
+    for obj, key in colour_of.items():
+        cmd.set_color(f"hp_{key}", list(COLORS[key]))
+        cmd.set("dash_color", f"hp_{key}", obj)
+    members = list(colour_of)
+    if centroid_names:
+        members.append(centroid_object)
+        cmd.disable(centroid_object)
+    if members:
+        cmd.group(name, " ".join(members))
+    for obj in colour_of:
+        if obj.endswith("_poor"):
+            cmd.disable(obj)
+    return drawn
+
+
+def _backbone_override(s: Structure, a: Atom) -> tuple[Atom, list[str]] | None:
+    """Return the backbone anchor atom of ``a`` and the names its path covers, or ``None``."""
+    if a.elem == "H":
+        anchor = next((n for n in s.heavy_neighbors(a) if n.is_protein and n.name == "N"), None)
+        return None if anchor is None else (anchor, ["N", "CA", "H"])
+    if not a.is_protein or a.name not in _BACKBONE_NAMES:
+        return None
+    paths = {"N": ["N", "CA", "H"], "O": ["O", "C", "CA"], "C": ["C", "CA"], "CA": ["CA"]}
+    return a, paths[a.name]
+
+
+def _override_selection(anchor: Atom, path: Sequence[str]) -> str:
+    obj, idx = anchor.key
+    here = f"({obj} and index {idx})"
+    nxt = f"((neighbor {here}) and name CA)"
+    if anchor.name == "N":
+        return f"({here} or {nxt} or ((neighbor {here}) and elem H))"
+    if anchor.name == "O":
+        carbon = f"((neighbor {here}) and name C)"
+        return f"({here} or {carbon} or ((neighbor {carbon}) and name CA))"
+    if anchor.name == "C":
+        return f"({here} or {nxt})"
+    return here if path == ["CA"] else nxt
+
+
+def apply_backbone_overrides(
+    cmd: Any,  # noqa: ANN401
+    rows: Sequence[Interaction],
+    drawn: Mapping[int, str | None],
+    s: Structure,
+) -> list[str]:
+    """Turn the side-chain helper off for backbone atoms in drawn Good and Medium rows.
+
+    The helper hides a backbone atom's cartoon attachment unless it is told otherwise, so an
+    atom that takes part in a drawn interaction is set along with its path to CA.
+
+    :returns: The labels of the atoms that were set.
+    """
+    changed: list[str] = []
+    done: set[tuple[AtomKey, str]] = set()
+    for i, row in enumerate(rows):
+        if drawn.get(i) is None or row.grade not in _OVERRIDE_GRADES:
+            continue
+        for end in (row.end1, row.end2):
+            if isinstance(end, Centroid):
+                continue
+            found = _backbone_override(s, s.get(end))
+            if found is None:
+                continue
+            anchor, path = found
+            if (anchor.key, anchor.name) in done:
+                continue
+            done.add((anchor.key, anchor.name))
+            cmd.set("cartoon_side_chain_helper", 0, _override_selection(anchor, path))
+            prefix = f"{anchor.chain}/{anchor.resn} {anchor.resi}/"
+            names = [n for n in path if n != "H"]
+            labels = [prefix + n for n in names]
+            if "H" in path:
+                labels.extend(h.label() for h in s.hydrogens(anchor))
+            changed.extend(label for label in labels if label not in changed)
+    return changed
+
+
+def _format_measures(measures: Mapping[str, float]) -> str:
+    parts = []
+    for key, value in measures.items():
+        shown = f"{value:.0f}" if key in _ANGLE_KEYS else f"{value:.2f}"
+        parts.append(f"{_MEASURE_LABELS.get(key, key)} {shown}")
+    return "  ".join(parts)
+
+
+def _sort_key(row: Interaction) -> tuple[int, int, float]:
+    kind = CLASS_ORDER.index(row.kind) if row.kind in CLASS_ORDER else len(CLASS_ORDER)
+    first = next(iter(row.measures.values()), 0.0)
+    return (kind, GRADE_ORDER.index(row.grade), first)
+
+
+def _grades_for(kind: str, present: set[str]) -> list[str]:
+    if kind == "clash":
+        return ["ugly", "bad"]
+    grades = list(_INTERACTION_GRADES)
+    return [*grades, "ungraded"] if "ungraded" in present else grades
+
+
+def format_table(
+    rows: Sequence[Interaction],
+    drawn: Mapping[int, str | None],
+    extras: Sequence[str],
+    s: Structure,
+) -> str:
+    """Render the interaction table, the per-class grade counts and the extra lines.
+
+    :param rows: The detector rows.
+    :param drawn: The object name of each row by position, from :func:`draw`.
+    :param extras: Lines to print last, such as the backbone overrides applied.
+    :param s: The structure, which labels the external atoms in ``side3``.
+    """
+    order = sorted(range(len(rows)), key=lambda i: _sort_key(rows[i]))
+    table = [("class", "grade", "side 1", "side 2", "measures", "drawn", "note")]
+    for i in order:
+        row, obj = rows[i], drawn.get(i)
+        shown = "no" if obj is None else ("poor" if obj.endswith("_poor") else "yes")
+        notes = [row.note] if row.note else []
+        if row.side3:
+            notes.append("via " + ", ".join(s.get(k).label() for k in row.side3))
+        table.append(
+            (
+                row.kind,
+                row.grade,
+                ", ".join(row.atoms1),
+                ", ".join(row.atoms2),
+                _format_measures(row.measures),
+                shown,
+                "; ".join(notes),
+            )
+        )
+    lines: list[str] = []
+    if rows:
+        widths = [max(len(line[c]) for line in table) for c in range(6)]
+        for line in table:
+            cells = [line[c].ljust(widths[c]) for c in range(6)] + [line[6]]
+            lines.append("  ".join(cells).rstrip())
+        lines.append("")
+        for kind in CLASS_ORDER:
+            of_kind = [r for r in rows if r.kind == kind]
+            if of_kind:
+                present = {r.grade for r in of_kind}
+                counts = ", ".join(f"{g} {sum(r.grade == g for r in of_kind)}" for g in _grades_for(kind, present))
+                lines.append(f"{kind}: {counts}")
+    else:
+        lines.append("No interactions found.")
+    lines.extend(extras)
+    return "\n".join(lines)
+
+
+def to_dict(row: Interaction, obj: str | None, s: Structure) -> dict[str, Any]:
+    """Return the public dict for one row; ``obj`` is its distance object, or ``None`` if undrawn."""
+    return {
+        "class": row.kind,
+        "grade": row.grade,
+        "atoms1": list(row.atoms1),
+        "atoms2": list(row.atoms2),
+        "via": [s.get(k).label() for k in row.side3],
+        "measures": dict(row.measures),
+        "note": row.note,
+        "drawn": obj is not None,
+        "object": obj,
+    }
+
+
+def interactions(  # noqa: PLR0917  # the command's positional signature is the public contract
+    sel1: str,
+    sel2: str,
+    classes: str = "default",
+    name: str = "interactions",
+    heavy: object = 0,
+    quiet: object = 0,
+) -> list[dict[str, Any]]:
+    """Classify, grade and draw the non-covalent interactions between two selections.
+
+    :param sel1: The first selection, for example a ligand.
+    :param sel2: The second selection, for example its binding site.
+    :param classes: A ``+``-separated list of class names, ``default`` or ``all``.
+    :param name: The prefix of every object made, and the group that holds them.
+    :param heavy: 1 to draw donor dashes from the heavy atom instead of the hydrogen.
+    :param quiet: 1 to suppress the printed table.
+    :returns: One dict per interaction, with the keys ``class``, ``grade``, ``atoms1``,
+        ``atoms2``, ``via``, ``measures``, ``note``, ``drawn`` and ``object``.
+    :raises CmdException: On a bad argument, an empty or overlapping selection, a model with
+        no polar hydrogens, or an unknown class.
+    """
+    from pymol import cmd
+
+    use_heavy = parse_flag(heavy, "heavy")
+    be_quiet = parse_flag(quiet, "quiet")
+    chosen = parse_classes(classes)
+    validate(cmd, sel1, sel2)
+    added = ensure_ch_hydrogens(cmd, sel1, sel2) if CH_CLASSES & set(chosen) else False
+    s = read_structure(cmd, sel1, sel2, chosen, cmd.get_state())
+    grid = Grid([a for a in s.atoms if a.side in (1, 2, 3)])
+    rows: list[Interaction] = []
+    for cls in chosen:
+        detect = DETECTORS[cls]
+        rows.extend(detect(s, grid, heavy=use_heavy) if cls in _HEAVY_CLASSES else detect(s, grid))
+    drawn = draw(cmd, name, rows, s)
+    changed = apply_backbone_overrides(cmd, rows, drawn, s)
+    extras = ["Backbone helper overrides: " + (", ".join(changed) if changed else "none")]
+    if CH_CLASSES & set(chosen):
+        extras.append("C-H hydrogens added: " + ("yes" if added else "no"))
+    if not be_quiet:
+        print(format_table(rows, drawn, extras, s))
+    return [to_dict(row, drawn[i], s) for i, row in enumerate(rows)]
+
+
+try:
+    from pymol import cmd as _pymol_cmd
+except ImportError:
+    pass
+else:
+    _pymol_cmd.extend("interactions", interactions)

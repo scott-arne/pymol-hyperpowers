@@ -1,0 +1,553 @@
+import math
+import sys
+import types
+from types import SimpleNamespace
+
+import pytest
+
+from support.interactions import atom, bond, load_script
+
+DEFAULTS = ("hbond", "salt_bridge", "halogen", "pi_pi", "cation_pi", "metal")
+
+
+class StubCmd:
+    """Records every call, and answers the few queries the adapter makes from tables."""
+
+    def __init__(self, counts=None, model=None, index_sets=None, state=1):
+        self.counts = counts or {}
+        self.model = model
+        self.index_sets = index_sets or {}
+        self.state = state
+        self.queries = []
+        self.calls = []
+        self.model_states = []
+
+    def count_atoms(self, sel):
+        self.queries.append(sel)
+        if sel in self.counts:
+            return self.counts[sel]
+        return next((v for k, v in self.counts.items() if k.startswith("has:") and k[4:] in sel), 0)
+
+    def get_state(self):
+        return self.state
+
+    def get_object_list(self, sel):
+        self.queries.append(sel)
+        return ["m"]
+
+    def index(self, sel):
+        self.queries.append(sel)
+        if sel in self.index_sets:
+            return self.index_sets[sel]
+        # Keys "end:x" and "has:x" match a query by its tail or by containing x, in insertion order.
+        for key, value in self.index_sets.items():
+            kind, _, text = key.partition(":")
+            if (kind == "end" and sel.endswith(text)) or (kind == "has" and text in sel):
+                return value
+        return []
+
+    def get_model(self, sel, state):
+        self.queries.append(sel)
+        self.model_states.append(state)
+        return self.model
+
+    def __getattr__(self, name):
+        def record(*args, **kwargs):
+            self.calls.append((name, args, kwargs))
+
+        return record
+
+
+def assert_parenthesized(queries, raws):
+    for q in queries:
+        for raw in raws:
+            start = q.find(raw)
+            while start != -1:
+                assert start > 0
+                assert q[start - 1] == "(", f"{raw!r} not parenthesized in {q!r}"
+                start = q.find(raw, start + 1)
+
+
+def test_parse_classes(monkeypatch):
+    m = load_script()
+    assert m.parse_classes("default") == list(DEFAULTS)
+    assert m.parse_classes("hbond+hbond") == ["hbond"]
+    assert m.parse_classes("metal+hbond") == ["hbond", "metal"]
+    assert m.parse_classes("all") == m.valid_classes()
+    assert all(name in m.DETECTORS for name in m.valid_classes())
+    monkeypatch.delitem(m.DETECTORS, "metal")
+    with pytest.raises(m.CmdException):
+        m.parse_classes("metal")
+    with pytest.raises(m.CmdException, match="hbond"):
+        m.parse_classes("hbnd")
+
+
+def test_class_tables():
+    m = load_script()
+    assert m.DEFAULT_CLASSES == DEFAULTS
+    assert len(m.CLASS_ORDER) == 16
+    assert m.CLASS_ORDER[:6] == DEFAULTS
+    assert frozenset({"aromatic_hbond", "ch_pi"}) == m.CH_CLASSES
+    assert m.COLORS["hbond"] == (255, 255, 0)
+    assert m.COLORS["clash_bad"] == (255, 136, 0)
+    assert m.COLORS["clash_ugly"] == (255, 0, 0)
+    assert "clash" not in m.COLORS
+    assert set(m.COLORS) == {c for c in m.CLASS_ORDER if c != "clash"} | {"clash_bad", "clash_ugly"}
+
+
+@pytest.mark.parametrize(("value", "expected"), [("0", False), ("1", True), (1, True), (0, False)])
+def test_parse_flag(value, expected):
+    assert load_script().parse_flag(value, "quiet") is expected
+
+
+@pytest.mark.parametrize("value", ["2", "yes", 2, None])
+def test_parse_flag_rejects(value):
+    m = load_script()
+    with pytest.raises(m.CmdException, match="heavy must be 0 or 1"):
+        m.parse_flag(value, "heavy")
+
+
+@pytest.mark.parametrize(
+    ("counts", "message"),
+    [
+        ({"(lig)": 0}, "sel1 matched no atoms"),
+        ({"(lig)": 3, "(site)": 0}, "sel2 matched no atoms"),
+        ({"(lig)": 3, "(site)": 4, "((lig) and (site))": 1}, "sel1 and sel2 overlap"),
+        (
+            {"(lig)": 3, "(site)": 4, "((lig) and (site))": 0, "has:elem H": 0},
+            "no polar hydrogens; add them as in the using-pymol skill",
+        ),
+    ],
+)
+def test_validate_errors(counts, message):
+    m = load_script()
+    with pytest.raises(m.CmdException) as info:
+        m.validate(StubCmd(counts), "lig", "site")
+    assert str(info.value) == message
+
+
+def test_validate_passes():
+    m = load_script()
+    m.validate(StubCmd({"(lig)": 3, "(site)": 4, "has:elem H": 2}), "lig", "site")
+
+
+def test_selection_text_is_parenthesized():
+    m = load_script()
+    sel1, sel2 = "resn MK1 or resn HOH", "chain A and not hetatm"
+    stub = StubCmd({"(resn MK1 or resn HOH)": 2, "(chain A and not hetatm)": 2, "has:elem H": 1})
+    m.validate(stub, sel1, sel2)
+    assert stub.queries[0] == "(resn MK1 or resn HOH)"
+    assert stub.queries[1] == "(chain A and not hetatm)"
+    assert "(resn MK1 or resn HOH)" in stub.queries[2]
+    assert "(chain A and not hetatm)" in stub.queries[2]
+    assert_parenthesized(stub.queries, [sel1, sel2])
+
+    model = SimpleNamespace(atom=[], bond=[])
+    stub = StubCmd({"has:elem H": 1}, model=model)
+    m.read_structure(stub, sel1, sel2, ["metal", "hbond"], 1)
+    assert stub.queries
+    assert_parenthesized(stub.queries, [sel1, sel2])
+    stub = StubCmd({"has:elem H": 1, "has:elem C": 1})
+    m.ensure_ch_hydrogens(stub, sel1, sel2)
+    assert_parenthesized(stub.queries, [sel1, sel2])
+    assert_parenthesized([str(c) for c in stub.calls], [sel1, sel2])
+
+
+def _model_atom(index, symbol, name, coord, *, resn="LIG", resi="1", chain="A", charge=0):
+    return SimpleNamespace(
+        index=index,
+        symbol=symbol,
+        name=name,
+        resn=resn,
+        resi=resi,
+        chain=chain,
+        coord=coord,
+        formal_charge=charge,
+        vdw=1.5,
+    )
+
+
+def _stub_model():
+    atoms = [
+        _model_atom(1, "O", "O1", [0.0, 0.0, 0.0]),
+        _model_atom(2, "H", "H1", [0.9, 0.0, 0.0]),
+        _model_atom(3, "N", "N", [3.0, 0.0, 0.0], resn="GLY", resi="5", chain="B"),
+        _model_atom(4, "H", "H", [3.5, 0.8, 0.0], resn="GLY", resi="5", chain="B"),
+        _model_atom(5, "Zn", "ZN", [0.0, 2.0, 0.0], resn="ZN", resi="9"),
+        _model_atom(6, "C", "C1", [-1.4, 0.0, 0.0]),
+    ]
+    bonds = [
+        SimpleNamespace(index=[0, 1], order=1),
+        SimpleNamespace(index=[2, 3], order=1),
+        SimpleNamespace(index=[0, 4], order=1),
+        SimpleNamespace(index=[0, 5], order=1),
+    ]
+    return SimpleNamespace(atom=atoms, bond=bonds)
+
+
+def _read(model=None, state=1, classes=("hbond", "metal")):
+    m = load_script()
+    index_sets = {
+        "(lig)": [("m", 1), ("m", 2)],
+        "(site)": [("m", 3)],
+        "end:polymer.protein": [("m", 3), ("m", 4)],
+        "end:solvent": [],
+        "has:(metals)": [("m", 5)],
+    }
+    stub = StubCmd(model=model or _stub_model(), index_sets=index_sets, state=state)
+    return m, stub, m.read_structure(stub, "lig", "site", list(classes), state)
+
+
+def test_read_structure_sides_and_atoms():
+    _m, stub, s = _read()
+    by_index = {a.key[1]: a for a in s.atoms}
+    assert by_index[1].key == ("m", 1)
+    assert [by_index[i].side for i in (1, 2, 3, 4, 5, 6)] == [1, 1, 2, 2, 3, 0]
+    assert by_index[3].is_protein
+    assert not by_index[1].is_protein
+    assert by_index[5].elem == "ZN"
+    assert by_index[3].label() == "B/GLY 5/N"
+    assert by_index[3].coord == (3.0, 0.0, 0.0)
+    assert ("m", 2) in [k for k, _o in by_index[1].neighbors]
+    assert stub.model_states == [1]
+
+
+def test_read_structure_drops_metal_bonds():
+    _m, _stub, s = _read()
+    zinc = next(a for a in s.atoms if a.elem == "ZN")
+    oxygen = next(a for a in s.atoms if a.key == ("m", 1))
+    assert zinc.side == 3
+    assert zinc.neighbors == []
+    assert zinc.key not in [k for k, _o in oxygen.neighbors]
+    assert ("m", 2) in [k for k, _o in oxygen.neighbors]
+
+
+def test_read_structure_without_metal_class_skips_external_selection():
+    _m, stub, _s = _read(classes=("hbond",))
+    assert not any("metals" in q for q in stub.queries)
+
+
+def test_read_structure_uses_current_state():
+    m = load_script()
+    stub = StubCmd(model=SimpleNamespace(atom=[], bond=[]), state=2)
+    m.read_structure(stub, "lig", "site", ["hbond"], stub.get_state())
+    assert stub.model_states == [2]
+
+
+def test_interactions_passes_current_state(monkeypatch):
+    m = load_script()
+    stub = StubCmd(
+        {"(lig)": 3, "(site)": 4, "has:elem H": 2},
+        model=SimpleNamespace(atom=[], bond=[]),
+        state=3,
+    )
+    monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
+    assert m.interactions("lig", "site", quiet="1") == []
+    assert stub.model_states == [3]
+
+
+def _rows_for_table():
+    m = load_script()
+
+    def row(kind, grade, h_a, *, note=""):
+        return m.Interaction(
+            kind, grade, ("A/X 1/O",), ("B/Y 2/N",), {"h_a": h_a, "d_a": h_a + 1.0}, note, ("m", 1), ("m", 2)
+        )
+
+    rows = [
+        row("salt_bridge", "medium", 3.5),
+        row("hbond", "poor", 2.6),
+        row("hbond", "good", 2.0),
+        row("hbond", "good", 1.8),
+    ]
+    drawn = {0: "t_salt_bridge", 1: "t_hbond_poor", 2: "t_hbond", 3: "t_hbond"}
+    return m, rows, drawn
+
+
+def _structure():
+    return load_script().Structure(
+        [atom(1, "O", (0, 0, 0), side=1), atom(2, "N", (3, 0, 0), side=2), atom(3, "ZN", (0, 2, 0), side=3, name="ZN")]
+    )
+
+
+def test_format_table_sorts_and_counts():
+    m, rows, drawn = _rows_for_table()
+    text = m.format_table(rows, drawn, ["Backbone overrides: none"], _structure())
+    lines = text.splitlines()
+    body = [ln for ln in lines if ln.startswith(("hbond ", "salt_bridge "))]
+    assert [ln.split()[0] for ln in body] == ["hbond", "hbond", "hbond", "salt_bridge"]
+    assert [ln.split()[1] for ln in body] == ["good", "good", "poor", "medium"]
+    assert "1.80" in body[0]
+    assert "2.00" in body[1]
+    assert "H..A" in body[0]
+    assert body[0].split()[-1] == "yes" or "yes" in body[0]
+    assert "poor" in body[2].split("  ")[-1] or " poor" in body[2]
+    assert "hbond: good 2, medium 0, poor 1" in text
+    assert "salt_bridge: good 0, medium 1, poor 0" in text
+    assert "Backbone overrides: none" in text
+
+
+def test_format_table_drawn_column():
+    m, rows, drawn = _rows_for_table()
+    text = m.format_table(rows, drawn, [], _structure())
+    poor_line = next(ln for ln in text.splitlines() if ln.startswith("hbond ") and "2.60" in ln)
+    good_line = next(ln for ln in text.splitlines() if ln.startswith("hbond ") and "1.80" in ln)
+    assert poor_line.split()[-1] == "poor"
+    assert good_line.split()[-1] == "yes"
+
+
+def test_format_table_names_side3_and_empty():
+    m = load_script()
+    row = m.Interaction("metal", "ungraded", ("A/LIG 1/O",), (), {"d": 2.5}, "", ("m", 1), ("m", 3), (("m", 3),))
+    text = m.format_table([row], {0: None}, [], _structure())
+    assert "ZN" in text
+    assert "ungraded" in text
+    assert "no" in text.splitlines()[-1] or "no" in text
+    assert "no interactions" in m.format_table([], {}, [], _structure()).lower()
+
+
+def test_to_dict_keys():
+    m, rows, drawn = _rows_for_table()
+    s = _structure()
+    d = m.to_dict(rows[2], drawn[2], s)
+    assert set(d) == {"class", "grade", "atoms1", "atoms2", "via", "measures", "note", "drawn", "object"}
+    assert d["class"] == "hbond"
+    assert d["atoms1"] == ["A/X 1/O"]
+    assert d["via"] == []
+    assert d["drawn"] is True
+    assert d["object"] == "t_hbond"
+    metal = m.Interaction("metal", "ungraded", ("A/LIG 1/O",), (), {"d": 2.5}, "", ("m", 1), ("m", 3), (("m", 3),))
+    d = m.to_dict(metal, None, s)
+    assert d["drawn"] is False
+    assert d["object"] is None
+    assert d["via"] == ["A/LIG 1/ZN"]
+
+
+def test_draw_groups_and_objects():
+    m, rows, _drawn = _rows_for_table()
+    rows.append(
+        m.Interaction(
+            "pi_pi",
+            "good",
+            ("A/F 1/ring6",),
+            ("B/F 2/ring6",),
+            {"d": 3.8},
+            "",
+            m.Centroid("A/F 1/ring6", (0, 0, 0)),
+            m.Centroid("B/F 2/ring6", (0, 0, 3.8)),
+        )
+    )
+    rows.append(m.Interaction("metal", "ungraded", ("A/L 1/O",), (), {"d": 2.5}, "", ("m", 1), ("m", 3)))
+    stub = StubCmd()
+    mapping = m.draw(stub, "t", rows, _structure())
+    assert mapping == {
+        0: "t_salt_bridge",
+        1: "t_hbond_poor",
+        2: "t_hbond",
+        3: "t_hbond",
+        4: "t_pi_pi",
+        5: None,
+    }
+    names = [c[0] for c in stub.calls]
+    assert ("delete", ("t_*",), {}) in stub.calls
+    assert ("delete", ("t",), {}) in stub.calls
+    assert names.count("distance") == 5
+    distances = [c for c in stub.calls if c[0] == "distance"]
+    assert distances[0][1][1:] == ("(m and index 1)", "(m and index 2)") or distances[0][1][0] == "t_hbond"
+    assert any(c[0] == "pseudoatom" and c[1][0] == "t_centroids" for c in stub.calls)
+    assert ("disable", ("t_hbond_poor",), {}) in stub.calls
+    assert ("hide", ("labels", "t_hbond"), {}) in stub.calls
+    assert ("set_color", ("hp_hbond", [255, 255, 0]), {}) in stub.calls
+    assert ("set", ("dash_color", "hp_hbond", "t_hbond"), {}) in stub.calls
+    assert ("set", ("dash_color", "hp_hbond", "t_hbond_poor"), {}) in stub.calls
+    group = next(c for c in stub.calls if c[0] == "group")
+    assert group[1][0] == "t"
+    for member in ("t_hbond", "t_hbond_poor", "t_salt_bridge", "t_pi_pi", "t_centroids"):
+        assert member in group[1][1]
+
+
+def test_draw_clash_objects():
+    m = load_script()
+    rows = [
+        m.Interaction("clash", "bad", ("A/X 1/C",), ("B/Y 2/C",), {"d": 2.9}, "", ("m", 1), ("m", 2)),
+        m.Interaction("clash", "ugly", ("A/X 1/C",), ("B/Y 2/C",), {"d": 2.0}, "", ("m", 1), ("m", 2)),
+    ]
+    stub = StubCmd()
+    mapping = m.draw(stub, "t", rows, _structure())
+    assert mapping == {0: "t_clash_bad", 1: "t_clash_ugly"}
+    assert ("set_color", ("hp_clash_bad", [255, 136, 0]), {}) in stub.calls
+    assert not any(c[0] == "disable" for c in stub.calls)
+
+
+def test_draw_without_rows_deletes_only():
+    m = load_script()
+    stub = StubCmd()
+    assert m.draw(stub, "t", [], _structure()) == {}
+    assert not any(c[0] in ("group", "distance") for c in stub.calls)
+    assert ("delete", ("t",), {}) in stub.calls
+
+
+def _backbone_structure():
+    atoms = [
+        atom(1, "N", (0, 0, 0), side=1, name="N", resn="GLY", resi="27", chain="B", protein=True),
+        atom(2, "H", (0, 1, 0), side=1, name="H", resn="GLY", resi="27", chain="B", protein=True),
+        atom(3, "O", (5, 0, 0), side=2, name="O", resn="ASP", resi="29", chain="B", protein=True),
+        atom(4, "C", (9, 0, 0), side=2, name="C", resn="ALA", resi="30", chain="B", protein=True),
+        atom(5, "O", (13, 0, 0), side=2, name="OD1", resn="ASP", resi="31", chain="B", protein=True),
+        atom(6, "N", (17, 0, 0), side=1, name="N", resn="LIG", resi="1", chain="A"),
+    ]
+    bond(atoms, 0, 1)
+    return load_script().Structure(atoms)
+
+
+def _ix(m, kind, grade, k1, k2):
+    return m.Interaction(kind, grade, ("a",), ("b",), {"h_a": 2.0}, "", ("m", k1), ("m", k2))
+
+
+def test_backbone_overrides_paths():
+    m = load_script()
+    s = _backbone_structure()
+    rows = [
+        _ix(m, "hbond", "good", 2, 5),  # hydrogen on a backbone N takes the N path
+        _ix(m, "hbond", "medium", 3, 6),  # backbone O; the ligand N is not protein
+        _ix(m, "n_pi_star", "good", 4, 6),  # backbone C
+    ]
+    drawn = {0: "t_hbond", 1: "t_hbond", 2: "t_n_pi_star"}
+    stub = StubCmd()
+    changed = m.apply_backbone_overrides(stub, rows, drawn, s)
+    sets = [c for c in stub.calls if c[0] == "set"]
+    assert all(c[1][:2] == ("cartoon_side_chain_helper", 0) for c in sets)
+    selections = " ".join(c[1][2] for c in sets)
+    for expected in ("name CA", "name C", "elem H", "index 1", "index 3", "index 4"):
+        assert expected in selections
+    assert "B/GLY 27/N" in changed
+    assert "B/GLY 27/CA" in changed
+    assert "B/GLY 27/H" in changed
+    assert "B/ASP 29/O" in changed
+    assert "B/ASP 29/C" in changed
+    assert "B/ASP 29/CA" in changed
+    assert "B/ALA 30/C" in changed
+    assert "B/ALA 30/CA" in changed
+    assert not any("LIG" in label or "OD1" in label for label in changed)
+    assert len(changed) == len(set(changed))
+
+
+def test_backbone_overrides_skip_poor_undrawn_and_side_chain():
+    m = load_script()
+    s = _backbone_structure()
+    rows = [_ix(m, "hbond", "poor", 1, 6), _ix(m, "metal", "ungraded", 3, 6), _ix(m, "hbond", "good", 5, 6)]
+    drawn = {0: "t_hbond_poor", 1: None, 2: "t_hbond"}
+    stub = StubCmd()
+    assert m.apply_backbone_overrides(stub, rows, drawn, s) == []
+    assert not stub.calls
+
+
+def test_backbone_overrides_skip_hydrogen_off_backbone_n():
+    m = load_script()
+    atoms = [
+        atom(1, "N", (0, 0, 0), side=1, name="NZ", resn="LYS", resi="3", chain="A", protein=True),
+        atom(2, "H", (0, 1, 0), side=1, name="HZ1", resn="LYS", resi="3", chain="A", protein=True),
+        atom(3, "O", (3, 0, 0), side=2),
+    ]
+    bond(atoms, 0, 1)
+    s = m.Structure(atoms)
+    stub = StubCmd()
+    assert m.apply_backbone_overrides(stub, [_ix(m, "hbond", "good", 2, 3)], {0: "t_hbond"}, s) == []
+
+
+def _ring(first, center, side, resn, resi):
+    cx, cy, cz = center
+    atoms = []
+    for i in range(6):
+        theta = math.radians(60 * i)
+        x, y = 1.4 * math.cos(theta), 1.4 * math.sin(theta)
+        atoms.append(atom(first + i, "C", (cx + x, cy + y, cz), side=side, name=f"C{i}", resn=resn, resi=resi))
+    for i in range(6):
+        bond(atoms, i, (i + 1) % 6, 2 if i % 2 == 0 else 1)
+    return atoms
+
+
+def _all_defaults_structure(swap=False):
+    """One row of each default class, far enough apart that the pieces do not interact."""
+
+    def sd(side):
+        return (3 - side) if swap else side
+
+    atoms = []
+    key = [0]
+
+    def at(elem, coord, side, **kw):
+        key[0] += 1
+        a = atom(key[0], elem, coord, side=sd(side), **kw)
+        atoms.append(a)
+        return a
+
+    def link(a, b, order=1):
+        a.neighbors.append((b.key, order))
+        b.neighbors.append((a.key, order))
+
+    # H-bond: alcohol donor on side 1, alcohol acceptor on side 2.
+    d = at("O", (-1.0, 0.0, 0.0), 1, name="OD", resn="DON", resi="1")
+    h = at("H", (0.0, 0.0, 0.0), 1, name="H", resn="DON", resi="1")
+    link(d, h)
+    acc = at("O", (1.9, 0.0, 0.0), 2, name="OA", resn="ACC", resi="2", chain="B")
+    cc = at("C", (2.5, 1.0, 0.0), 2, name="CA", resn="ACC", resi="2", chain="B")
+    link(acc, cc)
+    # Salt bridge: Lys-like cation against a carboxylate.
+    at("N", (30.0, 0.0, 0.0), 1, name="NZ", resn="LYS", resi="3", charge=1)
+    c = at("C", (33.6, 0.5, 0.0), 2, name="CG", resn="ASP", resi="4", chain="B")
+    o1 = at("O", (32.8, 0.0, 0.0), 2, name="OD1", resn="ASP", resi="4", chain="B", charge=-1)
+    o2 = at("O", (34.2, 1.5, 0.0), 2, name="OD2", resn="ASP", resi="4", chain="B")
+    link(c, o1)
+    link(c, o2)
+    # Halogen bond: C-Cl on side 1 towards a carbonyl O on side 2.
+    cl = at("CL", (60.0, 0.0, 0.0), 1, name="CL1", resn="HAL", resi="5")
+    cx = at("C", (58.26, 0.0, 0.0), 1, name="C1", resn="HAL", resi="5")
+    link(cl, cx)
+    oh = at("O", (63.0, 0.0, 0.0), 2, name="OH", resn="CO", resi="6", chain="B")
+    ch = at("C", (63.6, 1.04, 0.0), 2, name="CH", resn="CO", resi="6", chain="B")
+    link(oh, ch, 2)
+    # Pi-pi: two parallel benzenes, slightly offset.
+    atoms += _ring(100, (90.0, 0.0, 0.0), sd(1), "PHE", "7")
+    atoms += _ring(200, (91.0, 0.0, 3.8), sd(2), "PHE", "8")
+    # Cation-pi: a cation over a ring.
+    atoms += _ring(300, (120.0, 0.0, 0.0), sd(2), "TYR", "9")
+    atoms.append(atom(400, "N", (120.0, 0.0, 4.0), side=sd(1), name="NZ", resn="LYS", resi="10", charge=1))
+    # Metal: Zn on side 1 with a water O on side 2.
+    atoms.append(atom(500, "ZN", (150.0, 0.0, 0.0), side=sd(1), name="ZN", resn="ZN", resi="11"))
+    atoms.append(atom(501, "O", (152.09, 0.0, 0.0), side=sd(2), name="O", resn="HOH", resi="12", water=True))
+    return atoms
+
+
+def _centroid_key(end):
+    if isinstance(end, tuple):
+        return end
+    return (end.label, tuple(round(c, 3) for c in end.coord))
+
+
+def _normalise(row, *, flip=False):
+    atoms1, atoms2, end1, end2 = row.atoms1, row.atoms2, _centroid_key(row.end1), _centroid_key(row.end2)
+    if flip:
+        atoms1, atoms2, end1, end2 = atoms2, atoms1, end2, end1
+    measures = tuple(sorted((k, round(v, 3)) for k, v in row.measures.items()))
+    return repr((row.kind, row.grade, atoms1, atoms2, end1, end2, row.side3, measures))
+
+
+def _run_defaults(atoms):
+    m = load_script()
+    s = m.Structure(atoms)
+    grid = m.Grid([a for a in atoms if a.side in (1, 2, 3)])
+    rows = []
+    for name in m.DEFAULT_CLASSES:
+        rows.extend(m.DETECTORS[name](s, grid))
+    return rows
+
+
+def test_swapped_sides_give_mirrored_rows():
+    original = _run_defaults(_all_defaults_structure())
+    kinds = {r.kind for r in original}
+    assert kinds == set(DEFAULTS)
+    swapped = _run_defaults(_all_defaults_structure(swap=True))
+    expected = sorted(_normalise(r, flip=True) for r in original)
+    assert sorted(_normalise(r) for r in swapped) == expected
+    assert len(swapped) == len(original)
