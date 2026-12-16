@@ -770,7 +770,7 @@ Correction (2026-12-16), decision 8 (The classifier needs polar hydrogens), supe
 - [ ] **Step 2: Write the failing live tests.**
   - `test_water_bridge_class_and_object`: `interactions lig, site, classes=default+water_bridge` → one `water_bridge` row with the water label in `via`, and the object `interactions_water_bridge` exists. Without `water_bridge` in `classes`, that object is absent.
   - `test_clash_objects_and_colors`: `classes=clash` → `interactions_clash_bad` and `interactions_clash_ugly` both exist and are enabled. Their `dash_color` settings are `hp_clash_bad` and `hp_clash_ugly`, whose colours read with `cmd.get_color_tuple` (0.0–1.0 scale) equal approx `(1.0, 136 / 255, 0.0)` and `(1.0, 0.0, 0.0)`.
-  - `test_ch_pi_without_hydrogens`: `classes=ch_pi` → one `ch_pi` row whose note contains `graded from heavy atoms`, and `cmd.count_atoms("all")` is the same before and after the call (spec amendment 2026-12-16: nothing is added).
+  - `test_ch_pi_without_hydrogens`: `classes=ch_pi` → one `ch_pi` row whose note contains `graded from heavy atoms`, and `cmd.count_atoms("all")` is the same before and after the call (spec amendment 2026-12-16: nothing is added). Correction (2026-12-16, Task 13): the drawn ring centroid is a pseudoatom in `interactions_centroids`, so the test counts the atoms of the loaded object, before and after, and asserts it has no hydrogens.
   - `test_all_classes_registered`: inside PyMOL, `parse_classes("all")` returns all 16 names in `CLASS_ORDER`, and `interactions lig, site, classes=all` on `hbond_pair.pdb` completes without error.
   - `test_n_pi_star_backbone_c_override`: `classes=n_pi_star` → `cartoon_side_chain_helper` is 0 on the backbone C and its CA, and 1 on that residue's N.
 
