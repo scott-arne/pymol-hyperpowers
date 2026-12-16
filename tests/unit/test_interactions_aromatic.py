@@ -102,7 +102,7 @@ def _halogen_rows(**kwargs):
 def test_halogen_criteria_table():
     m = load_script()
     assert m.CRITERIA["halogen"] == HALOGEN_TABLE
-    assert m.BONDI == BONDI | {"I": 1.98}
+    assert m.BONDI == BONDI
 
 
 @pytest.mark.parametrize(
