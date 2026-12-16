@@ -67,7 +67,7 @@ Used for every rotatable donor (see Hydrogen handling below). The class name and
 
 - **D···A** keeps the H-bond table's bands, including the charge-assisted rule (below 2.5 Å in a cation–anion pair grades Medium, with the same note).
 - **X–D···A:** X is each covalent heavy neighbour of the donor; the worst angle counts. A donor with no heavy neighbour (water) has no such angle and skips this criterion. Derivation: a rotatable H lies on a cone at about 109.5° to X–D, so the smallest angle any rotamer makes between D→H and D→A is |X–D···A − 109.5°|. With D–H 0.97 Å and H···A 1.9 Å, the angle at D that corresponds to D–H···A of 150°, 130° and 120° is 20.0°, 33.6° and 40.6°, which gives the ±20°, ±34° and ±41° bands around 109.5°. An sp3 N with two heavy neighbours has a nearly fixed H, but treating it like the others keeps one rule.
-- **D···A–X** and the **out-of-plane angle** are the H-bond table's criteria with D in place of H, and the same bands. D sits about 1 Å further back along the same line as H in a straight H-bond, so the two angles differ by a few degrees for Good geometry; this is an approximation, stated in `criteria.md`.
+- **D···A–X** and the **out-of-plane angle** are the H-bond table's criteria with D in place of H, and the same bands. D sits about 1 Å further back along the same line as H in a straight H-bond, so the two angles differ by a few degrees for Good geometry; this is an approximation.
 - **Both directions:** when two rotatable donors are each also an acceptor (two hydroxyls, a hydroxyl and a water), both directions are graded. If both pass, one row is kept: the better grade, and on a tie the one whose donor has the lower atom key (object name, then index). The row carries the note `either may donate`.
 - **Measures:** `d_a`, `xda` (the worst X–D···A), `dax` (the worst D···A–X) and `oop`. The table prints them as `D..A`, `X-D..A`, `D..A-X` and `oop`.
 - **Sources:**
@@ -96,7 +96,7 @@ Centroid atoms, as listed by Kumar & Nussinov:
 - Arg: NE, CZ, NH1, NH2.
 - Lys: NZ.
 
-The charged-group perception above yields these groups from the formal charges set in `using-pymol`.
+The script finds these groups from the formal charges set before the call (`using-pymol` for the protein; the ligand's must be set by hand).
 
 A pair that is both H-bonded and a salt bridge is reported, and drawn, in both classes. Maestro shows salt bridges and H-bonds as separate toggles. Excluding H-bonded pairs is the Desmond SID rule for "ionic", not Maestro's; guide 2 mixed up the two.
 
