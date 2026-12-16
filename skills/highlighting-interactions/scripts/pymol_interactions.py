@@ -272,6 +272,10 @@ _AROMATIC_BOND = 4
 _AROMATIC_BOND_VALENCE = 1.5
 _FIVE_RING = 5
 _RING_DEGREE = 2
+# A resonance group needs at least two terminals; this is not the ring degree.
+_MIN_GROUP_TERMINALS = 2
+# Bond-order sum from which an N has no lone-pair-free valence left for an O-H on its O.
+_SATURATED_N_BOND_SUM = 4
 
 
 def is_polar_h(s: Structure, a: Atom) -> bool:
@@ -321,6 +325,18 @@ def _bond_order_sum(s: Structure, a: Atom) -> float:
     return sum(_AROMATIC_BOND_VALENCE if o == _AROMATIC_BOND else o for k, o in a.neighbors if k in covalent)
 
 
+def _on_saturated_n(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` is a terminal O whose only covalent heavy neighbour is an N with bond-order sum 4 or more.
+
+    That covers nitro, nitrate, N-oxides, nitrones and amine oxides whatever formal charges the
+    file carries. A hydroxylamine N (sum 3) is not saturated, so its O keeps the O-H.
+    """
+    if a.elem.upper() != "O":
+        return False
+    heavy = _covalent_heavy(s, a)
+    return len(heavy) == 1 and heavy[0].elem.upper() == "N" and _bond_order_sum(s, heavy[0]) >= _SATURATED_N_BOND_SUM
+
+
 def _resonance_group_count(s: Structure, a: Atom) -> int | None:
     """Return the group-level hydrogen count of a terminal N or O in a charged resonance group, else ``None``.
 
@@ -339,14 +355,18 @@ def _resonance_group_count(s: Structure, a: Atom) -> int | None:
         return None
     central = heavy[0]
     terminals = [t for t in _covalent_heavy(s, central) if t.elem.upper() == elem and len(_covalent_heavy(s, t)) == 1]
-    if len(terminals) < _RING_DEGREE:
+    if len(terminals) < _MIN_GROUP_TERMINALS:
         return None
     charge = central.formal_charge + sum(t.formal_charge for t in terminals)
-    aromatic = any(o == _AROMATIC_BOND for t in terminals for _k, o in t.neighbors)
+    # Only the bond to the central atom triggers: an order-4 bond elsewhere on a terminal is a malformed file.
+    aromatic = any(o == _AROMATIC_BOND for t in terminals for k, o in t.neighbors if k == central.key)
     if charge == 0 and not aromatic:
         return None
     valence = len(terminals) * _VALENCE[elem] + charge
     bonds = sum(_bond_order_sum(s, t) for t in terminals)
+    if not _residue_has_bond_orders(s, a):
+        # The double bond is missing, so the sum B is too low and rarely divides evenly; floor instead.
+        return max(0, math.floor((valence - bonds) / len(terminals)))
     # Bond sums are multiples of 0.5 (an aromatic bond counts 1.5), so doubling makes the test exact.
     share, remainder = divmod(round(2 * (valence - bonds)), 2 * len(terminals))
     if remainder:
@@ -356,6 +376,8 @@ def _resonance_group_count(s: Structure, a: Atom) -> int | None:
 
 def _implicit_count(s: Structure, a: Atom) -> int:
     """Return the hydrogens that fill the valence of ``a`` after its heavy bonds, adjusted by its charge."""
+    if _on_saturated_n(s, a):
+        return 0
     group = _resonance_group_count(s, a)
     if group is not None:
         return group

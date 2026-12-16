@@ -1047,3 +1047,70 @@ def test_imidazole_pair_swapping_sides_mirrors_the_single_row():
     assert a.grade == b.grade
     assert a.measures == pytest.approx(b.measures)
     assert (a.end1, a.end2) == (b.end2, b.end1)
+
+
+@pytest.mark.parametrize(
+    "charges",
+    [pytest.param({1: 1}, id="n-plus-only"), pytest.param({1: 1, 3: -1}, id="n-plus-o-minus")],
+)
+def test_nitro_counts_zero_on_both_oxygens(charges):
+    # C(0) N(1) O(2) O(3): N=O 2, N-O 1, N-C 1.
+    atoms = _mol(["C", "N", "O", "O"], [(0, 1, 1), (1, 2, 2), (1, 3, 1)], charges)
+    m = load_script()
+    s = m.Structure(atoms)
+    assert [m.hydrogen_count(s, atoms[i]) for i in (2, 3)] == [0, 0]
+
+
+@pytest.mark.parametrize(
+    "orders",
+    [
+        pytest.param((2, 1, 2, 1, 2, 1), id="kekule-a"),
+        pytest.param((1, 2, 1, 2, 1, 2), id="kekule-b"),
+        pytest.param((4, 4, 4, 4, 4, 4), id="order-4"),
+    ],
+)
+def test_pyridine_n_oxide_oxygen_counts_zero(orders):
+    atoms = _ring(["N", "C", "C", "C", "C", "C"], orders)
+    oxygen = atom(6, "O", (3.0, 0.0, 0.0), side=1, name="O6", resn="LIG")
+    atoms.append(oxygen)
+    bond(atoms, 0, 6, 1)
+    m = load_script()
+    s = m.Structure(atoms)
+    assert m.hydrogen_count(s, oxygen) == 0
+
+
+def test_hydroxylamine_keeps_its_hydroxyl():
+    atoms = _mol(["N", "C", "C", "O"], [(0, 1, 1), (0, 2, 1), (0, 3, 1)])
+    assert _count(atoms, 3)[2] == 1
+
+
+def test_order_4_bond_off_the_central_atom_does_not_make_a_group():
+    # C(0) =O(1) -O(2) -H(3) -C(4); the malformed order-4 bond joins the hydroxyl O to its H.
+    atoms = _mol(["C", "O", "O", "H", "C"], [(0, 1, 2), (0, 2, 1), (2, 3, 4), (0, 4, 1)])
+    m = load_script()
+    s = m.Structure(atoms, "heavy")
+    assert [m.hydrogen_count(s, atoms[i]) for i in (1, 2)] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ("elem", "charges", "expected"),
+    [
+        pytest.param("O", {1: -1}, [0, 0], id="carboxylate"),
+        pytest.param("N", {1: 1}, [2, 2], id="amidinium"),
+    ],
+)
+def test_charged_groups_without_bond_orders_use_the_floor(elem, charges, expected):
+    _s, _atoms, counts = _group_counts(elem, (1, 1), charges)
+    assert counts == expected
+
+
+def test_group_terminal_minimum_is_not_the_ring_degree(monkeypatch):
+    m = load_script()
+    monkeypatch.setattr(m, "_RING_DEGREE", 3)
+    atoms = _mol(
+        ["C", "O", "O", "C"],
+        [(0, 1, 1), (0, 2, 2), (0, 3, 1)],
+        {1: -1},
+    )
+    s = m.Structure(atoms)
+    assert [m.hydrogen_count(s, atoms[i]) for i in (1, 2)] == [0, 0]
