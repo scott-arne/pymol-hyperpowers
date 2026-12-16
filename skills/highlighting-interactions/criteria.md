@@ -345,7 +345,7 @@ Sources:
 
 ## Clash (`clash`)
 
-This class covers any atom pair across the sides, hydrogens included. It excludes pairs within three bonds, and pairs that are in an H-bond or a salt bridge. Under `auto` it leaves out placed hydrogens on rotatable donors, and under `heavy` there are no hydrogens (see Hydrogen handling below).
+This class covers any atom pair across the sides, hydrogens included. It excludes pairs within three bonds, pairs that are in an H-bond or a salt bridge, and the two atoms of every atom-to-atom row of `halogen`, `metal`, `chalcogen`, `aromatic_hbond`, `cf_carbonyl` and `n_pi_star` (found whatever classes were asked for, with an excluded donor's hydrogens), because those contacts sit inside 0.89 of the vdW sum by design. Under `auto` it leaves out placed hydrogens on rotatable donors, and under `heavy` there are no hydrogens (see Hydrogen handling below).
 
 - *ratio* is the distance divided by the sum of the two atoms' PyMOL vdW radii.
 - The pair is `ugly` when the ratio is ≤ 0.75 and `bad` when it is ≤ 0.89. Both are drawn, in red and orange.
