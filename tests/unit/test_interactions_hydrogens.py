@@ -168,6 +168,25 @@ def test_oxazole_n_counts_zero(orders):
     assert _count(atoms, 2)[2] == 0
 
 
+def test_n_methylimidazole_free_n_is_acceptor():
+    m = load_script()
+    # 1-methylimidazole: ring N1(0) C2(1) N3(2) C4(3) C5(4), methyl C on N1.
+    atoms = _ring(["N", "C", "N", "C", "C"], [1, 2, 1, 2, 1])
+    methyl = atom(10, "C", (2.6, 0.0, 0.0), side=1, name="CM")
+    atoms.append(methyl)
+    bond(atoms, 0, 5, 1)
+    s = m.Structure(atoms)
+    assert m.hydrogen_count(s, atoms[2]) == 0
+    assert not m.is_tautomer_unknown(s, atoms[2])
+    assert m.is_acceptor(s, atoms[2])
+    assert not m.is_donor(s, atoms[2])
+    # The cationic ring (1-methylimidazolium, +1 on N3) puts the H on N3.
+    charged = _ring(["N", "C", "N", "C", "C"], [1, 2, 1, 2, 1], {2: 1})
+    charged.append(atom(10, "C", (2.6, 0.0, 0.0), side=1, name="CM"))
+    bond(charged, 0, 5, 1)
+    assert _count(charged, 2)[2] == 1
+
+
 def test_pyridine_without_orders_counts_zero():
     m = load_script()
     atoms = _ring(["N", "C", "C", "C", "C", "C"], [1] * 6)

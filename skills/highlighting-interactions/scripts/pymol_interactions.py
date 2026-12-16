@@ -345,7 +345,14 @@ def _ring_n_overrides(s: Structure) -> dict[AtomKey, tuple[int, bool]]:
         if len(ring.atoms) == _FIVE_RING:
             chalcogen = any(m.elem.upper() in ("O", "S") and _ring_only(s, m, members) for m in ring.atoms)
             positive = sum(m.formal_charge for m in ring.atoms) > 0
-            if chalcogen:
+            # A ring N with a third heavy neighbour (1-methylimidazole N1) already supplies the
+            # ring's lone pair, so the free ring N is pyridine-like unless the ring is cationic.
+            substituted = any(
+                m.elem.upper() == "N" and len(_covalent_heavy(s, m)) == _RING_DEGREE + 1 for m in ring.atoms
+            )
+            if substituted:
+                result = (1 if positive else 0, False)
+            elif chalcogen:
                 result = (0, False)
             elif len(ring_n) == 1:
                 result = (1, False)
