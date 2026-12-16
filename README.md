@@ -56,6 +56,10 @@ agy mcp add pymol ~/.local/bin/pymol-hyperpowers
 
 Codex and Antigravity read personal skills from `~/.agents/skills/`; link the skill there with `ln -s /path/to/pymol-hyperpowers/skills/using-pymol ~/.agents/skills/using-pymol`.
 
+### The highlighting-interactions skill
+
+`skills/highlighting-interactions/SKILL.md` tells an agent how to find, grade and draw the interactions between a ligand and its site, such as hydrogen bonds, salt bridges and pi stacking, in Maestro's colours, with the Poor ones hidden. It ships its own script, `scripts/pymol_interactions.py`, which runs inside PyMOL. Like using-pymol, it is not part of the Python package, and the Claude Code plugin carries it. For Codex and Antigravity, link it with `ln -s /path/to/pymol-hyperpowers/skills/highlighting-interactions ~/.agents/skills/highlighting-interactions`.
+
 ### Agents running without prompts
 
 `codex exec` and `agy -p` cannot ask you to approve a tool call, so a pymol tool that needs approval fails instead of running. Approve the pymol tools beforehand. This includes `run`, which executes arbitrary Python inside PyMOL with your permissions.
@@ -121,7 +125,7 @@ uv python install 3.10                 # a test compiles and runs plugin.py unde
 uv run pytest                          # unit tests; no PyMOL needed
 uv run pytest -m live                  # starts headless PyMOLs; set PYMOL_HP_PYMOL if PyMOL is elsewhere
 uv run pytest -m live --run-network    # adds a fetch from RCSB
-uv run ruff format src tests && uv run ruff check src tests && uv run mypy
+uv run ruff format src tests skills && uv run ruff check src tests skills && uv run mypy
 ```
 
 `pytest -m live` fails when no live test passed, so a run that found no PyMOL does not look like a pass.

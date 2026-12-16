@@ -21,7 +21,7 @@ Build any scene that shows residues, ligands or interactions in this order. The 
 4. **Side-chain helper:** `set cartoon_side_chain_helper, on`. With a cartoon shown, it hides the backbone N, C and O of residues drawn as sticks and attaches each side chain to the cartoon at CA.
 5. **Whole residues:** show every atom of the `byres` selection as sticks: `show sticks, site and not (hydro and nbr. elem C)`, and `show sticks, lig and not (hydro and nbr. elem C)`. The helper decides which backbone atoms stay hidden.
 6. **Backbone atoms in a highlighted interaction:** if a backbone atom takes part in an interaction you are drawing, turn the helper off for that atom, its hydrogen and the atoms that connect it to CA (see Backbone atoms in an interaction). Backbone atoms that are not in such an interaction stay hidden.
-7. **Interactions from the hydrogens:** `set h_bond_from_proton, on`, then `distance hb, lig, site, mode=2` with no cutoff argument. Once hydrogens are present, PyMOL draws each polar contact from the donor hydrogen to the acceptor and applies its own angle-dependent H-bond criteria.
+7. **Interactions from the hydrogens:** `set h_bond_from_proton, on`, then `distance hb, lig, site, mode=2` with no cutoff argument. Once hydrogens are present, PyMOL draws each polar contact from the donor hydrogen to the acceptor and applies its own angle-dependent H-bond criteria. To classify, grade or colour interactions beyond polar contacts, use the `highlighting-interactions` skill.
 8. **Check before reporting:** use `count_atoms` to confirm that the polar hydrogens exist, and take a `screenshot` to confirm that the side chains meet the cartoon and the dashes start at hydrogens.
 
 ## Adding polar hydrogens
