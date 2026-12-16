@@ -759,7 +759,8 @@ def detect_halogen(s: Structure, grid: Grid) -> list[Interaction]:
     for x in sorted(
         (a for a in s.atoms if a.side in (1, 2) and a.elem.upper() in _HALOGEN_DONORS), key=lambda a: a.key
     ):
-        carbons = s.heavy_neighbors(x)
+        # theta1 is defined as C-X...A, so a halogen bonded to anything else has no valid geometry.
+        carbons = [c for c in s.heavy_neighbors(x) if c.elem.upper() == "C"]
         if not carbons:
             continue
         for acc in sorted(grid.near(x.coord, _HALOGEN_MAX_D), key=lambda a: a.key):
@@ -767,18 +768,25 @@ def detect_halogen(s: Structure, grid: Grid) -> list[Interaction]:
                 continue
             d = dist(x.coord, acc.coord)
             r_xb = d / (BONDI[x.elem.upper()] + BONDI[acc.elem.upper()])
+            acc_neighbors = s.heavy_neighbors(acc)
+            if not acc_neighbors:
+                # Without a neighbour theta2 is undefined, so the pair cannot be graded.
+                continue
             theta1 = max(
                 (angle(c.coord, x.coord, acc.coord) for c in carbons), key=lambda v: _badness(bands["theta1"], v)
             )
-            theta2s = [angle(x.coord, acc.coord, b.coord) for b in s.heavy_neighbors(acc)]
+            theta2s = [angle(x.coord, acc.coord, b.coord) for b in acc_neighbors]
             grades = [grade_value(bands["r_xb"], r_xb), grade_value(bands["theta1"], theta1)]
             grades.extend(grade_value(bands["theta2"], t) for t in theta2s)
             grade = worst(grades)
             if grade is None:
                 continue
-            measures = {"d": d, "r_xb": r_xb, "theta1": theta1}
-            if theta2s:
-                measures["theta2"] = max(theta2s, key=lambda v: _badness(bands["theta2"], v))
+            measures = {
+                "d": d,
+                "r_xb": r_xb,
+                "theta1": theta1,
+                "theta2": max(theta2s, key=lambda v: _badness(bands["theta2"], v)),
+            }
             labels1, labels2 = ((x.label(),), (acc.label(),)) if x.side == 1 else ((acc.label(),), (x.label(),))
             end1, end2 = (x.key, acc.key) if x.side == 1 else (acc.key, x.key)
             rows.append(Interaction("halogen", grade, labels1, labels2, measures, "", end1, end2))

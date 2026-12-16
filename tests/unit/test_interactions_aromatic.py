@@ -672,3 +672,46 @@ def test_zero_charges_default_detectors():
     for fn in m.DETECTORS.values():
         kinds |= {r.kind for r in fn(s, grid)}
     assert not kinds & {"salt_bridge", "cation_pi"}
+
+
+def _halogen_rows_for(m, atoms):
+    s = m.Structure(atoms)
+    return m.detect_halogen(s, m.Grid(s.side(1) + s.side(2)))
+
+
+@pytest.mark.parametrize(("partner", "expected_rows"), [("N", 0), ("C", 1)])
+def test_halogen_theta1_partner_must_be_carbon(partner, expected_rows):
+    m, _s, _grid, atoms = halogen_pair()
+    atoms[1].elem = partner
+    assert len(_halogen_rows_for(m, atoms)) == expected_rows
+
+
+def test_halogen_with_a_carbon_among_other_neighbours_is_graded_on_the_carbon_only():
+    m, _s, _grid, atoms = halogen_pair()
+    # A non-carbon neighbour at a bad angle must not drag the grade down.
+    extra = atom(9, "N", (-1.7, 1.0, 0.0), side=1, name="N9", resn="HAL")
+    atoms.append(extra)
+    bond(atoms, 0, len(atoms) - 1)
+    (row,) = _halogen_rows_for(m, atoms)
+    assert row.grade == "good"
+    assert row.measures["theta1"] == pytest.approx(170.0)
+
+
+def test_halogen_acceptor_without_heavy_neighbour_is_skipped():
+    m, _s, _grid, atoms = halogen_pair()
+    atoms[2].neighbors.clear()
+    assert _halogen_rows_for(m, atoms[:3]) == []
+
+
+def test_halogen_acceptor_with_a_bonded_boron_still_counts():
+    m, _s, _grid, atoms = halogen_pair()
+    atoms[3].elem = "B"
+    assert len(_halogen_rows_for(m, atoms)) == 1
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"extra_b": 145.0}, {"r": 0.97}, {"theta1": 150.0}])
+def test_halogen_rows_always_carry_all_four_measures(kwargs):
+    rows = _halogen_rows(**kwargs)
+    assert rows
+    for row in rows:
+        assert {"d", "r_xb", "theta1", "theta2"} <= set(row.measures)
