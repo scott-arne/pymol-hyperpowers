@@ -731,6 +731,18 @@ def test_backbone_overrides_paths():
     assert len(changed) == len(set(changed))
 
 
+@pytest.mark.parametrize("grade", ["bad", "ugly"])
+def test_backbone_overrides_include_drawn_clash_grades(grade):
+    m = load_script()
+    s = _backbone_structure()
+    rows = [_ix(m, "clash", grade, 3, 6)]  # backbone O against the ligand N
+    stub = StubCmd()
+    changed = m.apply_backbone_overrides(stub, rows, {0: "t_clash"}, s)
+    assert "B/ASP 29/O" in changed
+    assert "B/ASP 29/CA" in changed
+    assert any(c[0] == "set" and c[1][:2] == ("cartoon_side_chain_helper", 0) for c in stub.calls)
+
+
 def test_backbone_overrides_skip_poor_undrawn_and_side_chain():
     m = load_script()
     s = _backbone_structure()

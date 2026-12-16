@@ -40,7 +40,7 @@ Commands go through `do`, one per line.
 4. **Poor contacts only when asked:** `enable interactions_hbond_poor` (the name is `<name>_<class>_poor`). Poor objects are created disabled; leave them that way otherwise.
 5. **Check:** take a `screenshot`. Confirm that H-bond dashes start at hydrogens, except on rows noted `virtual H` or `graded from heavy atoms` (those start at the donor heavy atom), and that backbone atoms in drawn interactions are attached to their residue (the script turns the side-chain helper off for them and lists what it changed).
 
-`delete interactions*` removes everything the command made (use your `name` in place of `interactions` if you set one).
+`delete interactions` removes everything the command made, because every object it makes is a member of that group (use your `name` in place of `interactions` if you set one). The backbone helper overrides stay after the delete, since the command sets an atom-level setting, not an object.
 
 ## Reading the table
 
@@ -101,7 +101,7 @@ The first six colours, plus `aromatic_hbond` and the clash colours, follow Maest
 | No hydrogens drawn | `interactions lig, site, heavy=1` |
 | Show Poor contacts | `enable interactions_hbond_poor` |
 | Show distances as labels | `show labels, interactions` |
-| Remove | `delete interactions*` |
+| Remove | `delete interactions` |
 
 ## Common mistakes
 

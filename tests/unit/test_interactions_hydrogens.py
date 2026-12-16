@@ -136,6 +136,34 @@ def test_neutral_carboxylic_acid_keeps_its_hydroxyl():
     assert counts == [1, 0]
 
 
+def _phosphorus_counts(orders, charges, *, ester=False):
+    """Count the terminal O of a P centre; with ``ester`` the first O also bonds a C and is not terminal."""
+    elems = ["P"] + ["O"] * len(orders) + (["C"] if ester else [])
+    bonds = [(0, i + 1, o) for i, o in enumerate(orders)]
+    if ester:
+        bonds.append((1, len(orders) + 1, 1))
+    atoms = _mol(elems, bonds, charges)
+    m = load_script()
+    s = m.Structure(atoms)
+    first = 2 if ester else 1
+    return [m.hydrogen_count(s, atoms[i]) for i in range(first, len(orders) + 1)]
+
+
+def test_phosphate_monoester_monoanion_keeps_one_hydroxyl():
+    # Ester O (1), P=O (2), P-O- (3), P-OH (4).
+    assert _phosphorus_counts((1, 2, 1, 1), {3: -1}, ester=True) == [0, 0, 1]
+
+
+def test_hydrogen_phosphate_dianion_has_one_hydroxyl():
+    counts = _phosphorus_counts((2, 1, 1, 1), {2: -1, 3: -1})
+    assert sorted(counts) == [0, 0, 0, 1]
+
+
+def test_dihydrogen_phosphate_has_two_hydroxyls():
+    counts = _phosphorus_counts((2, 1, 1, 1), {2: -1})
+    assert sorted(counts) == [0, 0, 1, 1]
+
+
 def test_carboxylate_with_placed_hydrogen_keeps_placed_counts():
     atoms = _mol(
         ["C", "O", "O", "C", "H"],

@@ -328,6 +328,8 @@ def _resonance_group_count(s: Structure, a: Atom) -> int | None:
     of a carboxylate or amidinium carries the charge and on whether the file gives Kekule or
     aromatic (order 4) bonds. The group shares its hydrogens evenly instead. A neutral group
     with only orders 1 and 2 returns ``None`` and keeps the per-atom count, so an acid O-H stays.
+    So does a group whose remaining hydrogens do not divide evenly among its terminals (a
+    phosphate monoanion or HPO4 dianion), so each terminal keeps its per-atom count.
     """
     elem = a.elem.upper()
     if elem not in ("N", "O"):
@@ -345,7 +347,11 @@ def _resonance_group_count(s: Structure, a: Atom) -> int | None:
         return None
     valence = len(terminals) * _VALENCE[elem] + charge
     bonds = sum(_bond_order_sum(s, t) for t in terminals)
-    return max(0, math.floor((valence - bonds) / len(terminals)))
+    # Bond sums are multiples of 0.5 (an aromatic bond counts 1.5), so doubling makes the test exact.
+    share, remainder = divmod(round(2 * (valence - bonds)), 2 * len(terminals))
+    if remainder:
+        return None
+    return max(0, share)
 
 
 def _implicit_count(s: Structure, a: Atom) -> int:
@@ -2397,7 +2403,7 @@ COLORS: dict[str, Vec] = {
 _WATER_RADIUS = 4.1
 _METAL_RADIUS = 3.5
 _BACKBONE_NAMES = frozenset({"N", "C", "O", "CA"})
-_OVERRIDE_GRADES = ("good", "medium")
+_OVERRIDE_GRADES = ("good", "medium", "bad", "ugly")
 _ANGLE_KEYS = frozenset(
     {
         "dha",
@@ -2785,7 +2791,7 @@ def apply_backbone_overrides(
     drawn: Mapping[int, str | None],
     s: Structure,
 ) -> list[str]:
-    """Turn the side-chain helper off for backbone atoms in drawn Good and Medium rows.
+    """Turn the side-chain helper off for backbone atoms in drawn rows, clash rows included.
 
     The helper hides a backbone atom's cartoon attachment unless it is told otherwise, so an
     atom that takes part in a drawn interaction is set along with its path to CA.
