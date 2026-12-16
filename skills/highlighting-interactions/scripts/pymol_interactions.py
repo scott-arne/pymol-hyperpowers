@@ -159,6 +159,8 @@ class Structure:
         self._by_key: dict[AtomKey, Atom] = {a.key: a for a in self.atoms}
         # Ring perception is repeated for every ring-N acceptor query, so it is cached per side.
         self.ring_cache: dict[int, list[Ring]] = {}
+        # Whether each residue has any bond above order 1, filled on first use.
+        self.residue_orders: dict[tuple[str, str, str, str], bool] = {}
 
     def get(self, key: AtomKey) -> Atom:
         """Return the atom with ``key``."""
@@ -286,12 +288,49 @@ def is_hbond_acceptor(s: Structure, a: Atom) -> bool:
     return a.elem.upper() in ("O", "N") and is_acceptor(s, a)
 
 
+def _residue_has_bond_orders(s: Structure, a: Atom) -> bool:
+    """Return whether any bond of ``a``'s residue has an order above 1."""
+    rkey = (a.key[0], a.chain, a.resi, a.resn)
+    cache = s.residue_orders
+    if not cache:
+        for x in s.atoms:
+            k = (x.key[0], x.chain, x.resi, x.resn)
+            cache[k] = cache.get(k, False) or any(order > 1 for _k, order in x.neighbors)
+    return cache.get(rkey, False)
+
+
+def _is_terminal(s: Structure, a: Atom) -> bool:
+    return a.elem.upper() in ("O", "N") and len(s.heavy_neighbors(a)) == 1
+
+
 def is_sp2_acceptor(s: Structure, a: Atom) -> bool:
-    """Return whether ``a`` has a lone-pair plane to check: a carbonyl-like O or an aromatic ring N."""
+    """Return whether ``a`` has a lone-pair plane to check.
+
+    A ring N in an aromatic ring is sp2. An O with exactly one heavy neighbour is sp2 when
+    its bond to that neighbour has order 2; when it is a resonance oxygen that carries no
+    hydrogen, meaning its neighbour has an order-2 bond to another terminal O or N (a
+    carboxylate or carboxylic acid); or, when the structure gives no bond orders for its
+    residue, when it carries no hydrogen and its neighbour has three neighbours. A hydroxyl
+    O whose C-O bond has order 1 is not sp2.
+    """
     elem = a.elem.upper()
     if elem == "O":
         heavy = s.heavy_neighbors(a)
-        return len(heavy) == 1 and len(s.bonded(heavy[0])) == _SP2_NEIGHBOR_COUNT
+        if len(heavy) != 1:
+            return False
+        centre = heavy[0]
+        order = next((o for k, o in a.neighbors if k == centre.key), 1)
+        if order == 2:  # noqa: PLR2004
+            return True
+        if s.hydrogens(a):
+            return False
+        # Hydrogens are often absent on carbon, so a carbon with three heavy neighbours is
+        # not necessarily sp2; bond orders decide whenever the structure provides them.
+        for key, o in centre.neighbors:
+            other = s._by_key.get(key)  # noqa: SLF001
+            if o == 2 and other is not None and other.key != a.key and _is_terminal(s, other):  # noqa: PLR2004
+                return True
+        return not _residue_has_bond_orders(s, a) and len(s.bonded(centre)) == _SP2_NEIGHBOR_COUNT
     if elem == "N":
         return any(a.key == m.key for ring in _cached_rings(s, a.side) for m in ring.atoms)
     return False

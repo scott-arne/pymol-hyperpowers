@@ -56,7 +56,8 @@ def hbond_pair(
     Putting the H on the axis makes ``h_a`` exact. ``d_a``, when given, sets the D...A distance
     exactly by choosing the D-H bond length (free in synthetic geometry); otherwise D-H is 1 A.
     ``acceptor`` is the element of a non-ring acceptor. ``kind`` is ``alcohol`` (one neighbour, not
-    sp2), ``carbonyl``, ``carboxylate`` or ``pyridine``; ``oop`` tilts the plane of the sp2 kinds.
+    sp2), ``alcohol3`` (an alcohol on a carbon with three heavy neighbours and no C-H hydrogens),
+    ``carbonyl``, ``carboxylate`` or ``pyridine``; ``oop`` tilts the plane of the sp2 kinds.
     Returns the module, the structure, a grid, and the atom list.
     """
     m = load_script()
@@ -90,8 +91,15 @@ def hbond_pair(
     else:
         x_pos = m.scale(c_dir, 1.3)
         atoms.append(atom(1, "C", x_pos, side=acc_side, name="X", resn="ACC"))
-        bond(atoms, 0, 1, 2 if kind != "alcohol" else 1)
-        if kind != "alcohol":
+        bond(atoms, 0, 1, 1 if kind in ("alcohol", "alcohol3") else 2)
+        if kind == "alcohol3":
+            # An order-2 bond elsewhere in the residue shows that the structure carries bond orders.
+            atoms.append(atom(2, "C", m.add(x_pos, (0.0, 0.0, 1.5)), side=acc_side, name="X2", resn="ACC"))
+            atoms.append(atom(3, "C", m.add(x_pos, (0.0, 0.0, -1.5)), side=acc_side, name="X3", resn="ACC"))
+            bond(atoms, 1, 2)
+            bond(atoms, 1, 3)
+            bond(atoms, 2, 3, 2)
+        if kind not in ("alcohol", "alcohol3"):
             # The plane of the A-C bond and C's other neighbours, tilted so that u is ``oop`` degrees off it.
             sin_hax = math.sin(math.radians(hax))
             a = -math.sin(math.radians(oop)) / sin_hax
@@ -150,6 +158,12 @@ def test_hbond_exact_edge_is_next_band():
     rows = _hbond_rows(h_a=2.5, dha=170.0)
     assert [r.grade for r in rows] == ["poor"]
     assert rows[0].measures["h_a"] == 2.5
+
+
+def test_hbond_hydroxyl_on_three_neighbour_carbon_has_no_oop():
+    rows = _hbond_rows(kind="alcohol3", h_a=2.3, dha=165.0, hax=120.0)
+    assert [r.grade for r in rows] == ["medium"]
+    assert "oop" not in rows[0].measures
 
 
 @pytest.mark.parametrize(("oop", "grade"), [(0.0, "good"), (30.0, "medium"), (45.0, "poor")])

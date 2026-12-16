@@ -278,3 +278,80 @@ def test_metals_constant():
     m = load_script()
     expected = frozenset({"NA", "K", "MG", "CA", "MN", "FE", "CO", "NI", "CU", "ZN"})
     assert expected == m.METALS
+
+
+def _oxygen_on_carbon(*, o_order, extra_orders=(), o_hydrogen=False, o_charge=0, resn="LIG"):
+    """Build a terminal O on a C that has three heavy neighbours and no hydrogens on carbon."""
+    atoms = [
+        atom(0, "O", (0, 0, 0), side=1, name="O", resn=resn, charge=o_charge),
+        atom(1, "C", (1.4, 0, 0), side=1, name="C1", resn=resn),
+        atom(2, "C", (2.1, 1.2, 0), side=1, name="C2", resn=resn),
+        atom(3, "C", (2.1, -1.2, 0), side=1, name="C3", resn=resn),
+    ]
+    bond(atoms, 0, 1, o_order)
+    bond(atoms, 1, 2)
+    bond(atoms, 1, 3)
+    if extra_orders:
+        bond(atoms, 2, 3, extra_orders[0])
+    if o_hydrogen:
+        atoms.append(atom(4, "H", (-0.5, 0.8, 0), side=1, name="HO", resn=resn))
+        bond(atoms, 0, 4)
+    return atoms
+
+
+def test_hydroxyl_on_sp3_carbon_without_c_h_is_not_sp2():
+    m = load_script()
+    # An order-2 bond elsewhere in the residue shows that the structure carries bond orders.
+    for with_h in (False, True):
+        atoms = _oxygen_on_carbon(o_order=1, extra_orders=(2,), o_hydrogen=with_h)
+        assert not m.is_sp2_acceptor(m.Structure(atoms), atoms[0])
+
+
+def test_carbonyl_oxygen_is_sp2():
+    m = load_script()
+    atoms = _oxygen_on_carbon(o_order=2)
+    assert m.is_sp2_acceptor(m.Structure(atoms), atoms[0])
+
+
+def test_both_carboxylate_oxygens_are_sp2():
+    m = load_script()
+    atoms = [
+        atom(0, "C", (0, 0, 0), side=1, name="CG", resn="ASP"),
+        atom(1, "O", (1.1, 0.7, 0), side=1, name="OD1", resn="ASP"),
+        atom(2, "O", (1.1, -0.7, 0), side=1, name="OD2", resn="ASP", charge=-1),
+        atom(3, "C", (-1.5, 0, 0), side=1, name="CB", resn="ASP"),
+    ]
+    bond(atoms, 0, 1, 2)
+    bond(atoms, 0, 2, 1)
+    bond(atoms, 0, 3)
+    s = m.Structure(atoms)
+    assert m.is_sp2_acceptor(s, atoms[1])
+    assert m.is_sp2_acceptor(s, atoms[2])
+
+
+def test_protonated_carboxylic_oh_is_not_sp2():
+    m = load_script()
+    atoms = [
+        atom(0, "C", (0, 0, 0), side=1, name="CG", resn="ASP"),
+        atom(1, "O", (1.1, 0.7, 0), side=1, name="OD1", resn="ASP"),
+        atom(2, "O", (1.1, -0.7, 0), side=1, name="OD2", resn="ASP"),
+        atom(3, "C", (-1.5, 0, 0), side=1, name="CB", resn="ASP"),
+        atom(4, "H", (1.6, -1.4, 0), side=1, name="HD2", resn="ASP"),
+    ]
+    bond(atoms, 0, 1, 2)
+    bond(atoms, 0, 2, 1)
+    bond(atoms, 0, 3)
+    bond(atoms, 2, 4)
+    s = m.Structure(atoms)
+    assert m.is_sp2_acceptor(s, atoms[1])
+    assert not m.is_sp2_acceptor(s, atoms[2])
+
+
+def test_residue_without_bond_orders_falls_back_to_neighbour_count():
+    m = load_script()
+    atoms = _oxygen_on_carbon(o_order=1)
+    s = m.Structure(atoms)
+    assert m.is_sp2_acceptor(s, atoms[0])
+    # The fallback does not apply to an O that carries a hydrogen.
+    with_h = _oxygen_on_carbon(o_order=1, o_hydrogen=True)
+    assert not m.is_sp2_acceptor(m.Structure(with_h), with_h[0])

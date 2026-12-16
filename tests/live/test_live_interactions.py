@@ -116,15 +116,18 @@ def _hbond(rows, side1, side2):
 
 def test_1hsg_hbonds(hsg):
     rows = hsg["rows"]
-    # Only this contact reaches Medium with the prep from using-pymol: h_add orients the ligand's OH
-    # and the protein's NH hydrogens, so the others fall in the Poor bands or fail H...A-X >= 90.
+    # With the prep from using-pymol, h_add orients the ligand's OH and the protein's NH hydrogens,
+    # so some contacts fall in the Poor bands or fail H...A-X >= 90.
     [gly27] = _hbond(rows, "B/MK1 902/H03", "B/GLY 27/O")
     assert gly27["grade"] in GOOD_OR_MEDIUM
     [arg8] = _hbond(rows, "B/ARG 8/H06", "B/MK1 902/N5") or _hbond(rows, "B/MK1 902/N5", "B/ARG 8/H06")
     assert arg8["grade"] == "poor"
     [asp29] = _hbond(rows, "B/MK1 902/O4", "B/ASP 29/H01")
-    assert asp29["grade"] == "poor"
+    # O4 is a hydroxyl O on an sp3 carbon (C-O bond order 1), so there is no out-of-plane check.
+    assert asp29["grade"] == "medium"
+    assert "oop" not in asp29["measures"]
     # Asp25 OD2 is 2.93 A from the ligand OH, but its H...OD2-CG angle is 89 degrees, below the 90 floor.
+    # Heavy-atom grading for rotatable donors is a planned later change, so the row stays absent for now.
     assert not _hbond(rows, "B/MK1 902/H02", "ASP 25/OD2")
 
 
@@ -134,9 +137,9 @@ def test_1hsg_backbone_overrides(hsg):
         assert helper[key] == [False], key
     # The Gly27 N is not an endpoint, so it keeps the global value (on).
     assert helper["g27_n"] == [True]
-    # Spec (Decisions): Poor interactions do not trigger the override; the Asp29 N-H contact is Poor.
+    # Spec (Decisions): Good and Medium drawn rows trigger the override; the Asp29 N-H contact is Medium.
     for key in ("d29_n", "d29_ca", "d29_h"):
-        assert helper[key] == [True], key
+        assert helper[key] == [False], key
 
 
 def test_1hsg_poor_objects_disabled(hsg):
