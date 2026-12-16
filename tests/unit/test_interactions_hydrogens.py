@@ -1092,6 +1092,15 @@ def test_order_4_bond_off_the_central_atom_does_not_make_a_group():
     assert [m.hydrogen_count(s, atoms[i]) for i in (1, 2)] == [0, 1]
 
 
+def test_order_4_bond_off_the_central_atom_keeps_unequal_terminals_apart():
+    # C(0)(-N(1))(#N(2)) -C(3) with a malformed order-4 bond from N(2) to H(4). Read as a group the
+    # terminals would share their hydrogens evenly ([1, 1]); the central bonds alone give [2, 0].
+    atoms = _mol(["C", "N", "N", "C", "H"], [(0, 1, 1), (0, 2, 3), (0, 3, 1), (2, 4, 4)])
+    m = load_script()
+    s = m.Structure(atoms, "heavy")
+    assert [m.hydrogen_count(s, atoms[i]) for i in (1, 2)] == [2, 0]
+
+
 @pytest.mark.parametrize(
     ("elem", "charges", "expected"),
     [
