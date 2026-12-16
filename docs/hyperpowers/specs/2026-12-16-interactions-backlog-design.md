@@ -1,0 +1,201 @@
+# Interactions backlog: design
+
+Date: 2026-12-16. Status: approved design, spec under review.
+
+This spec clears `BACKLOG.md`. It amends `docs/hyperpowers/specs/2026-12-15-highlighting-interactions-design.md` (the interactions spec below), which stays the reference for everything this spec does not change. Every task that changes a rule the interactions spec states adds a dated correction there, `Correction (<date>, backlog): ...`, so that spec stays the one description of the classifier.
+
+## Goal
+
+Fix every item in `BACKLOG.md`: one test race in the plugin's registry tests, ten chemistry and display rules in the interactions classifier, three adapter behaviours (undoing the backbone helper changes, tables longer than the MCP output limit, atomic re-runs), and the listed code tidying and test gaps. `BACKLOG.md` ends empty of these entries.
+
+## Global Constraints
+
+- The classifier script `skills/highlighting-interactions/scripts/pymol_interactions.py` stays a single stdlib-only file that runs on Python 3.10.
+- `src/pymol_hyperpowers/` does not change. Stage 1 changes a test only.
+- Python code passes `uv run ruff format --check`, `uv run ruff check` and `uv run mypy` on the files it touches.
+- Docstrings are reStructuredText. No emojis anywhere.
+- Live tests start their own headless PyMOL processes; no test or task touches a PyMOL session the user has open.
+- Unit tests: `uv run pytest tests/unit -q`. Live tests: `uv run pytest -m live -q` (they need an unsandboxed shell).
+
+## Stage 1: Registry test race
+
+`tests/unit/test_plugin_registry.py::test_a_forked_child_does_not_keep_the_records_lock_after_the_session_releases_it` fails often under load. The parent forks, releases its record lock and probes it at once. The child closes its inherited copy of the lock in an `os.register_at_fork` handler, but the parent can probe before the child has been scheduled to run that handler, so the probe sees the child's copy still holding the lock.
+
+The test's child script (`FORK_UNDER_310`) gets a second pipe. The child writes one byte to it as its first action, which is after the fork handler has run, since the handler runs before `os.fork()` returns in the child. The parent reads that byte before its first probe. The assertions stay `["True", "True"]`. The plugin is unchanged: a child that has not yet run its handler holds the lock for microseconds, which no real caller can observe.
+
+## Stage 2: Classifier chemistry
+
+Each rule below names where the interactions spec states the rule it changes. "Implicit count" is the hydrogen count of an N, O or S without placed hydrogens (interactions spec, Hydrogen handling).
+
+### 2.1 O on a saturated N counts no hydrogens
+
+A terminal O (one covalent heavy neighbour) bonded to an N whose bond-order sum to covalent heavy neighbours is at least 4 (an order-4 bond counting 1.5) has an implicit count of 0. This takes precedence over the charged resonance group count and the per-atom count. It covers nitro, nitrate, aromatic N-oxides, nitrones and amine oxides whatever formal charges the file carries; a nitro group with +1 on N and no −1 on an O gave both O one H. A hydroxylamine N–OH (N bond-order sum 3) keeps its O–H.
+
+Tests: a nitro group with +1 on N and no charge on either O gives both O a count of 0; the same with N +1 and one O −1 gives 0 and 0; a pyridine N-oxide in Kekulé form and in order-4 form gives 0; an N,N-dimethylhydroxylamine O gives 1.
+
+### 2.2 The order-4 trigger reads only the central–terminal bond
+
+A central atom and its terminals form a charged resonance group when the net formal charge is nonzero or when a bond of order 4 joins the central atom to one of its terminals. The code reads an order-4 bond anywhere on a terminal; it reads only the bond to the central atom after this change.
+
+Test: a neutral carboxylic acid whose terminal O carries an order-4 bond to a hydrogen (a malformed file) keeps its per-atom counts, O=C 0 and O–H 1.
+
+### 2.3 Charged groups in residues without bond orders
+
+In a residue with no bond above order 1, a charged resonance group's terminals count floor((T − B) / n), without the divisibility condition of the 2026-12-16 final re-review correction. In such a residue the double bond is missing, so the per-atom fallback over-counts: a carboxylate with −1 on one O read [0, 1] and an amidinium with +1 read [3, 2]. With the floor they read [0, 0] and [2, 2]. Phosphates remain approximate in such residues under either formula, and their rows already carry `bond orders missing`. In residues with bond orders the divisibility condition stays.
+
+Tests: carboxylate with single bonds and −1 on one O gives [0, 0]; amidinium with single bonds and +1 on one N gives [2, 2]; the existing phosphate tests with bond orders still pass.
+
+### 2.4 Metal typing of anionic O
+
+In `donor_type` (interactions spec, Metal coordination; Task 8 correction), a non-water O without placed hydrogens types as `ASPGLU_O` when either:
+
+- it has formal charge −1 and at most one covalent heavy neighbour, whatever that neighbour's element (phenolate, alkoxide, N-oxide, nitro O⁻, hydroxide modelled outside a water residue); or
+- it is a terminal O on an N covered by rule 2.1.
+
+When the central atom is not C, P or S, or the O has no heavy neighbour, the row carries the note `anionic O target used`. The existing C, P and S cases keep their behaviour and no note. A water residue stays `OH2` whatever its charge.
+
+Tests: a Zn with a phenolate O⁻ types `ASPGLU_O` with the note; a pyridine N-oxide O without charges types `ASPGLU_O` with the note; an Asp carboxylate without charges still types `ASPGLU_O` with no note; a neutral alcohol O still types `OH2` with `OH2 target used`.
+
+### 2.5 Chalcogen donors need a pyridine-type ring N
+
+The chalcogen donor is an S in an aromatic ring that also contains a pyridine-type N: a ring N with exactly two ring neighbours, no other covalent heavy neighbour, and a hydrogen count of 0. A ring whose only N is pyrrole-type (it carries an H or a third heavy neighbour) no longer qualifies. Beno 2015 describes the σ-hole on S as enhanced by an electron-withdrawing ring, the thiazole and thiadiazole cases; a pyrrole-type N donates electron density into the ring instead.
+
+Tests: a thiazole S still gives a chalcogen row; an S in a five-membered aromatic ring whose N carries an H gives none.
+
+### 2.6 Terminal alkyne carbon without bond orders
+
+In a residue with no bond above order 1, a carbon whose only covalent heavy neighbour is a C at most 1.25 Å away is sp: it is not a methyl, and its hydrogen count is 1. A C≡C bond is about 1.20 Å and a C–C single bond about 1.53 Å, so the cutoff cannot catch a real methyl. This affects `ch_pi` (a methyl is graded from heavy atoms) and every rule that uses the carbon hydrogen count.
+
+Tests: in a residue without bond orders, an ethynyl terminal C 1.20 Å from its neighbour is not a methyl and counts 1 H; a methyl C 1.52 Å from its neighbour is still a methyl and counts 3.
+
+### 2.7 The ring-carbon rule applies per residue
+
+The interactions spec states the Task 10 ring-carbon bond-order rule per molecule; the code applies it per residue, matching how bond orders are judged (`_residue_has_bond_orders`). The interactions spec gets a correction saying per residue. No code change.
+
+### 2.8 Alternate locations on ring and charged-group labels
+
+A ring label (`B/PHE 82/ring6`) or charged-group label gains ` (alt X)` when at least one of its atoms has a non-empty alternate location and every atom that has one has the same letter X. Atoms with mixed letters give no suffix. This matches the atom labels of the final-review correction.
+
+Test: a Phe with A and B ring conformers gives two `pi_pi` rows labelled `... /ring6 (alt A)` and `... /ring6 (alt B)`.
+
+### 2.9 One row per pair when rows are drawn from the donor heavy atom
+
+With `heavy=1` or `hydrogens=heavy`, a placed donor's rows are drawn from the donor heavy atom. Those rows join the one-row-per-pair merge (`_merge_directions`) with the virtual and rotatable rows, so an NH2 whose two placed H both reach one acceptor gives one row, the better graded, and on a tie the one from the H with the lower atom key. The note `either may donate` is added only when the merged candidates have different donor atoms. With `heavy=0` and placed H trusted, rows are drawn from the H and stay one per H.
+
+Tests: with `heavy=1`, an NH2 whose two placed H both pass to one acceptor gives one row without `either may donate`; with `heavy=0` it gives two rows; a hydroxyl pair merged under heavy drawing still carries `either may donate`.
+
+## Stage 3: Adapter
+
+### 3.1 Atomic re-run
+
+`draw` builds the new output under temporary names before it touches the old output:
+
+1. Check the name as `validate_name` does now.
+2. Draw every distance object and the centroid object under a temporary name `_hp_<8 hex digits>_<suffix>`, where `<suffix>` is the final name without its `<name>_` prefix. The hex digits are random per run; a temporary name that already exists is drawn again.
+3. If any PyMOL call in step 2 raises, delete exactly the temporary objects this run created and re-raise. The old output, its group and its backbone overrides are untouched, and a retry with the same name works.
+4. On success: restore the previous run's backbone overrides for this name (3.2), release foreign members of the group, delete the owned old objects and the group, rename each temporary object to its final name with `cmd.set_name`, group them, disable the Poor objects, then apply and record the new backbone overrides.
+
+Assumption: a distance object keeps its geometry after the pseudoatom object it was measured to is renamed with `cmd.set_name`, validate via a live test that draws a `pi_pi` row (a centroid endpoint), renames, and checks the distance object's coordinates before Task 3.1's code lands.
+
+Tests (unit, stub `cmd`): a failure injected into `distance`, into `pseudoatom` and into `group` each leaves the old group and its members unchanged and no `_hp_` object behind, and a following run succeeds. Live: a re-run on 1HSG with different classes ends with exactly the new objects.
+
+### 3.2 Recording and restoring backbone overrides
+
+Every atom whose `cartoon_side_chain_helper` the command sets is recorded in one registry shared by all output names. Each entry maps an atom (object name, atom index) to its prior value and the set of output names that use it. The prior value is the atom's own setting before the first run that touched it, or "unset" when it had none.
+
+- Applying a name's overrides: for each atom, record the prior value when the atom has no entry yet, add the name to its entry, and set the value to 0.
+- Restoring a name's overrides: remove the name from every entry; an entry whose name set becomes empty gets its prior value back (`cmd.unset` on the atom for "unset", `cmd.set` otherwise) and is dropped. An atom that no longer exists is skipped.
+- The registry lives in the PyMOL process, kept in `sys.modules` under the key `pymol_interactions_state`, so re-running the script file reuses it. It also records which output names have run in this process.
+
+Assumption: PyMOL can report whether an atom has its own value for `cartoon_side_chain_helper`, validate via a probe in a headless PyMOL (set the value on one atom, then read it per atom through `iterate` with `s.` or `cmd.get_setting_tuple`/`cmd.get` with an atom selection, and compare with an atom that was never set) before the task that writes 3.2. If no API can tell, every prior value is recorded as "unset", which is exact for the usual atom that never had its own value.
+
+Tests (unit): two names sharing one atom: restoring the first leaves the atom at 0, restoring the second restores its prior value; an atom with its own prior value 1 gets 1 back, an atom with none is unset. Live (1HSG): after a run, the B/Gly27 N path atoms read 0; after `interactions_clear` they read the global value again.
+
+### 3.3 The `interactions_clear` command
+
+`interactions_clear(name="interactions", quiet=0)` is registered with `cmd.extend("interactions_clear", interactions_clear)` next to `interactions`.
+
+1. Check `name` against the same pattern as `interactions`; an existing object called `name` that is not a group raises `CmdException` and nothing is deleted.
+2. Restore the name's backbone overrides (3.2).
+3. Release foreign members of the group to the top level, as a re-run does.
+4. Delete the objects the command owns (members of the group with a reserved name and the type `draw` gives them), then the group. Objects with reserved names outside the group are never deleted. No wildcard reaches `cmd.delete`.
+5. Unless `quiet`, print one line: `interactions_clear: restored <k> backbone atoms; deleted <m> objects and group <name>`, or `interactions_clear: nothing to clear for <name>` when there was no group and no record. When the group exists but this process has no record of the name having run (PyMOL restarted or a session was loaded), the line ends with `; no record of backbone changes for <name>, so they were left as they are`.
+
+Tests (unit): clear deletes owned members and the group, releases a foreign member, leaves an `interactions_old` object outside the group, restores recorded atoms, and prints the lines above in each case. Live: covered in 3.2.
+
+### 3.4 Tables longer than the output limit
+
+The command reads `PYMOL_HP_MAX_OUTPUT_CHARS` from the environment (default 8000; a value that is not a positive integer counts as 8000), the variable the plugin's `do` uses in the same PyMOL process. The budget for the table is that value minus 1,000 characters, floored at 0, which leaves room for the echoed command and warnings.
+
+- When the formatted table is longer than the budget, the command writes the full table to a file and prints, in place of the table: `Table: <n> rows, <c> characters, more than this output allows; full table written to <absolute path>`, then the per-class count lines, the clash radii note when present, `Backbone overrides: <k> atoms (listed in the file)`, and the hydrogens footer.
+- The file is `out` when given, otherwise `<tempfile.gettempdir()>/pymol-interactions-<name>-<YYYYmmdd-HHMMSS>.txt`, with `-2`, `-3`, ... appended to the stem when the name exists. It holds the table exactly as it would print, UTF-8.
+- A new parameter `out` (default empty) always writes the file, whether or not the table fits. A relative path resolves against PyMOL's working directory and is printed absolute.
+- `quiet=1` prints nothing and still writes `out` when given.
+- When the file cannot be written, the command prints `could not write <path>: <reason>` and then the full table.
+
+Tests (unit): with the variable set to 2000 and a table of 3000 characters, the summary prints and the file holds every row; with the default and a short table, the table prints and no file is written; `out` writes the file for a short table; `quiet=1` with `out` prints nothing and writes the file; an unwritable `out` prints the warning and the full table. Live: a chain A against chain B run on 1HSG with `classes=all` and the variable set low inside PyMOL spills, and the file's row count equals the rows the command returns.
+
+### 3.5 Skill text
+
+SKILL.md:
+
+- Removal is `interactions_clear` (`interactions_clear name=<name>` when a name was set) in the workflow and the quick reference. It says what the command restores.
+- A step after "Read the table": when the output says the table was written to a file, Read that file and report from it.
+- `out` joins the parameter list.
+- One sentence: clashes are not reported for pairs that already form an H-bond, salt bridge, halogen bond, metal contact, chalcogen bond, aromatic C–H···O/N, C–F···C=O or n→π* contact.
+
+criteria.md: the rules of 2.1 to 2.6 where it states the rules they change.
+
+The live tests clean up with `interactions_clear` in place of `cmd.delete("interactions*")`.
+
+## Stage 4: Tidying and test gaps
+
+### 4.1 Code tidying
+
+- Merge `_badness` and `_hax_badness` into one helper; share the best-over-O loop of `cf_carbonyl` and `n_pi_star`.
+- Move `_METAL_UNGRADED_MAX` (3.0 Å) and `_N_PI_SHORT` (2.6 Å) into `CRITERIA`, keeping their values.
+- `worst()` raises `ValueError` naming the grade when it meets a grade outside good, medium and poor, in place of the bare `tuple.index` error.
+- Remove `CH_CLASSES`, which nothing outside a test uses, and that test's use of it.
+- `_override_selection` builds its selection from `path` and loses the unreachable CA branch.
+- The code at the old `s._by_key.get(key)` call uses a public `Structure` accessor.
+- `_residue_has_bond_orders` uses an explicit not-built sentinel instead of an empty cache.
+- Rename `_ring_n_overrides` and `Structure.ring_n_overrides` to `_ring_h_overrides` and `ring_h_overrides`, since they hold ring-carbon counts too.
+- `_reserved_names` and the re-run delete list name only objects `draw` can create.
+- `validate_name` rejects `all`, `none`, `sele`, `enabled`, `visible`, `center` and `origin` (case-insensitive) with `CmdException`.
+- `Interaction` gains an optional `donor: AtomKey | None = None`, set on `hbond` rows; `_hbond_donors` reads it instead of falling back to both ends for a rotatable row without a merge note.
+- Membership queries: Assumption: PyMOL can list a group's members without serialising every object in the session, validate via a probe in a headless PyMOL (`cmd.get_names` with a selection argument, `cmd.get_object_list`, or the group's `get_session` entry alone) before the task that changes `_release_foreign_members`. If one works, `_release_foreign_members` uses it; if none does, it serialises only objects that are not molecules plus molecules whose names are reserved, and the item is closed.
+- Live test helpers read group membership through one helper that documents the `get_session` tuple layout it relies on; `test_all_classes_registered` imports the script by path instead of reaching it through `cmd.keyword`; `tests/data/interactions/water_bridge.pdb` moves the ligand C that sits 2.19 Å from the water O to at least 3.3 Å, with the test's expected rows unchanged.
+
+### 4.2 Test gaps
+
+Each becomes a test that fails if the named path is mutated:
+
+- H-bond band edges through `detect_hbond`; the salt-bridge Poor detector case at min 4.4 / centroid 5.0.
+- Detector band-edge tests that tell an inclusive lower bound from an exclusive one (an exact edge value, not 1e-13 above it).
+- A side-0 θ1 carbon for halogen bonds; a non-ring N asserted not sp2; the `ring5` label.
+- `ch_pi` in heavy mode with placed H on a non-methyl C; a CH2 best-H case; `aromatic_hbond` in heavy mode with placed H.
+- Water bridges and clashes: the salt-bridge clash exclusion; the heavy drawn end of a placed-H leg; the θ gate on a virtual-H leg, including under `hydrogens=heavy`; the side-2 untrusted-H filter in clash; the `aromatic_hbond` donor-H expansion; the `_hbond_donors` virtual and `either may donate` branches; `_h_for_theta` at exactly 100°.
+- `test_perception_context_amide_n` gets an amide half that fails when side handling breaks; `test_3eqc_ligand_site_has_no_metal_row` also asserts the Mg lies within 6 Å of the site; the unit-test `StubCmd` rejects attributes PyMOL's `cmd` does not have (an allowlist of the methods the script calls); the swap test builds sided atoms through `read_structure`.
+
+## Decisions
+
+1. **Large tables spill to a file automatically.** When the table would not fit in the `do` output budget, the command writes it to a file and prints a summary with the path; `out=` writes the file on demand. Rejected: an `out=` parameter alone (an agent that forgets loses rows silently); a paged reprint command (more calls, rows kept in memory per name). The cost is that the script reads the plugin's environment variable.
+2. **`interactions_clear` and re-runs restore the backbone overrides.** A shared registry counts which output names use each atom, and an atom gets its prior value back when no name uses it. Rejected: restoring on re-run only (removal stays incomplete); documenting the leftover changes (they accumulate). The record lives in the PyMOL process and is lost on restart or session load, and the clear command says so.
+3. **Re-runs draw under temporary names and swap on success.** Rejected: catching a failure after deleting the old output (the old output is already gone).
+4. **An O on an N with bond-order sum at least 4 counts no hydrogens.** Rejected: clamping the group charge (still left one O–H on a nitro with +1 only); a nitro-only pattern (misses nitrate and N-oxides).
+5. **Only the central–terminal bond triggers a group by order 4.**
+6. **Residues without bond orders keep the floor of the group count.** Rejected: the per-atom fallback there (over-counts carboxylates and amidinium).
+7. **Anionic O of any centre uses the anionic metal target.** Rejected: keeping C, P and S only (N-oxide and phenolate fell to the water target).
+8. **Chalcogen donors need a pyridine-type N in the ring.** Rejected: the literal "contains N" (admits pyrrole-type N, which donates electron density).
+9. **A terminal C within 1.25 Å of its C neighbour is sp in residues without bond orders.** Vinyl CH2 is out of scope.
+10. **The ring-carbon rule is per residue**, by spec correction.
+11. **Ring and group labels carry a shared alternate location.**
+12. **Rows drawn from the donor heavy atom merge one per pair, placed rows included.**
+13. **The registry race is fixed in the test.** The plugin's at-fork handler is correct; only the test probed too early.
+14. **The interactions spec gets a dated correction for every rule this spec changes.**
+
+## Out of scope
+
+- Vinyl and other sp2 terminal carbons in residues without bond orders.
+- Persisting the backbone override record in `.pse` files.
+- Any change to the plugin's output budget or `do`.
