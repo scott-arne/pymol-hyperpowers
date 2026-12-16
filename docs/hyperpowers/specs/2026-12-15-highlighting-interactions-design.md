@@ -180,7 +180,7 @@ After the table come:
 9. Apply the backbone helper overrides for every drawn endpoint that is a backbone atom of a protein residue. The atoms set are the endpoint and its path to CA: N → N, CA and the hydrogen on N; O → O, C and CA; C → C and CA; CA → CA. A hydrogen endpoint on a backbone N takes the N path.
 10. Print the table and return the rows.
 
-The external atoms are waters and metals outside both selections, read as side-3 atoms: `((solvent and elem O) within 4.1 of (sel1)) and ((solvent and elem O) within 4.1 of (sel2))` for `water_bridge`, and `metals within 3.5 of (sel1 or sel2)` for `metal`. A binding-site selection built from `polymer.protein` leaves out the waters and the metal ions, which are the atoms these two classes need. The adapter registers the command with `cmd.extend("interactions", interactions)` when it runs inside PyMOL.
+The external atoms are waters and metals outside both selections, read as side-3 atoms: `((solvent and elem O) within 4.1 of (sel1)) and ((solvent and elem O) within 4.1 of (sel2))` for `water_bridge`, and `(metals within 3.5 of (sel1)) and (metals within 3.5 of (sel2))` for `metal`, so an external metal counts only when both selections coordinate it. Correction (2026-12-16): the selection first read `metals within 3.5 of (sel1 or sel2)`, which reported a Mg held only by protein side chains (3EQC, Asn195 and Asp208) as a ligand–site contact, against the Metal coordination rule's "a Zn held by the protein and bound by the ligand". A binding-site selection built from `polymer.protein` leaves out the waters and the metal ions, which are the atoms these two classes need. The adapter registers the command with `cmd.extend("interactions", interactions)` when it runs inside PyMOL.
 
 ## Classes and criteria
 
