@@ -50,7 +50,7 @@
 
 ### Task 1: Synchronise the fork test
 
-**Risk tier:** low — test-only change; the plugin is not touched
+**Risk tier:** high — changes synchronisation around a forked process and a record lock (test-only; the plugin is not touched)
 
 **Depends on:** none
 
@@ -148,6 +148,7 @@
 **Mirror:** `tests/unit/test_interactions_water_clash.py:341-360` (alternate-location labels), `tests/unit/test_interactions_polar.py:274` (heavy ends).
 
 - [ ] **Step 1: Write the failing tests:**
+  - `test_pi_pi_rows_for_two_ring_conformers`: a Phe with ring conformers A and B, each stacked over a side-2 ring, gives two `pi_pi` rows whose side-1 labels are `.../ring6 (alt A)` and `.../ring6 (alt B)`.
   - `test_ring_label_carries_shared_alternate_location`: a Phe ring whose atoms all carry alt `A` labels `.../ring6 (alt A)`; mixed `A`/`B` gives no suffix; no altlocs gives no suffix.
   - `test_charged_group_label_carries_shared_alternate_location`: an Asp carboxylate with alt `B` on both O and the C.
   - `test_heavy_drawing_merges_two_placed_h_of_one_nh2`: with `heavy=True`, an NH2 whose two placed H both pass to one acceptor gives exactly one `hbond` row whose note lacks `either may donate`; with `heavy=False` it gives two rows.
@@ -179,7 +180,7 @@
   - `atom_setting(cmd: Any, setting: str, obj: str, index: int) -> int | None`: the atom's own value of `setting`, or `None` when the atom has none and inherits it.
   - `group_members(cmd: Any, group: str) -> list[str]`: the direct members of `group`, without serialising objects that are not members.
 
-Validates the spec's three assumptions. Assumption: `cmd.set_name` on a pseudoatom object keeps the geometry of distance objects measured to it, validate via `test_distance_keeps_geometry_after_pseudoatom_rename`, before Task 6. Assumption: an atom's own `cartoon_side_chain_helper` is readable, validate via `test_atom_setting_tells_own_from_inherited`, before Task 7. Assumption: group membership is listable without serialising every object, validate via `test_group_members_lists_direct_members`, before Task 10. A failing probe is reported BLOCKED to the user with what was tried; no fallback is written.
+Validates the spec's three assumptions. Assumption: `cmd.set_name` on a pseudoatom object keeps the geometry of distance objects measured to it, validate via `test_distance_keeps_geometry_after_pseudoatom_rename`, before Task 6. Assumption: an atom's own `cartoon_side_chain_helper` is readable, validate via `test_atom_setting_tells_own_from_inherited`, before Task 7. Assumption: group membership is listable without serialising every object, validate via `test_group_members_lists_direct_members`, before Task 11. A failing rename or atom-setting probe is reported BLOCKED to the user with what was tried; no fallback is written. A failing membership probe does not block: `group_members` is not added, Task 11 leaves `_release_foreign_members` as it is, and Task 14 keeps that BACKLOG item with the probe results (spec 4.1 as corrected on 2026-12-16).
 
 **Mirror:** `tests/live/test_live_interactions.py:30-110` (`probe`, `emit`).
 
@@ -197,7 +198,7 @@ Validates the spec's three assumptions. Assumption: `cmd.set_name` on a pseudoat
 
 **Risk tier:** standard — rewrites how the command replaces its output
 
-**Depends on:** Task 5
+**Depends on:** Task 5 (its rename probe must pass)
 
 **Files:**
 - Modify: `skills/highlighting-interactions/scripts/pymol_interactions.py` (`draw` ~2701-2760, `interactions` ~2920)
@@ -205,8 +206,8 @@ Validates the spec's three assumptions. Assumption: `cmd.set_name` on a pseudoat
 - Test: `tests/unit/test_interactions_adapter.py`
 
 **Interfaces:**
-- Consumes: `validate_name(cmd, name) -> list[str]`, `group_members` from Task 5.
-- Produces: `draw(cmd, name, rows, s) -> dict[int, str | None]` keeps its signature and return value; new `_fresh_prefix(cmd: Any) -> str` returning `_hp_<8 hex>_` with no existing object name starting with it; `draw` takes an optional `publish: Callable[[], None] | None = None` hook it calls as commit step 4 (Task 7 passes the override restore-and-apply).
+- Consumes: `validate_name(cmd, name) -> list[str]`, `_release_foreign_members(cmd, name, owned)` as it stands.
+- Produces: `draw(cmd, name, rows, s, publish: Callable[[], None] | None = None) -> dict[int, str | None]` (existing four-argument calls keep working; `publish` runs as commit step 4, and Task 7 passes the override restore-and-apply); new `_fresh_prefix(cmd: Any) -> str` returning `_hp_<8 hex>_` with no existing object name starting with it.
 
 **Mirror:** `tests/unit/test_interactions_adapter.py:393-520` (draw tests on `StubCmd`).
 
@@ -247,7 +248,8 @@ Validates the spec's three assumptions. Assumption: `cmd.set_name` on a pseudoat
 - [ ] **Step 1: Write the failing unit tests:**
   - `test_shared_atom_restored_by_last_name`: names `a` and `b` share one atom with prior `None`; after `restore_overrides(a)` the atom has no `unset` call and stays 0; after `restore_overrides(b)` one `unset` on that atom.
   - `test_prior_value_comes_back`: prior 1 gives `set(..., 1, atom)` on restore.
-  - `test_failed_call_leaves_entry_unchanged` parametrized over a raising `set` on the first and a later atom while applying, and a raising `set`/`unset` while restoring a last-name atom with prior `None` and prior 1: the failing atom's entry equals its state before the call, earlier atoms keep their committed changes, the error propagates.
+  - `test_failed_apply_leaves_entry_unchanged` parametrized over a raising `set` on the first and on the second of two new atoms: the failing atom has no entry, an atom processed before it has its committed entry, the error propagates.
+  - `test_failed_restore_after_shared_entry` parametrized over the failing last-name atom's prior `None` (raising `unset`) and prior 1 (raising `set`): name `a` holds atom X shared with `b` (processed first) and atom Y alone (processed second); after the error, X's entry has names `{b}` (committed), Y's entry still has names `{a}` and its prior, and the error propagates.
   - `test_clear_deletes_owned_and_releases_foreign`: group `interactions` with `interactions_hbond` and a user object `mine`; outside the group `interactions_old` and a user `interactions_hbond`-named object are absent from the group's ownership. After `interactions_clear()`: owned members and the group are deleted, `mine` is at the top level, `interactions_old` exists. Separately, a user molecule named `interactions_hbond` outside any group survives.
   - `test_clear_messages`: exact lines `interactions_clear: restored 3 backbone atoms; deleted 2 objects and group interactions`; `interactions_clear: nothing to clear for interactions`; with a group but `interactions` not in `ran`, the first line ending `; no record of backbone changes for interactions, so they were left as they are`; with a record but no group, `interactions_clear: restored 3 backbone atoms; no group interactions`.
   - `test_clear_refuses_a_non_group_name`: an existing molecule named `interactions` raises `CmdException` and nothing is deleted.
@@ -260,7 +262,7 @@ Validates the spec's three assumptions. Assumption: `cmd.set_name` on a pseudoat
 
 ### Task 8: Tables that spill to a file, and the `out` parameter
 
-**Risk tier:** standard — changes the command's printed output and signature
+**Risk tier:** high — writes files that hold the complete table when the printed output is cut, and changes the command's signature
 
 **Depends on:** Task 7
 
@@ -317,41 +319,60 @@ Validates the spec's three assumptions. Assumption: `cmd.set_name` on a pseudoat
 
 ## Stage 4: Tidying and test gaps
 
-### Task 10: Code tidying
+### Task 10: Core tidying
 
-**Risk tier:** standard — refactors across the script with behaviour held fixed
+**Risk tier:** standard — refactors detector helpers with behaviour held fixed
 
 **Depends on:** Task 9
 
 **Files:**
 - Modify: `skills/highlighting-interactions/scripts/pymol_interactions.py`
-- Modify: `tests/live/test_live_interactions.py`, `tests/data/interactions/water_bridge.pdb`
-- Test: `tests/unit/test_interactions_core.py`, `tests/unit/test_interactions_adapter.py`, `tests/unit/test_interactions_weak.py`
+- Test: `tests/unit/test_interactions_core.py`, `tests/unit/test_interactions_weak.py`, `tests/unit/test_interactions_metal.py`
 
 **Interfaces:**
-- Consumes: `group_members` (Task 5).
-- Produces: `_ring_h_overrides` and `Structure.ring_h_overrides` (renamed from `_ring_n_overrides`/`ring_n_overrides`); `CRITERIA["metal"]["ungraded_max"] == 3.0` and `CRITERIA["n_pi_star"]["short"] == 2.6` (keys named so; the old constants are removed).
+- Produces: `THRESHOLDS: dict[str, float] = {"metal_ungraded_max": 3.0, "n_pi_short": 2.6}` beside `CRITERIA` (replacing `_METAL_UNGRADED_MAX` and `_N_PI_SHORT`; `CRITERIA` keeps its `dict[str, dict[str, Bands]]` type); `_ring_h_overrides` and `Structure.ring_h_overrides` (renamed from `_ring_n_overrides` and `ring_n_overrides`).
 
 - [ ] **Step 1: Write the failing tests:**
   - `test_worst_names_an_unknown_grade`: `worst(["good", "bad"])` raises `ValueError` whose message contains `'bad'`.
-  - `test_validate_name_rejects_reserved_words` parametrized over `all`, `NONE`, `sele`, `enabled`, `visible`, `center`, `origin`: `CmdException`.
-  - `test_reserved_names_match_what_draw_creates`: `_reserved_names("x")` equals the set of names `draw` can create (every class object and Poor object, `x_clash_bad`, `x_clash_ugly`, `x_centroids`) and has no `x_clash` or `x_clash_poor`.
-  - `test_override_selection_follows_path`: for N, O, C and CA anchors the selection names exactly the atoms of spec Adapter step 9's path.
-  - `test_release_foreign_members_uses_group_members`: no `get_session` query names a non-member molecule.
-  - `test_criteria_hold_moved_constants`: the two `CRITERIA` values above.
+  - `test_thresholds_hold_moved_constants`: `THRESHOLDS == {"metal_ungraded_max": 3.0, "n_pi_short": 2.6}`, and every value of every `CRITERIA` section is a tuple of bands (iterating them as `_METAL_SEARCH_RADIUS` does raises nothing).
+  - `test_ring_h_overrides_renamed`: `Structure.ring_h_overrides` exists and `ring_n_overrides` does not.
 - [ ] **Step 2: Run** them; expected fail.
-- [ ] **Step 3: Implement** every item in spec 4.1 not already done by Tasks 2 and 4: merge `_badness`/`_hax_badness`; share the best-over-O loop of `cf_carbonyl` and `n_pi_star`; move the two constants; `worst()` message; remove `CH_CLASSES` and its test use; `_override_selection` from `path`; public accessor in place of `s._by_key.get`; explicit not-built sentinel in `_residue_has_bond_orders`; the rename; `_reserved_names`; reserved words; `_release_foreign_members` through `group_members`; one documented live-test helper for group membership; `test_all_classes_registered` loading the script by path; move the ligand C in `water_bridge.pdb` that sits 2.19 Å from the water O to at least 3.3 Å.
-- [ ] **Step 4: Run** `uv run pytest tests/unit -q -k interactions` and `uv run pytest -m live -q -k interactions`; expected all pass, with the water-bridge test's expected rows unchanged.
-- [ ] **Step 5: Commit**: "Tidy the classifier: shared helpers, constants in CRITERIA, reserved names, group membership and fixture geometry".
+- [ ] **Step 3: Implement:** merge `_badness` and `_hax_badness` into one helper; share the best-over-O loop of `cf_carbonyl` and `n_pi_star`; `THRESHOLDS`; the `worst()` message; remove `CH_CLASSES` and its test use; a public `Structure` accessor in place of `s._by_key.get`; an explicit not-built sentinel in `_residue_has_bond_orders`; the rename.
+- [ ] **Step 4: Run** `uv run pytest tests/unit -q -k interactions`; expected all pass.
+- [ ] **Step 5: Commit**: "Tidy the detector helpers and move scalar thresholds out of CRITERIA".
 
-### Task 11: Test gaps
+### Task 11: Adapter tidying, live-test helpers and fixture geometry
 
-**Risk tier:** low — test-only changes
+**Risk tier:** standard — changes name validation and group handling in the adapter
 
 **Depends on:** Task 10
 
 **Files:**
-- Modify: `tests/unit/test_interactions_adapter.py` (`StubCmd` allowlist), `tests/unit/test_interactions_polar.py`, `tests/unit/test_interactions_core.py`, `tests/unit/test_interactions_weak.py`, `tests/unit/test_interactions_water_clash.py`, `tests/unit/test_interactions_perception.py`, `tests/live/test_live_interactions.py`
+- Modify: `skills/highlighting-interactions/scripts/pymol_interactions.py` (adapter section)
+- Modify: `tests/live/test_live_interactions.py`, `tests/data/interactions/water_bridge.pdb`
+- Test: `tests/unit/test_interactions_adapter.py`
+
+**Interfaces:**
+- Consumes: `group_members(cmd, group) -> list[str]` from Task 5, when its probe passed.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `test_validate_name_rejects_reserved_words` parametrized over `all`, `NONE`, `sele`, `enabled`, `visible`, `center`, `origin`: `CmdException`.
+  - `test_reserved_names_match_what_draw_creates`: `_reserved_names("x")` equals the set of names `draw` can create (every class object and Poor object, `x_clash_bad`, `x_clash_ugly`, `x_centroids`) and has no `x_clash` or `x_clash_poor`.
+  - `test_override_selection_follows_path`: for N, O, C and CA anchors the selection names exactly the atoms of the interactions spec's Adapter step 9 path.
+  - `test_release_foreign_members_uses_group_members` (only when `group_members` exists): no `get_session` query names a non-member molecule.
+- [ ] **Step 2: Run** them; expected fail.
+- [ ] **Step 3: Implement:** `_override_selection` builds from `path` without the unreachable CA branch; `_reserved_names` and the re-run delete list name only objects `draw` creates; the reserved words; `_release_foreign_members` through `group_members` when it exists; one documented live-test helper for group membership; `test_all_classes_registered` loads the script by path; the ligand C in `water_bridge.pdb` that sits 2.19 Å from the water O moves to at least 3.3 Å.
+- [ ] **Step 4: Run** `uv run pytest tests/unit -q -k interactions` and `uv run pytest -m live -q -k interactions`; expected all pass, with the water-bridge test's expected rows unchanged.
+- [ ] **Step 5: Commit**: "Tidy name validation, reserved names and group handling, and fix the water-bridge fixture".
+
+### Task 12: Detector test gaps
+
+**Risk tier:** low — test-only changes
+
+**Depends on:** Task 11
+
+**Files:**
+- Modify: `tests/unit/test_interactions_polar.py`, `tests/unit/test_interactions_core.py`, `tests/unit/test_interactions_weak.py`, `tests/unit/test_interactions_water_clash.py`
 
 Each test below must fail when its path is mutated; for each, the task report names the mutation tried and shows the failure.
 
@@ -359,16 +380,31 @@ Each test below must fail when its path is mutated; for each, the task report na
 - [ ] **Step 2: Inclusive bounds.** Replace the 1e-13 nudges in the detector band-edge tests with exact edge values asserting the grade of the band that includes its lower bound.
 - [ ] **Step 3: Perception.** `test_halogen_theta1_side_zero_carbon` (θ1 uses a side-0 C); `test_non_ring_n_is_not_sp2`; `test_ring5_label`.
 - [ ] **Step 4: Weak classes.** `test_ch_pi_heavy_mode_placed_h_non_methyl`; `test_ch_pi_ch2_best_h`; `test_aromatic_hbond_heavy_mode_placed_h`.
-- [ ] **Step 5: Water bridges and clashes.** `test_clash_excludes_salt_bridge_pair`; `test_bridge_heavy_end_of_placed_h_leg`; `test_bridge_theta_gate_on_virtual_h_leg` (also under `hydrogens=heavy`); `test_clash_filters_untrusted_side2_h`; `test_clash_aromatic_hbond_donor_h_expansion`; `test_hbond_donors_virtual_and_either_branches`; `test_h_for_theta_at_exactly_100` (assert the H position gives θ = 100° within 1e-9 and the leg passes).
-- [ ] **Step 6: Test quality.** `test_perception_context_amide_n` gains an amide half that fails when side handling breaks; `test_3eqc_ligand_site_has_no_metal_row` asserts the Mg lies within 6 Å of the site; `StubCmd` raises `AttributeError` for any attribute outside an allowlist of the `cmd` methods the script calls; the swap test builds sided atoms through `read_structure`.
-- [ ] **Step 7: Run** `uv run pytest tests/unit -q` and `uv run pytest -m live -q -k interactions`; expected all pass.
-- [ ] **Step 8: Commit**: "Close the classifier test gaps".
+- [ ] **Step 5: Water bridges and clashes.** `test_clash_excludes_salt_bridge_pair`; `test_bridge_heavy_end_of_placed_h_leg`; `test_bridge_theta_gate_on_virtual_h_leg` (also under `hydrogens=heavy`); `test_clash_filters_untrusted_side2_h`; `test_clash_aromatic_hbond_donor_h_expansion`; `test_hbond_donors_virtual_and_either_branches`; `test_h_for_theta_at_exactly_100` (the H position gives θ = 100° within 1e-9 and the leg passes).
+- [ ] **Step 6: Run** `uv run pytest tests/unit -q -k interactions`; expected all pass.
+- [ ] **Step 7: Commit**: "Close the detector test gaps".
 
-### Task 12: Verification and backlog cleanup
+### Task 13: Test-quality gaps
+
+**Risk tier:** low — test-only changes
+
+**Depends on:** Task 12
+
+**Files:**
+- Modify: `tests/unit/test_interactions_adapter.py` (`StubCmd`), `tests/unit/test_interactions_perception.py`, `tests/unit/test_interactions_polar.py`, `tests/live/test_live_interactions.py`
+
+- [ ] **Step 1:** `test_perception_context_amide_n` gains an amide half that fails when side handling breaks (report the mutation).
+- [ ] **Step 2:** `test_3eqc_ligand_site_has_no_metal_row` also asserts the Mg lies within 6 Å of the site.
+- [ ] **Step 3:** `StubCmd` raises `AttributeError` for any attribute outside an allowlist of the `cmd` methods the script calls; `test_stub_cmd_rejects_unknown_methods` asserts `StubCmd().not_a_cmd_method` raises.
+- [ ] **Step 4:** the swap test builds sided atoms through `read_structure`.
+- [ ] **Step 5: Run** `uv run pytest tests/unit -q` and `uv run pytest -m live -q -k interactions`; expected all pass.
+- [ ] **Step 6: Commit**: "Close the test-quality gaps".
+
+### Task 14: Verification and backlog cleanup
 
 **Risk tier:** low — verification and a documentation edit
 
-**Depends on:** Task 11
+**Depends on:** Task 13
 
 **Files:**
 - Modify: `BACKLOG.md`
@@ -376,5 +412,5 @@ Each test below must fail when its path is mutated; for each, the task report na
 - [ ] **Step 1: Run** `uv run ruff format --check skills tests`, `uv run ruff check skills tests`, `uv run mypy skills/highlighting-interactions/scripts/pymol_interactions.py`; expected clean.
 - [ ] **Step 2: Run** `uv run pytest tests/unit -q` and `uv run pytest -m live -q`; expected all pass, the registry test included.
 - [ ] **Step 3: Confirm** `git diff main --stat -- src/` is empty.
-- [ ] **Step 4: Edit BACKLOG.md:** remove each entry whose items are all done; an item not done stays with a line saying why.
+- [ ] **Step 4: Edit BACKLOG.md:** remove each entry whose items are all done; an item not done stays with a line saying why (the membership item with Task 5's probe results, if that probe failed).
 - [ ] **Step 5: Commit** `BACKLOG.md`: "Clear the finished backlog entries".

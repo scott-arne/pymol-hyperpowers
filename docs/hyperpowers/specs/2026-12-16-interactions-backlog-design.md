@@ -172,7 +172,7 @@ The live tests clean up with `interactions_clear` in place of `cmd.delete("inter
 
 - The charged-group minimum terminal count gets its own constant, `_MIN_GROUP_TERMINALS = 2`, in place of `_RING_DEGREE`; a test patches `_RING_DEGREE` to 3 and shows a two-terminal carboxylate still forms a group.
 - Merge `_badness` and `_hax_badness` into one helper; share the best-over-O loop of `cf_carbonyl` and `n_pi_star`.
-- Move `_METAL_UNGRADED_MAX` (3.0 Å) and `_N_PI_SHORT` (2.6 Å) into `CRITERIA`, keeping their values.
+- Move `_METAL_UNGRADED_MAX` (3.0 Å) and `_N_PI_SHORT` (2.6 Å) into `CRITERIA`, keeping their values. Correction (2026-12-16, plan gate): they move into a separate `THRESHOLDS: dict[str, float]` beside `CRITERIA`, because `CRITERIA` holds bands only and `_METAL_SEARCH_RADIUS` iterates a section's values as bands.
 - `worst()` raises `ValueError` naming the grade when it meets a grade outside good, medium and poor, in place of the bare `tuple.index` error.
 - Remove `CH_CLASSES`, which nothing outside a test uses, and that test's use of it.
 - `_override_selection` builds its selection from `path` and loses the unreachable CA branch.
@@ -182,7 +182,7 @@ The live tests clean up with `interactions_clear` in place of `cmd.delete("inter
 - `_reserved_names` and the re-run delete list name only objects `draw` can create.
 - `validate_name` rejects `all`, `none`, `sele`, `enabled`, `visible`, `center` and `origin` (case-insensitive) with `CmdException`.
 - `Interaction` gains an optional `donor: AtomKey | None = None`, set on `hbond` rows; `_hbond_donors` reads it instead of falling back to both ends for a rotatable row without a merge note.
-- Membership queries: Assumption: PyMOL can list a group's members without serialising every object in the session, validate via a probe in a headless PyMOL (`cmd.get_names` with a selection argument, `cmd.get_object_list`, or the group's `get_session` entry alone) before the task that changes `_release_foreign_members`. If one works, `_release_foreign_members` uses it; if none does, it serialises only objects that are not molecules plus molecules whose names are reserved, and the item is closed.
+- Membership queries: Assumption: PyMOL can list a group's members without serialising every object in the session, validate via a probe in a headless PyMOL (`cmd.get_names` with a selection argument, `cmd.get_object_list`, or the group's `get_session` entry alone) before the task that changes `_release_foreign_members`. If one works, `_release_foreign_members` uses it; if none does, it serialises only objects that are not molecules plus molecules whose names are reserved, and the item is closed. Correction (2026-12-16, plan gate): no fallback is written; if no API works, `_release_foreign_members` stays as it is and the item stays in `BACKLOG.md` with the probe results.
 - Live test helpers read group membership through one helper that documents the `get_session` tuple layout it relies on; `test_all_classes_registered` imports the script by path instead of reaching it through `cmd.keyword`; `tests/data/interactions/water_bridge.pdb` moves the ligand C that sits 2.19 Å from the water O to at least 3.3 Å, with the test's expected rows unchanged.
 
 ### 4.2 Test gaps
