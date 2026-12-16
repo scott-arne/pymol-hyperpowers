@@ -933,9 +933,19 @@ _METAL_DONORS = frozenset({"O", "N", "S"})
 _ANIONIC_CENTRALS = frozenset({"C", "P", "S"})
 
 
+def _covalent_heavy(s: Structure, a: Atom) -> list[Atom]:
+    """Return the heavy neighbours of ``a`` that are not metals.
+
+    Structures from PyMOL carry explicit metal-donor bonds (LINK and CONECT records), so a
+    coordinated donor has a metal among its neighbours. Donor typing must see only the
+    covalent skeleton, or a carboxylate O bonded to the metal reads as having two neighbours.
+    """
+    return [n for n in s.heavy_neighbors(a) if n.elem.upper() not in METALS]
+
+
 def _terminal_oxygens(s: Structure, central: Atom) -> list[Atom]:
-    """Return the O atoms bonded to ``central`` that have no other heavy neighbour."""
-    return [o for o in s.bonded(central) if o.elem.upper() == "O" and len(s.heavy_neighbors(o)) == 1]
+    """Return the O atoms bonded to ``central`` that have no other covalent heavy neighbour."""
+    return [o for o in s.bonded(central) if o.elem.upper() == "O" and len(_covalent_heavy(s, o)) == 1]
 
 
 def donor_type(s: Structure, a: Atom) -> tuple[str, str]:
@@ -953,7 +963,7 @@ def donor_type(s: Structure, a: Atom) -> tuple[str, str]:
         return ("HIS_N", "") if in_ring else ("HIS_N", "His N target used")
     if a.is_water:
         return "OH2", ""
-    heavy = s.heavy_neighbors(a)
+    heavy = _covalent_heavy(s, a)
     if len(heavy) == 1 and not s.hydrogens(a):
         central = heavy[0]
         if central.elem.upper() in _ANIONIC_CENTRALS:
@@ -962,7 +972,7 @@ def donor_type(s: Structure, a: Atom) -> tuple[str, str]:
             if a.formal_charge < 0 or any(o.formal_charge < 0 for o in terminals):
                 return "ASPGLU_O", ""
             # Asp and Glu usually carry no formal charge, so a C with two hydrogen-free O is a carboxylate.
-            oxygens = [o for o in s.heavy_neighbors(central) if o.elem.upper() == "O"]
+            oxygens = [o for o in _covalent_heavy(s, central) if o.elem.upper() == "O"]
             if (
                 central.elem.upper() == "C"
                 and len(oxygens) == len(terminals) == 2  # noqa: PLR2004
@@ -993,7 +1003,7 @@ def _is_bidentate(s: Structure, metal: Atom, donor: Atom, dtype: str) -> bool:
     """Return whether another carboxylate O of the donor's group also coordinates ``metal``."""
     if dtype != "ASPGLU_O":
         return False
-    for central in s.heavy_neighbors(donor):
+    for central in _covalent_heavy(s, donor):
         for other in _terminal_oxygens(s, central):
             if (
                 other.key != donor.key

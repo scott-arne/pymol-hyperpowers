@@ -330,6 +330,55 @@ def test_carboxylic_acid_hydroxyl_is_not_carboxylate():
     assert m.donor_type(s, atoms[0]) == ("CO", "")
 
 
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("carboxylate", ("ASPGLU_O", "")),
+        ("backbone", ("CO", "")),
+        ("carbonyl", ("CO", "")),
+        ("his", ("HIS_N", "")),
+        ("water", ("OH2", "")),
+    ],
+)
+def test_donor_type_with_explicit_metal_bond(kind, expected):
+    # PyMOL bonds the metal to its donors (LINK and CONECT), which must not change the donor's type.
+    m, s, _grid, atoms = _site("ZN", kind, 2.1)
+    bond(atoms, 0, 1)
+    assert m.donor_type(s, atoms[1]) == expected
+
+
+def test_metal_bonded_carboxylate_row_has_no_fallback_note():
+    m, s, grid, atoms = _site("ZN", "carboxylate", 1.99)
+    bond(atoms, 0, 1)
+    atoms[3].coord = (2.5, 2.2, 0.0)  # the second O does not coordinate
+    (row,) = m.detect_metal(s, grid)
+    assert row.measures["target"] == m.METAL_TARGETS["ZN"]["ASPGLU_O"]
+    assert row.note == ""
+
+
+def test_bidentate_note_with_explicit_metal_bonds():
+    m = load_script()
+    zn = atom(0, "ZN", (0.0, 0.0, 0.0), side=1, name="ZN", resn="ZN")
+    atoms = [zn, *_donor("carboxylate", 2.1, 2)]
+    atoms[3].coord = (2.1 * math.cos(math.radians(30)), 2.1 * math.sin(math.radians(30)), 0.0)
+    atoms[1].coord = (2.1 * math.cos(math.radians(30)), -2.1 * math.sin(math.radians(30)), 0.0)
+    bond(atoms, 0, 1)
+    bond(atoms, 0, 3)
+    rows = m.detect_metal(m.Structure(atoms), m.Grid(atoms))
+    assert len(rows) == 2
+    assert all("bidentate" in r.note for r in rows)
+    assert all("OH2 target used" not in r.note for r in rows)
+
+
+@pytest.mark.parametrize(("kind", "dtype"), [("backbone", "CO"), ("his", "HIS_N"), ("water", "OH2")])
+def test_metal_bonded_donor_rows_have_no_note(kind, dtype):
+    m, s, grid, atoms = _site("ZN", kind, 2.05)
+    bond(atoms, 0, 1)
+    (row,) = m.detect_metal(s, grid)
+    assert row.measures["target"] == m.METAL_TARGETS["ZN"][dtype]
+    assert row.note == ""
+
+
 # Each band's low end for the 8-metal column and for Na/K, with the target of a water O.
 # The lowest band has no finite low end, so a stand-in well inside it is used instead.
 EDGE_CASES = [
