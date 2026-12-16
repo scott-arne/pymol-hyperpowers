@@ -13,7 +13,8 @@ DEFAULTS = ("hbond", "salt_bridge", "halogen", "pi_pi", "cation_pi", "metal")
 class StubCmd:
     """Records every call, and answers the few queries the adapter makes from tables."""
 
-    def __init__(self, counts=None, model=None, index_sets=None, state=1):
+    def __init__(self, counts=None, model=None, index_sets=None, state=1, objects=None):
+        self.objects = objects or {}
         self.counts = counts or {}
         self.model = model
         self.index_sets = index_sets or {}
@@ -27,6 +28,12 @@ class StubCmd:
         if sel in self.counts:
             return self.counts[sel]
         return next((v for k, v in self.counts.items() if k.startswith("has:") and k[4:] in sel), 0)
+
+    def get_names(self, kind="objects"):
+        return list(self.objects)
+
+    def get_type(self, name):
+        return self.objects[name]
 
     def get_state(self):
         return self.state
@@ -349,8 +356,7 @@ def test_draw_groups_and_objects():
         5: None,
     }
     names = [c[0] for c in stub.calls]
-    assert ("delete", ("t_*",), {}) in stub.calls
-    assert ("delete", ("t",), {}) in stub.calls
+    assert not any("*" in str(c[1]) for c in stub.calls if c[0] == "delete")
     assert names.count("distance") == 5
     distances = [c for c in stub.calls if c[0] == "distance"]
     assert distances[0][1][1:] == ("(m and index 1)", "(m and index 2)")
@@ -384,7 +390,64 @@ def test_draw_without_rows_deletes_only():
     stub = StubCmd()
     assert m.draw(stub, "t", [], _structure()) == {}
     assert not any(c[0] in ("group", "distance") for c in stub.calls)
-    assert ("delete", ("t",), {}) in stub.calls
+    assert not any(c[0] == "delete" for c in stub.calls)
+
+
+def test_draw_deletes_only_this_commands_objects():
+    m = load_script()
+    stub = StubCmd(
+        objects={
+            "interactions": "object:group",
+            "interactions_hbond": "object:distance",
+            "interactions_hbond_poor": "object:distance",
+            "interactions_clash_ugly": "object:distance",
+            "interactions_centroids": "object:molecule",
+            "interactions_old": "object:molecule",
+            "interactions_mysurface": "object:surface",
+        }
+    )
+    m.draw(stub, "interactions", [], _structure())
+    deleted = [c[1][0] for c in stub.calls if c[0] == "delete"]
+    assert sorted(deleted) == sorted(
+        [
+            "interactions",
+            "interactions_hbond",
+            "interactions_hbond_poor",
+            "interactions_clash_ugly",
+            "interactions_centroids",
+        ]
+    )
+
+
+def test_draw_refuses_non_group_name():
+    m = load_script()
+    stub = StubCmd(objects={"interactions": "object:molecule"})
+    with pytest.raises(m.CmdException, match="not a group"):
+        m.draw(stub, "interactions", [], _structure())
+    assert not any(c[0] == "delete" for c in stub.calls)
+
+
+@pytest.mark.parametrize("name", ["*", "a b", "x_*", "1abc", "", "a|b", "a)"])
+def test_interactions_rejects_unsafe_name_before_mutation(monkeypatch, name):
+    m = load_script()
+    stub = StubCmd({"(lig)": 3, "(site)": 4, "has:elem H": 2}, model=SimpleNamespace(atom=[], bond=[]))
+    monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
+    with pytest.raises(m.CmdException, match="letters, digits and underscores"):
+        m.interactions("lig", "site", name=name, classes="all", quiet="1")
+    assert stub.calls == []
+
+
+def test_interactions_rejects_non_group_name_before_mutation(monkeypatch):
+    m = load_script()
+    stub = StubCmd(
+        {"(lig)": 3, "(site)": 4, "has:elem H": 2},
+        model=SimpleNamespace(atom=[], bond=[]),
+        objects={"interactions": "object:molecule"},
+    )
+    monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
+    with pytest.raises(m.CmdException, match="not a group"):
+        m.interactions("lig", "site", classes="all", quiet="1")
+    assert stub.calls == []
 
 
 def _backbone_structure():

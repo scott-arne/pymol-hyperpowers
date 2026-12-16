@@ -8,6 +8,7 @@ imports with no PyMOL present so that the classifier can be tested on its own.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Union
 
@@ -1175,6 +1176,24 @@ def validate(cmd: Any, sel1: str, sel2: str) -> None:  # noqa: ANN401  # PyMOL's
         raise CmdException("no polar hydrogens; add them as in the using-pymol skill")
 
 
+_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def validate_name(cmd: Any, name: str) -> None:  # noqa: ANN401  # PyMOL's cmd module has no stubs
+    """Check that ``name`` is a safe object identifier and does not clash with a non-group object.
+
+    The name is the root of everything a rerun deletes, so wildcards and selection operators
+    must never reach ``cmd.delete``.
+
+    :raises CmdException: When ``name`` is not letters, digits and underscores starting with a
+        non-digit, or when it names an existing object that is not a group.
+    """
+    if not isinstance(name, str) or _NAME_PATTERN.fullmatch(name) is None:
+        raise CmdException("name must be letters, digits and underscores, not starting with a digit")
+    if name in cmd.get_names("all") and cmd.get_type(name) != "object:group":
+        raise CmdException(f"name {name!r} is an existing object that is not a group")
+
+
 def _index_set(cmd: Any, sel: str) -> set[AtomKey]:  # noqa: ANN401
     return {(obj, int(idx)) for obj, idx in cmd.index(sel)}
 
@@ -1287,8 +1306,16 @@ def draw(cmd: Any, name: str, rows: Sequence[Interaction], s: Structure) -> dict
 
     :returns: The object name of each row by position, or ``None`` for a row that is not drawn.
     """
-    cmd.delete(f"{name}_*")
-    cmd.delete(name)
+    validate_name(cmd, name)
+    existing = set(cmd.get_names("all"))
+    # Exact names only: a wildcard would also remove unrelated objects such as ``<name>_old``.
+    made = [f"{name}_{cls}{suffix}" for cls in CLASS_ORDER for suffix in ("", "_poor")]
+    made += [f"{name}_clash_bad", f"{name}_clash_ugly", f"{name}_centroids"]
+    for stale in made:
+        if stale in existing:
+            cmd.delete(stale)
+    if name in existing:
+        cmd.delete(name)
     centroid_object = f"{name}_centroids"
     centroid_names: dict[tuple[str, Vec], str] = {}
 
@@ -1494,14 +1521,15 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
     :param quiet: 1 to suppress the printed table.
     :returns: One dict per interaction, with the keys ``class``, ``grade``, ``atoms1``,
         ``atoms2``, ``via``, ``measures``, ``note``, ``drawn`` and ``object``.
-    :raises CmdException: On a bad argument, an empty or overlapping selection, a model with
-        no polar hydrogens, or an unknown class.
+    :raises CmdException: On a bad argument or ``name``, an empty or overlapping selection, a
+        model with no polar hydrogens, or an unknown class.
     """
     from pymol import cmd
 
     use_heavy = parse_flag(heavy, "heavy")
     be_quiet = parse_flag(quiet, "quiet")
     chosen = parse_classes(classes)
+    validate_name(cmd, name)
     validate(cmd, sel1, sel2)
     added = ensure_ch_hydrogens(cmd, sel1, sel2) if CH_CLASSES & set(chosen) else False
     s = read_structure(cmd, sel1, sel2, chosen, cmd.get_state())
