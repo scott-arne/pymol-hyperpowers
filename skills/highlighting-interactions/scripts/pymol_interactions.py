@@ -848,6 +848,24 @@ CRITERIA: dict[str, dict[str, Bands]] = {
             ("poor", 129.0, 139.0),
         ),
     },
+    "chalcogen": {
+        "s_a": (("good", 0.0, 3.2), ("medium", 3.2, 3.32), ("poor", 3.32, 3.6)),
+        "csa": (("poor", 120.0, 135.0), ("medium", 135.0, 150.0), ("good", 150.0, 180.0)),
+    },
+    "amide_pi": {
+        "perp": (("good", 3.2, 3.7), ("medium", 3.7, 4.0), ("poor", 4.0, 4.5)),
+        "plane_angle": (("good", 0.0, 20.0), ("medium", 20.0, 30.0)),
+        "offset": (("good", 0.0, 1.5), ("medium", 1.5, 2.0), ("poor", 2.0, 3.0)),
+    },
+    "sulfur_pi": {
+        "s_cen": (("good", 3.5, 4.0), ("medium", 4.0, 5.0), ("poor", 5.0, 6.0)),
+        "angle": (("good", 0.0, 20.0), ("medium", 20.0, 40.0), ("poor", 40.0, 90.0)),
+    },
+    # The spec grades every anion-pi angle band "<=30", so the angle only gates the row.
+    "anion_pi": {
+        "d": (("good", 0.0, 4.0), ("medium", 4.0, 4.5), ("poor", 4.5, 5.0)),
+        "angle": (("good", 0.0, 30.0),),
+    },
     # Delta is the metal-donor distance minus the Harding target. Na and K have wider bands
     # because their targets are less well determined.
     "metal": {
@@ -1835,6 +1853,210 @@ def detect_n_pi_star(s: Structure, grid: Grid) -> list[Interaction]:
     return rows
 
 
+_CHALCOGEN_RADIUS = _outer_edge(CRITERIA["chalcogen"]["s_a"])
+_AMIDE_PI_RADIUS = math.hypot(_outer_edge(CRITERIA["amide_pi"]["perp"]), _outer_edge(CRITERIA["amide_pi"]["offset"]))
+_SULFUR_PI_RADIUS = _outer_edge(CRITERIA["sulfur_pi"]["s_cen"])
+_ANION_PI_RADIUS = _outer_edge(CRITERIA["anion_pi"]["d"])
+_NORMAL_MAX_ANGLE = 90.0
+_RING_F_MIN = 2
+
+
+def is_electron_poor(s: Structure, ring: Ring) -> bool:
+    """Return whether ``ring`` has a pyridine-type N or at least two F substituents.
+
+    A pyridine-type N is a ring N with two heavy neighbours, both in the ring, and a hydrogen count
+    of 0. The count is the one perception gives, so Kekule, aromatic-order and order-less rings agree.
+    """
+    members = {a.key for a in ring.atoms}
+    for a in ring.atoms:
+        if a.elem.upper() != "N" or hydrogen_count(s, a) != 0:
+            continue
+        heavy = s.heavy_neighbors(a)
+        if len(heavy) == _RING_DEGREE and all(n.key in members for n in heavy):
+            return True
+    fluorines = {n.key for a in ring.atoms for n in s.heavy_neighbors(a) if n.elem.upper() == "F"}
+    return len(fluorines) >= _RING_F_MIN
+
+
+def detect_chalcogen(s: Structure, grid: Grid) -> list[Interaction]:
+    """Return one row per ring S and O or N acceptor pair across sides 1 and 2.
+
+    The S must lie in an aromatic ring that also holds an N (thiazole, thiadiazole), the only S with
+    a sigma-hole worth grading. The C-S...A angle is the larger of the two made with the S's C neighbours.
+    """
+    bands = CRITERIA["chalcogen"]
+    azole_s = {
+        a.key
+        for ring in perception_rings(s)
+        if any(m.elem.upper() == "N" for m in ring.atoms)
+        for a in ring.atoms
+        if a.elem.upper() == "S"
+    }
+    rows: list[Interaction] = []
+    for donor in sorted((a for a in s.atoms if a.side in (1, 2) and a.key in azole_s), key=lambda a: a.key):
+        carbons = [n for n in s.heavy_neighbors(donor) if n.elem.upper() == "C"]
+        for acc in sorted(grid.near(donor.coord, _CHALCOGEN_RADIUS), key=lambda a: a.key):
+            if acc.side != 3 - donor.side or not is_hbond_acceptor(s, acc):
+                continue
+            s_a = dist(donor.coord, acc.coord)
+            csa = max((angle(c.coord, donor.coord, acc.coord) for c in carbons), default=0.0)
+            grade = worst([grade_value(bands["s_a"], s_a), grade_value(bands["csa"], csa)])
+            if grade is None:
+                continue
+            note = compose_note(perception_notes(s, [acc]))
+            rows.append(
+                _ordered_row(
+                    "chalcogen",
+                    grade,
+                    donor.side,
+                    ((donor.label(),), donor.key),
+                    ((acc.label(),), acc.key),
+                    {"s_a": s_a, "csa": csa},
+                    note,
+                )
+            )
+    return rows
+
+
+def _folded_angle(u: Vec, v: Vec) -> float:
+    """Return the angle between the lines along ``u`` and ``v``, in 0 to 90 degrees."""
+    a = vector_angle(u, v)
+    return min(a, 180.0 - a)
+
+
+def _amide_groups(s: Structure) -> list[tuple[Atom, Atom, Atom, Atom | None]]:
+    """Return ``(C, O, N, other)`` for every C(=O)-N on sides 1 and 2, with the C's other neighbour if any.
+
+    The group takes the side of its carbonyl C. The O and N are normally on that side too, but a
+    backbone amide at the edge of a selection has its N in the next residue, which only completes the plane.
+    """
+    groups: list[tuple[Atom, Atom, Atom, Atom | None]] = []
+    for c in sorted((a for a in s.atoms if a.side in (1, 2) and a.elem.upper() == "C"), key=lambda a: a.key):
+        heavy = s.heavy_neighbors(c)
+        for o in _carbonyl_oxygens(s, c):
+            for n in (a for a in heavy if a.elem.upper() == "N"):
+                other = next((a for a in heavy if a.key not in (o.key, n.key)), None)
+                groups.append((c, o, n, other))
+    return groups
+
+
+def detect_amide_pi(s: Structure, grid: Grid) -> list[Interaction]:  # noqa: ARG001  # amides and rings are few, so no grid
+    """Return one row per C(=O)-N amide and aromatic ring pair on opposite sides.
+
+    The amide is located at the centroid of its O, C and N; its plane holds those atoms and the
+    carbon's other neighbour. The drawn ends are the amide centroid and the ring centroid.
+    """
+    bands = CRITERIA["amide_pi"]
+    rows: list[Interaction] = []
+    for c, o, n, other in _amide_groups(s):
+        points = [o.coord, c.coord, n.coord]
+        center = centroid(points)
+        normal = newell_normal([*points, other.coord] if other is not None else points)
+        label = f"{c.chain}/{c.resn} {c.resi}/amide"
+        for ring in _cached_rings(s, 3 - c.side):
+            v = sub(center, ring.center)
+            if norm(v) >= _AMIDE_PI_RADIUS:
+                continue
+            perp = abs(dot(v, ring.normal))
+            offset = _plane_distance(ring, center)
+            plane = _folded_angle(normal, ring.normal)
+            grade = worst(
+                [
+                    grade_value(bands["perp"], perp),
+                    grade_value(bands["plane_angle"], plane),
+                    grade_value(bands["offset"], offset),
+                ]
+            )
+            if grade is None:
+                continue
+            rows.append(
+                _ordered_row(
+                    "amide_pi",
+                    grade,
+                    c.side,
+                    ((o.label(), c.label(), n.label()), Centroid(label, center)),
+                    ((ring.label(),), Centroid(ring.label(), ring.center)),
+                    {"perp": perp, "plane_angle": plane, "offset": offset},
+                    "",
+                )
+            )
+    return rows
+
+
+def detect_sulfur_pi(s: Structure, grid: Grid) -> list[Interaction]:  # noqa: ARG001  # S atoms and rings are few, so no grid
+    """Return one row per thiol or thiolate S and aromatic ring pair on opposite sides.
+
+    The S is any S with one heavy neighbour (Cys SG); a thioether S belongs to CH-pi. The angle is
+    the S position measured from the ring normal, up to 90 degrees.
+    """
+    bands = CRITERIA["sulfur_pi"]
+    rows: list[Interaction] = []
+    sulfurs = (a for a in s.atoms if a.side in (1, 2) and a.elem.upper() == "S" and len(s.heavy_neighbors(a)) == 1)
+    for donor in sorted(sulfurs, key=lambda a: a.key):
+        for ring in _cached_rings(s, 3 - donor.side):
+            v = sub(donor.coord, ring.center)
+            s_cen = norm(v)
+            if s_cen >= _SULFUR_PI_RADIUS:
+                continue
+            ring_angle = _folded_angle(ring.normal, v)
+            # Poor runs "up to 90" and the folded angle can equal it, which a half-open band would exclude.
+            grade = worst(
+                [
+                    grade_value(bands["s_cen"], s_cen),
+                    grade_value(bands["angle"], min(ring_angle, math.nextafter(_NORMAL_MAX_ANGLE, 0.0))),
+                ]
+            )
+            if grade is None:
+                continue
+            rows.append(
+                _ordered_row(
+                    "sulfur_pi",
+                    grade,
+                    donor.side,
+                    ((donor.label(),), donor.key),
+                    ((ring.label(),), Centroid(ring.label(), ring.center)),
+                    {"s_cen": s_cen, "angle": ring_angle},
+                    "",
+                )
+            )
+    return rows
+
+
+def detect_anion_pi(s: Structure, grid: Grid) -> list[Interaction]:  # noqa: ARG001  # groups and rings are few, so no grid
+    """Return one row per anionic group and electron-poor ring pair on opposite sides.
+
+    The group is located at its centroid. The drawn anion end is the group atom nearest that
+    centroid; the ring end is the ring centroid. A group exists only where formal charges are set.
+    """
+    bands = CRITERIA["anion_pi"]
+    rows: list[Interaction] = []
+    for anion_side in (1, 2):
+        rings = [r for r in _cached_rings(s, 3 - anion_side) if is_electron_poor(s, r)]
+        for group in (g for g in charged_groups(s, anion_side) if g.charge < 0):
+            nearest = min(group.atoms, key=lambda a: dist(a.coord, group.center))
+            for ring in rings:
+                v = sub(group.center, ring.center)
+                d = norm(v)
+                if d >= _ANION_PI_RADIUS:
+                    continue
+                ring_angle = _folded_angle(ring.normal, v)
+                grade = worst([grade_value(bands["d"], d), grade_value(bands["angle"], ring_angle)])
+                if grade is None:
+                    continue
+                rows.append(
+                    _ordered_row(
+                        "anion_pi",
+                        grade,
+                        anion_side,
+                        (tuple(a.label() for a in group.atoms), nearest.key),
+                        ((ring.label(),), Centroid(ring.label(), ring.center)),
+                        {"d": d, "angle": ring_angle},
+                        "",
+                    )
+                )
+    return rows
+
+
 # Each detector is called as ``fn(structure, grid)``; ``detect_hbond`` also takes the
 # keyword ``heavy``, which the adapter passes only to the detectors that accept it.
 DETECTORS: dict[str, Callable[..., list[Interaction]]] = {
@@ -1847,6 +2069,10 @@ DETECTORS: dict[str, Callable[..., list[Interaction]]] = {
     "aromatic_hbond": detect_aromatic_hbond,
     "ch_pi": detect_ch_pi,
     "cf_carbonyl": detect_cf_carbonyl,
+    "chalcogen": detect_chalcogen,
+    "amide_pi": detect_amide_pi,
+    "sulfur_pi": detect_sulfur_pi,
+    "anion_pi": detect_anion_pi,
     "n_pi_star": detect_n_pi_star,
 }
 
@@ -1902,7 +2128,22 @@ _METAL_RADIUS = 3.5
 _BACKBONE_NAMES = frozenset({"N", "C", "O", "CA"})
 _OVERRIDE_GRADES = ("good", "medium")
 _ANGLE_KEYS = frozenset(
-    {"dha", "hax", "xda", "dax", "oop", "theta1", "theta2", "plane_angle", "angle", "cha", "ch_cen", "f_c_o", "o_c_o"}
+    {
+        "dha",
+        "hax",
+        "xda",
+        "dax",
+        "oop",
+        "theta1",
+        "theta2",
+        "plane_angle",
+        "angle",
+        "cha",
+        "ch_cen",
+        "f_c_o",
+        "o_c_o",
+        "csa",
+    }
 )
 _MEASURE_LABELS = {
     "h_a": "H..A",
@@ -1922,6 +2163,9 @@ _MEASURE_LABELS = {
     "f_c_o": "F..C=O",
     "o_c": "O..C",
     "o_c_o": "O..C=O",
+    "s_a": "S..A",
+    "csa": "C-S..A",
+    "s_cen": "S..cen",
 }
 
 
