@@ -6,7 +6,7 @@ This spec clears `BACKLOG.md`. It amends `docs/hyperpowers/specs/2026-12-15-high
 
 ## Goal
 
-Fix every item in `BACKLOG.md`: one test race in the plugin's registry tests, ten chemistry and display rules in the interactions classifier, three adapter behaviours (undoing the backbone helper changes, tables longer than the MCP output limit, atomic re-runs), and the listed code tidying and test gaps. `BACKLOG.md` ends empty of these entries.
+Fix every item in `BACKLOG.md`: one test race in the plugin's registry tests, nine chemistry and display rules in the interactions classifier, three adapter behaviours (undoing the backbone helper changes, tables longer than the MCP output limit, atomic re-runs), the skill text that goes with them, and the listed code tidying and test gaps. The last task of the plan removes each entry from `BACKLOG.md` whose items are all done; an item that cannot be done stays, with a line saying why.
 
 ## Global Constraints
 
@@ -88,16 +88,28 @@ Tests: with `heavy=1`, an NH2 whose two placed H both pass to one acceptor gives
 
 ### 3.1 Atomic re-run
 
-`draw` builds the new output under temporary names before it touches the old output:
+`draw` stages the new output, then publishes it in a commit phase that it can undo. The old output stays recoverable until the new output is in place.
 
-1. Check the name as `validate_name` does now.
-2. Draw every distance object and the centroid object under a temporary name `_hp_<8 hex digits>_<suffix>`, where `<suffix>` is the final name without its `<name>_` prefix. The hex digits are random per run; a temporary name that already exists is drawn again.
-3. If any PyMOL call in step 2 raises, delete exactly the temporary objects this run created and re-raise. The old output, its group and its backbone overrides are untouched, and a retry with the same name works.
-4. On success: restore the previous run's backbone overrides for this name (3.2), release foreign members of the group, delete the owned old objects and the group, rename each temporary object to its final name with `cmd.set_name`, group them, disable the Poor objects, then apply and record the new backbone overrides.
+**Prefix.** A run picks a prefix `_hp_<8 random hex digits>_` such that no existing object name starts with it, drawing a new prefix until that holds. It never draws into, renames onto or deletes an object it did not create in this run.
 
-Assumption: a distance object keeps its geometry after the pseudoatom object it was measured to is renamed with `cmd.set_name`, validate via a live test that draws a `pi_pi` row (a centroid endpoint), renames, and checks the distance object's coordinates before Task 3.1's code lands.
+**Stage.**
 
-Tests (unit, stub `cmd`): a failure injected into `distance`, into `pseudoatom` and into `group` each leaves the old group and its members unchanged and no `_hp_` object behind, and a following run succeeds. Live: a re-run on 1HSG with different classes ends with exactly the new objects.
+1. Check the name as `validate_name` does now, and compute which backbone atoms the new rows need (pure Python, no PyMOL call).
+2. Draw every distance object and the centroid object as `<prefix>new_<suffix>`, where `<suffix>` is the final name without its `<name>_` prefix. Colour them, hide their labels and disable the Poor ones here, on the staged objects.
+3. If any PyMOL call in stage raises, delete exactly the staged objects this run created and re-raise. Nothing of the old output has changed.
+
+**Commit.** Release foreign members of the old group to the top level, then:
+
+1. Rename each owned old object to `<prefix>old_<suffix>` and the old group to `<prefix>old_group`, with `cmd.set_name`.
+2. Rename each staged object to its final name and group them under `name`.
+3. Delete the `<prefix>old_` objects and the old group.
+4. Restore the previous run's backbone overrides for this name and apply the new ones (3.2).
+
+If step 1 or 2 raises, the command undoes the renames it completed, in reverse order, deletes the staged objects, and re-raises; the old output is back under its own names. If an undo call itself raises, the re-raised error lists every `<prefix>` object left in the session so the user can recover them. If step 3 or 4 raises, the new output is already published; the error is re-raised, and the override registry reflects exactly the `cmd.set` and `cmd.unset` calls that succeeded. Foreign members released before the commit stay at the top level in every case.
+
+Assumption: a distance object keeps its geometry after the pseudoatom object it was measured to is renamed with `cmd.set_name`, validate via a live probe that draws a `pi_pi` row (a centroid endpoint), renames, and compares the distance object's coordinates before the task that writes 3.1.
+
+Tests (unit, stub `cmd`): a failure injected into `distance`, `pseudoatom`, `set_color`, `disable` (stage), into the first and a later `set_name` of commit step 1 and of step 2, and into `group` of step 2 each leaves the old group and members under their own names with no `_hp_` object behind, and a following run succeeds; a failure in the step 3 `delete` or in an override `set` leaves the new output published and the registry consistent with the calls that ran; an existing object named like a candidate prefix makes the run pick another prefix. Live: a re-run on 1HSG with different classes ends with exactly the new objects and no `_hp_` object.
 
 ### 3.2 Recording and restoring backbone overrides
 
@@ -107,9 +119,9 @@ Every atom whose `cartoon_side_chain_helper` the command sets is recorded in one
 - Restoring a name's overrides: remove the name from every entry; an entry whose name set becomes empty gets its prior value back (`cmd.unset` on the atom for "unset", `cmd.set` otherwise) and is dropped. An atom that no longer exists is skipped.
 - The registry lives in the PyMOL process, kept in `sys.modules` under the key `pymol_interactions_state`, so re-running the script file reuses it. It also records which output names have run in this process.
 
-Assumption: PyMOL can report whether an atom has its own value for `cartoon_side_chain_helper`, validate via a probe in a headless PyMOL (set the value on one atom, then read it per atom through `iterate` with `s.` or `cmd.get_setting_tuple`/`cmd.get` with an atom selection, and compare with an atom that was never set) before the task that writes 3.2. If no API can tell, every prior value is recorded as "unset", which is exact for the usual atom that never had its own value.
+Assumption: PyMOL can report, per atom, whether the atom has its own value for `cartoon_side_chain_helper` and what it is, validate via a probe in a headless PyMOL (set the value on one atom, then read it per atom through `iterate` with `s.`, `cmd.get_setting_tuple` or `cmd.get` with an atom selection, and compare with an atom that was never set) before the task that writes 3.2. This is a prerequisite: if no API can tell an atom's own value from an inherited one, the task stops and the design goes back to the user; no lossy fallback is implemented.
 
-Tests (unit): two names sharing one atom: restoring the first leaves the atom at 0, restoring the second restores its prior value; an atom with its own prior value 1 gets 1 back, an atom with none is unset. Live (1HSG): after a run, the B/Gly27 N path atoms read 0; after `interactions_clear` they read the global value again.
+Tests (unit): two names sharing one atom: restoring the first leaves the atom at 0, restoring the second restores its prior value; an atom with its own prior value 1 gets 1 back, an atom with none is unset. Live (1HSG): after a run, the B/Gly27 N path atoms read 0; after `interactions_clear` they read the global value again; an atom given its own value 1 before the run reads 1 again after `interactions_clear`.
 
 ### 3.3 The `interactions_clear` command
 
@@ -125,15 +137,20 @@ Tests (unit): clear deletes owned members and the group, releases a foreign memb
 
 ### 3.4 Tables longer than the output limit
 
-The command reads `PYMOL_HP_MAX_OUTPUT_CHARS` from the environment (default 8000; a value that is not a positive integer counts as 8000), the variable the plugin's `do` uses in the same PyMOL process. The budget for the table is that value minus 1,000 characters, floored at 0, which leaves room for the echoed command and warnings.
+**Budget.** The command reads `PYMOL_HP_MAX_OUTPUT_CHARS` with the plugin's own rules (`max_output_chars()` in `src/pymol_hyperpowers/plugin.py`, which `do` uses in the same PyMOL process): unset, empty or not parseable as a float gives 8000; otherwise the value is `int(float(value))`, so `2000.5` gives 2000. A non-finite value (`inf`, `nan`), which the plugin cannot convert, gives 8000. The table budget is that limit minus 1,000 characters, floored at 0, which leaves room for the echoed command and warnings; a limit of 1000 or less, zero or negative spills every table.
 
-- When the formatted table is longer than the budget, the command writes the full table to a file and prints, in place of the table: `Table: <n> rows, <c> characters, more than this output allows; full table written to <absolute path>`, then the per-class count lines, the clash radii note when present, `Backbone overrides: <k> atoms (listed in the file)`, and the hydrogens footer.
+**Parameter.** `out` (default empty string) is appended after `hydrogens`, so every existing positional call keeps its meaning: `interactions(sel1, sel2, classes, name, heavy, quiet, hydrogens, out)`. Surrounding whitespace is stripped; an empty value means no file was asked for. A relative path resolves against PyMOL's working directory and is reported absolute.
+
+**Behaviour**, with `quiet=0`:
+
+- A table longer than the budget is written to a file, and the command prints, in place of the table: `Table: <n> rows, <c> characters, more than this output allows; full table written to <absolute path>`, then the per-class count lines, the clash radii note when present, `Backbone overrides: <k> atoms (listed in the file)`, and the hydrogens footer.
 - The file is `out` when given, otherwise `<tempfile.gettempdir()>/pymol-interactions-<name>-<YYYYmmdd-HHMMSS>.txt`, with `-2`, `-3`, ... appended to the stem when the name exists. It holds the table exactly as it would print, UTF-8.
-- A new parameter `out` (default empty) always writes the file, whether or not the table fits. A relative path resolves against PyMOL's working directory and is printed absolute.
-- `quiet=1` prints nothing and still writes `out` when given.
-- When the file cannot be written, the command prints `could not write <path>: <reason>` and then the full table.
+- A table within the budget prints in full; `out`, when given, is written as well.
+- When the file cannot be written, the command prints `could not write <path>: <reason>` followed by the full table.
 
-Tests (unit): with the variable set to 2000 and a table of 3000 characters, the summary prints and the file holds every row; with the default and a short table, the table prints and no file is written; `out` writes the file for a short table; `quiet=1` with `out` prints nothing and writes the file; an unwritable `out` prints the warning and the full table. Live: a chain A against chain B run on 1HSG with `classes=all` and the variable set low inside PyMOL spills, and the file's row count equals the rows the command returns.
+With `quiet=1` the command prints nothing. It writes `out` when given and writes no automatic file. When `out` cannot be written, it raises `CmdException("could not write <path>: <reason>")` after drawing, so the failure is not silent; the drawn output stays.
+
+Tests (unit): limit 2000 and a 3000-character table print the summary and the file holds every row; the default limit and a short table print the table and write no file; `out` writes the file for a short table; `quiet=1` with `out` prints nothing and writes the file; `quiet=1` without `out` writes no file even for a long table; an unwritable `out` prints the warning and the full table, and under `quiet=1` raises `CmdException`; limits `2000.5`, `0`, `-5`, `inf`, `nan` and `abc` give budgets 1000, 0, 0, 7000, 7000 and 7000; `out` given positionally as the eighth argument is honoured. Live: a chain A against chain B run on 1HSG with `classes=all` and the limit set low inside PyMOL spills, and the file's row count equals the rows the command returns.
 
 ### 3.5 Skill text
 
@@ -152,6 +169,7 @@ The live tests clean up with `interactions_clear` in place of `cmd.delete("inter
 
 ### 4.1 Code tidying
 
+- The charged-group minimum terminal count gets its own constant, `_MIN_GROUP_TERMINALS = 2`, in place of `_RING_DEGREE`; a test patches `_RING_DEGREE` to 3 and shows a two-terminal carboxylate still forms a group.
 - Merge `_badness` and `_hax_badness` into one helper; share the best-over-O loop of `cf_carbonyl` and `n_pi_star`.
 - Move `_METAL_UNGRADED_MAX` (3.0 Å) and `_N_PI_SHORT` (2.6 Å) into `CRITERIA`, keeping their values.
 - `worst()` raises `ValueError` naming the grade when it meets a grade outside good, medium and poor, in place of the bare `tuple.index` error.
@@ -181,7 +199,7 @@ Each becomes a test that fails if the named path is mutated:
 
 1. **Large tables spill to a file automatically.** When the table would not fit in the `do` output budget, the command writes it to a file and prints a summary with the path; `out=` writes the file on demand. Rejected: an `out=` parameter alone (an agent that forgets loses rows silently); a paged reprint command (more calls, rows kept in memory per name). The cost is that the script reads the plugin's environment variable.
 2. **`interactions_clear` and re-runs restore the backbone overrides.** A shared registry counts which output names use each atom, and an atom gets its prior value back when no name uses it. Rejected: restoring on re-run only (removal stays incomplete); documenting the leftover changes (they accumulate). The record lives in the PyMOL process and is lost on restart or session load, and the clear command says so.
-3. **Re-runs draw under temporary names and swap on success.** Rejected: catching a failure after deleting the old output (the old output is already gone).
+3. **Re-runs stage under a fresh prefix and publish through an undoable rename commit.** The old output is renamed aside, not deleted, until the new output is in place. Rejected: catching a failure after deleting the old output (the old output is already gone); swapping without undo (a failure in the swap itself loses the old output).
 4. **An O on an N with bond-order sum at least 4 counts no hydrogens.** Rejected: clamping the group charge (still left one O–H on a nitro with +1 only); a nitro-only pattern (misses nitrate and N-oxides).
 5. **Only the central–terminal bond triggers a group by order 4.**
 6. **Residues without bond orders keep the floor of the group count.** Rejected: the per-atom fallback there (over-counts carboxylates and amidinium).
