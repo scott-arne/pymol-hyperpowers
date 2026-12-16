@@ -2170,15 +2170,37 @@ def _heavy_parent(s: Structure, a: Atom) -> Atom:
     return next((n for n in s.bonded(a) if n.elem.upper() != "H"), a)
 
 
+def _hbond_donors(s: Structure, row: Interaction, a1: Atom, a2: Atom) -> list[Atom]:
+    """Return the donor heavy atoms of an H-bond row; the acceptor side is never a donor of the row.
+
+    A placed-H row names the donor's H beside its heavy atom, so the side with two labels is the donor.
+    A virtual or heavy-atom row has one label per side: the donors are the ends graded that way, both
+    ends when the note says either may donate, and both when the row cannot tell (a conservative
+    fallback that excludes slightly more rather than letting a valid contact show as a clash).
+    """
+    p1, p2 = _heavy_parent(s, a1), _heavy_parent(s, a2)
+    if "either may donate" in row.note:
+        return [p1, p2]
+    placed = [p for p, labels in ((p1, row.atoms1), (p2, row.atoms2)) if len(labels) > 1]
+    if placed:
+        return placed
+    kind = "virtual" if "virtual H" in row.note else "rotatable"
+    graded = [p for p in (p1, p2) if is_donor(s, p) and donor_kind(s, p) == kind]
+    return graded or [p1, p2]
+
+
 def _contact_pairs(s: Structure, grid: Grid) -> set[frozenset[AtomKey]]:
     """Return the atom pairs of the contact classes a clash must not repeat, whichever classes were asked for.
 
     These are the H-bond and salt-bridge rows and the atom-to-atom rows of the halogen, metal,
     chalcogen, aromatic H-bond, C-F...C=O and n->pi* classes, which sit inside the clash cutoff by
-    design. A row covers its two heavy atoms and each one's hydrogens against the other's heavy
-    atom, so the H of an H-bond and the donor's other hydrogens are included. A row with a
-    centroid end is not an atom pair. An external metal is on side 3, so its pair never meets a
-    side-1 to side-2 clash pair and excludes nothing.
+    design. Every row excludes its own two atoms. A row with a donor (H-bond, aromatic H-bond)
+    also excludes the donor's heavy atom and hydrogens against the acceptor's heavy atom, so the
+    H of an H-bond and the donor's other hydrogens are covered; the acceptor's hydrogens never are,
+    because they are not part of the contact. A salt-bridge row names only its closest heteroatom
+    pair, which is excluded alone: a hydrogen of a charged group that truly bonds the other group is
+    already an H-bond row. A row with a centroid end is not an atom pair. An external metal is on
+    side 3, so its pair never meets a side-1 to side-2 clash pair and excludes nothing.
     """
     pairs: set[frozenset[AtomKey]] = set()
     detectors = (
@@ -2194,11 +2216,18 @@ def _contact_pairs(s: Structure, grid: Grid) -> set[frozenset[AtomKey]]:
     for row in (r for detect in detectors for r in detect(s, grid)):
         if isinstance(row.end1, Centroid) or isinstance(row.end2, Centroid):
             continue
-        p1, p2 = _heavy_parent(s, s.get(row.end1)), _heavy_parent(s, s.get(row.end2))
-        for x in (p1, *s.hydrogens(p1)):
-            pairs.add(frozenset((x.key, p2.key)))
-        for y in (p2, *s.hydrogens(p2)):
-            pairs.add(frozenset((p1.key, y.key)))
+        a1, a2 = s.get(row.end1), s.get(row.end2)
+        pairs.add(frozenset((a1.key, a2.key)))
+        if row.kind == "hbond":
+            donors = _hbond_donors(s, row, a1, a2)
+        elif row.kind == "aromatic_hbond":
+            donors = [_heavy_parent(s, a) for a in (a1, a2) if a.elem.upper() in ("C", "H")]
+        else:
+            continue
+        for donor in donors:
+            acceptor = _heavy_parent(s, a2 if _heavy_parent(s, a1).key == donor.key else a1)
+            for x in (donor, *s.hydrogens(donor)):
+                pairs.add(frozenset((x.key, acceptor.key)))
     return pairs
 
 

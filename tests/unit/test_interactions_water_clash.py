@@ -4,6 +4,7 @@ import pytest
 from test_interactions_aromatic import halogen_pair
 from test_interactions_metal import _site
 from test_interactions_sigma_pi import chalcogen_contact
+from test_interactions_weak import carbonyl_contact, ch_acceptor
 
 from support.interactions import atom, bond, load_script
 
@@ -398,3 +399,75 @@ def test_clash_keeps_a_pair_beside_an_excluded_contact():
     keys = {frozenset((r.end1, r.end2)) for r in m.detect_clash(s, grid)}
     assert frozenset((atoms[0].key, extra.key)) in keys
     assert frozenset((atoms[0].key, atoms[2].key)) not in keys
+
+
+def _clash_pairs(m, s, grid):
+    return {frozenset((r.end1, r.end2)): r for r in m.detect_clash(s, grid)}
+
+
+def test_clash_cf_carbonyl_keeps_acceptor_hydrogen_clash():
+    # A C-F...C=O contact hides the F-C pair, but not the F against an aldehydic H on that carbonyl C.
+    m, s, grid, atoms = carbonyl_contact(d=3.0, angle=90.0)
+    c, _o, f, _cd = atoms
+    c.vdw, f.vdw = 2.0, 1.6  # synthetic radii that put the contact pair inside the clash cutoff
+    h = atom(9, "H", (0.0, 1.09, 0.0), side=2, name="H1", resn="ACC")
+    h.vdw = 1.2
+    bond([*atoms, h], 0, 4)
+    s = m.Structure([*atoms, h])
+    grid = m.Grid(s.side(1) + s.side(2))
+    (cf,) = m.detect_cf_carbonyl(s, grid)
+    assert (cf.end1, cf.end2) == (f.key, c.key)
+    assert 0.0 < _ratio(m, f, c) < 0.89
+    assert _ratio(m, f, h) < 0.75
+    pairs = _clash_pairs(m, s, grid)
+    assert frozenset((f.key, c.key)) not in pairs
+    assert pairs[frozenset((f.key, h.key))].grade == "ugly"
+
+
+def test_clash_excludes_aromatic_hbond_pair():
+    m, s, grid, atoms = ch_acceptor(placed=True)
+    h, acc = atoms[8], atoms[6]
+    h.vdw, acc.vdw = 1.8, 1.52  # synthetic: puts the H...O pair of the contact in the clash band
+    (row,) = m.detect_aromatic_hbond(s, grid)
+    assert (row.end1, row.end2) == (h.key, acc.key)
+    assert 0.0 < _ratio(m, h, acc) < 0.89
+    assert frozenset((h.key, acc.key)) not in _clash_pairs(m, s, grid)
+
+
+def test_clash_excludes_n_pi_star_pair():
+    m, s, grid, atoms = carbonyl_contact(donor="O", d=3.0, angle=109.0)
+    c, _o, donor_o, _cd = atoms
+    c.vdw, donor_o.vdw = 2.1, 1.52
+    (row,) = m.detect_n_pi_star(s, grid)
+    assert (row.end1, row.end2) == (donor_o.key, c.key)
+    assert 0.0 < _ratio(m, donor_o, c) < 0.89
+    assert frozenset((donor_o.key, c.key)) not in _clash_pairs(m, s, grid)
+
+
+def test_clash_keeps_the_acceptor_hydroxyl_hydrogen_beside_an_hbond():
+    # The donor H, its O and the acceptor O are one contact; the acceptor's own OH hydrogen is not part of it.
+    m = load_script()
+    acc_o = atom(1, "O", (0.0, 0.0, 0.0), side=2, name="OA", resn="SER", resi="2")
+    acc_c = atom(2, "C", (-1.2, 0.8, 0.0), side=2, name="CA", resn="SER", resi="2")
+    acc_h = atom(3, "H", (0.0, 0.96, 0.0), side=2, name="HA", resn="SER", resi="2")
+    h = atom(4, "H", (2.18, 0.0, 0.0), side=1, name="HG", resn="SER", resi="1")
+    d = atom(5, "O", (3.14, 0.1, 0.0), side=1, name="OG", resn="SER", resi="1")
+    cb = atom(6, "C", (3.8, 1.3, 0.0), side=1, name="CB", resn="SER", resi="1")
+    acceptor, donor = [acc_o, acc_c, acc_h], [h, d, cb]
+    bond(acceptor, 0, 1)
+    bond(acceptor, 0, 2)
+    bond(donor, 0, 1)
+    bond(donor, 1, 2)
+    h.vdw = 1.2
+    acc_h.vdw = 2.4  # synthetic: puts the acceptor's H against the donor O in the clash band
+    s = m.Structure([*acceptor, *donor], "explicit")
+    grid = m.Grid(s.atoms)
+    hbonds = [r for r in m.detect_hbond(s, grid) if r.kind == "hbond"]
+    assert [(r.end1, r.end2) for r in hbonds] == [(acc_o.key, h.key)] or [(r.end1, r.end2) for r in hbonds] == [
+        (h.key, acc_o.key)
+    ]
+    assert 0.0 < _ratio(m, acc_h, d) < 0.89
+    pairs = _clash_pairs(m, s, grid)
+    assert frozenset((h.key, acc_o.key)) not in pairs
+    assert frozenset((d.key, acc_o.key)) not in pairs
+    assert frozenset((acc_h.key, d.key)) in pairs
