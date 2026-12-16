@@ -1655,7 +1655,7 @@ def donor_type(s: Structure, a: Atom) -> tuple[str, str]:
             return "CO", ""
     # A phenolate, alkoxide, N-oxide O or lone hydroxide is as anionic as a carboxylate O, but its
     # centre is not one of the usual ones, so the note flags that the Asp/Glu target is borrowed.
-    anionic = a.formal_charge < 0 or _on_saturated_n(s, a)
+    anionic = a.formal_charge == -1 or _on_saturated_n(s, a)
     other_centre = not heavy or heavy[0].elem.upper() not in _ANIONIC_CENTRALS
     if len(heavy) <= 1 and anionic and other_centre and not _placed_hydrogens(s, a):
         return "ASPGLU_O", "anionic O target used"
@@ -1977,9 +1977,10 @@ def _is_pyridine_type_n(s: Structure, a: Atom) -> bool:
 
     Metals bonded to the N (explicit coordination) are not neighbours here.
     The count is the one perception gives, so Kekule, aromatic-order and order-less rings agree. A
-    pyrrole-type N carries an H or a third heavy neighbour and fails.
+    pyrrole-type N carries an H or a third heavy neighbour and fails. A positively charged N is
+    pyridinium-type, with an implicit H the ring hydrogen count can miss, so it fails too.
     """
-    if a.elem.upper() != "N" or hydrogen_count(s, a) != 0:
+    if a.elem.upper() != "N" or a.formal_charge > 0 or hydrogen_count(s, a) != 0:
         return False
     heavy = _covalent_heavy(s, a)
     if len(heavy) != _RING_DEGREE:

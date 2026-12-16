@@ -118,7 +118,7 @@ def test_is_electron_poor_excludes_a_pyrrole_type_n():
 
 
 def chalcogen_contact(
-    *, d=3.1, csa=160.0, via=1, ring_n="N", s_side=1, acceptor_order=2, acceptor="O", n_substituent=None
+    *, d=3.1, csa=160.0, via=1, ring_n="N", s_side=1, acceptor_order=2, acceptor="O", n_substituent=None, n_charge=0
 ):
     """Build a thiazole S (atom 0) with an acceptor ``d`` from it at C-S...A angle ``csa`` to neighbour ``via``.
 
@@ -128,6 +128,7 @@ def chalcogen_contact(
     """
     m = load_script()
     ring = _ring(["S", "C", ring_n, "C", "C"], side=s_side, resn="LIG", radius=1.25)
+    ring[2].formal_charge = n_charge
     s_pos, c_pos = ring[0].coord, ring[via].coord
     u = m.sub(s_pos, c_pos)
     u = m.scale(u, 1.0 / m.norm(u))
@@ -188,6 +189,12 @@ def test_chalcogen_needs_pyridine_type_n(substituent, rows):
 def test_chalcogen_ignores_a_metal_bonded_to_the_ring_n():
     # Explicit LINK/CONECT metal bonds must not count as a covalent neighbour of the azole N.
     assert len(_chal_rows(n_substituent="Zn")) == 1
+
+
+def test_chalcogen_ignores_a_positively_charged_ring_n():
+    # A pyridinium-type N has an implicit H, so it is not pyridine-type even when none is placed.
+    assert len(_chal_rows(n_charge=1)) == 0
+    assert len(_chal_rows()) == 1
 
 
 def test_chalcogen_row_shape_and_sides():

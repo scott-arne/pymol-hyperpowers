@@ -483,6 +483,12 @@ def test_hydroxide_outside_water_types_anionic_with_note():
     assert m.donor_type(m.Structure([water]), water) == ("OH2", "")
 
 
+def test_doubly_charged_lone_oxygen_is_not_an_anionic_target():
+    m = load_script()
+    oxide = atom(1, "O", (0.0, 0.0, 0.0), side=2, name="O", resn="OXD", charge=-2)
+    assert m.donor_type(m.Structure([oxide]), oxide) == ("OH2", "OH2 target used")
+
+
 def test_asp_carboxylate_still_anionic_without_note():
     m, s, _grid, atoms = _site("ZN", "carboxylate", 2.1)
     assert m.donor_type(s, atoms[1]) == ("ASPGLU_O", "")
