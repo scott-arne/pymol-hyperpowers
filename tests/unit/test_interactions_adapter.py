@@ -280,8 +280,8 @@ def test_format_table_sorts_and_counts():
     assert "1.80" in body[0]
     assert "2.00" in body[1]
     assert "H..A" in body[0]
-    assert body[0].split()[-1] == "yes" or "yes" in body[0]
-    assert "poor" in body[2].split("  ")[-1] or " poor" in body[2]
+    assert body[0].split()[-1] == "yes"
+    assert "poor" in body[2].split("  ")[-1]
     assert "hbond: good 2, medium 0, poor 1" in text
     assert "salt_bridge: good 0, medium 1, poor 0" in text
     assert "Backbone overrides: none" in text
@@ -353,7 +353,7 @@ def test_draw_groups_and_objects():
     assert ("delete", ("t",), {}) in stub.calls
     assert names.count("distance") == 5
     distances = [c for c in stub.calls if c[0] == "distance"]
-    assert distances[0][1][1:] == ("(m and index 1)", "(m and index 2)") or distances[0][1][0] == "t_hbond"
+    assert distances[0][1][1:] == ("(m and index 1)", "(m and index 2)")
     assert any(c[0] == "pseudoatom" and c[1][0] == "t_centroids" for c in stub.calls)
     assert ("disable", ("t_hbond_poor",), {}) in stub.calls
     assert ("hide", ("labels", "t_hbond"), {}) in stub.calls
