@@ -276,7 +276,10 @@ def test_labels_hidden_and_centroids_hidden(tmp_path):
 cmd.do("interactions lig, site")
 # The third field of the object header is the bitmask of shown representations; labels are bit 3.
 mask = cmd.get_session("interactions_pi_pi", partial=1)["names"][0][5][0][3]
+centroid_reps = []
+cmd.iterate("interactions_centroids", "centroid_reps.append(reps)", space={"centroid_reps": centroid_reps})
 emit({
+    "centroid_reps": centroid_reps,
     "names": cmd.get_names("objects"),
     "enabled": cmd.get_names("objects", enabled_only=1),
     "labels_shown": bool(mask & 8),
@@ -285,8 +288,10 @@ emit({
     )
     out = probe(tmp_path, body)
     assert "interactions_centroids" in out["names"]
-    # The script hides the centroid pseudoatoms by disabling their object.
+    # The centroid object is disabled and its pseudoatoms show no representation at all.
     assert "interactions_centroids" not in out["enabled"]
+    assert out["centroid_reps"]
+    assert all(r == 0 for r in out["centroid_reps"])
     assert not out["labels_shown"]
 
 

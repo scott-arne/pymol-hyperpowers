@@ -1451,6 +1451,8 @@ def draw(cmd: Any, name: str, rows: Sequence[Interaction], s: Structure) -> dict
     members = list(colour_of)
     if centroid_names:
         members.append(centroid_object)
+        # Disabling alone is undone when the user enables the whole group.
+        cmd.hide("everything", centroid_object)
         cmd.disable(centroid_object)
     if members:
         cmd.group(name, " ".join(members))
