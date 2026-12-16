@@ -82,7 +82,7 @@ def _structure(atoms):
 # ---------------------------------------------------------------- electron-poor rings
 
 
-def _poor(atoms, ring_atoms=None):
+def _poor(atoms):
     m = load_script()
     s = m.Structure(atoms)
     (ring,) = m.perception_rings(s)
@@ -445,7 +445,7 @@ def _sulfur_measure(key):
 )
 def test_sulfur_pi_band_edges(key, grade, low):
     m, s, grid, _atoms = _nudged(lambda v: _sulfur_build(key, v), _sulfur_measure(key), low)
-    # Poor on the angle needs a Good distance; the distance bands are checked at a Good angle.
+    # _sulfur_build holds the other criterion at Good, so only the measured one sets the grade.
     assert [r.grade for r in m.detect_sulfur_pi(s, grid)] == [grade]
 
 
