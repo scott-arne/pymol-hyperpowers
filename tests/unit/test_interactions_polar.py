@@ -28,9 +28,9 @@ def _tilted(m, direction, angle, ref):
     return m.add(m.scale(u, math.cos(radians)), m.scale(perpendicular, math.sin(radians)))
 
 
-def _donor_atoms(m, h_pos, a_pos, dha, *, donor, donor_charge, side, first):
-    """Return the donor and its hydrogen: the hydrogen at ``h_pos``, the donor 1 A away at angle ``dha``."""
-    d_pos = m.add(h_pos, _tilted(m, m.sub(a_pos, h_pos), dha, (0.0, 0.0, 1.0)))
+def _donor_atoms(m, h_pos, a_pos, dha, *, donor, donor_charge, side, first, length=1.0):
+    """Return the donor and its hydrogen: the hydrogen at ``h_pos``, the donor ``length`` away at angle ``dha``."""
+    d_pos = m.add(h_pos, m.scale(_tilted(m, m.sub(a_pos, h_pos), dha, (0.0, 0.0, 1.0)), length))
     d = atom(first, donor, d_pos, side=side, name=donor + "D", resn="DON", charge=donor_charge)
     h = atom(first + 1, "H", h_pos, side=side, name="H", resn="DON")
     bond([d, h], 0, 1)
@@ -48,10 +48,14 @@ def hbond_pair(
     donor_charge=0,
     acceptor_charge=0,
     donor_side=1,
+    d_a=None,
+    acceptor="O",
 ):
     """Build a donor and an acceptor O (or ring N) at the origin, with the H on the +x axis.
 
-    Putting the H on the axis makes ``h_a`` exact. ``kind`` is ``alcohol`` (one neighbour, not
+    Putting the H on the axis makes ``h_a`` exact. ``d_a``, when given, sets the D...A distance
+    exactly by choosing the D-H bond length (free in synthetic geometry); otherwise D-H is 1 A.
+    ``acceptor`` is the element of a non-ring acceptor. ``kind`` is ``alcohol`` (one neighbour, not
     sp2), ``carbonyl``, ``carboxylate`` or ``pyridine``; ``oop`` tilts the plane of the sp2 kinds.
     Returns the module, the structure, a grid, and the atom list.
     """
@@ -61,7 +65,15 @@ def hbond_pair(
     u = (1.0, 0.0, 0.0)
     h_pos = m.scale(u, h_a)
     atoms = [
-        atom(0, "N" if kind == "pyridine" else "O", a_pos, side=acc_side, name="A", resn="ACC", charge=acceptor_charge)
+        atom(
+            0,
+            "N" if kind == "pyridine" else acceptor,
+            a_pos,
+            side=acc_side,
+            name="A",
+            resn="ACC",
+            charge=acceptor_charge,
+        )
     ]
     c_dir = (math.cos(math.radians(hax)), math.sin(math.radians(hax)), 0.0)
     if kind == "pyridine":
@@ -94,7 +106,14 @@ def hbond_pair(
             atoms.append(atom(3, "C", near, side=acc_side, name="X3", resn="ACC"))
             bond(atoms, 1, 2)
             bond(atoms, 1, 3)
-    d, h = _donor_atoms(m, h_pos, a_pos, dha, donor=donor, donor_charge=donor_charge, side=donor_side, first=20)
+    length = 1.0
+    if d_a is not None:
+        # Law of cosines on the D-H...A triangle: d_a^2 = L^2 + h_a^2 - 2 L h_a cos(dha), positive root.
+        h_cos = h_a * math.cos(math.radians(dha))
+        length = h_cos + math.sqrt(h_cos * h_cos - h_a * h_a + d_a * d_a)
+    d, h = _donor_atoms(
+        m, h_pos, a_pos, dha, donor=donor, donor_charge=donor_charge, side=donor_side, first=20, length=length
+    )
     atoms += [d, h]
     s = m.Structure(atoms)
     return m, s, m.Grid(s.side(1) + s.side(2)), atoms
@@ -254,17 +273,99 @@ def test_ends_follow_side_order_when_donor_is_on_side_two():
     ("key", "grade", "low"),
     [(key, grade, low) for key, bands in HBOND_TABLE.items() for grade, low, _high in bands],
 )
-def test_hbond_band_edges(key, grade, low):
+def test_grade_hbond_band_edges(key, grade, low):
     m = load_script()
     values = {**GOOD, "hax": list(GOOD["hax"])}
     values[key] = [low] if key == "hax" else low
     assert m.grade_hbond(**values) == grade
 
 
-def test_hbond_just_past_the_outermost_edges():
-    m = load_script()
-    for key, value in (("h_a", 2.8), ("d_a", 3.6), ("dha", 119.99), ("hax", [89.99])):
-        assert m.grade_hbond(**{**GOOD, key: value}) is None
+def _edge_kwargs(key, value):
+    """Return ``hbond_pair`` arguments with ``key`` at ``value`` and every other criterion Good.
+
+    D...A must exceed H...A for a Good D-H...A angle, so it rises with a long H...A.
+    """
+    kwargs = {"kind": "carbonyl", "h_a": 1.9, "d_a": 2.8, "dha": 165.0, "hax": 120.0, "oop": 10.0}
+    if key == "h_a":
+        kwargs["d_a"] = max(2.8, value + 0.1)
+    kwargs[key] = value
+    return kwargs
+
+
+def _measured(m, s, atoms, key):
+    """Measure criterion ``key`` of the pair from the coordinates, independently of the detector."""
+    acceptor, anchor, donor, hydrogen = atoms[0], atoms[1], atoms[-2], atoms[-1]
+    if key == "h_a":
+        return m.dist(hydrogen.coord, acceptor.coord)
+    if key == "d_a":
+        return m.dist(donor.coord, acceptor.coord)
+    if key == "dha":
+        return m.angle(donor.coord, hydrogen.coord, acceptor.coord)
+    if key == "hax":
+        return m.angle(hydrogen.coord, acceptor.coord, anchor.coord)
+    normal = m._plane_normal(s, acceptor)
+    return abs(90.0 - m.vector_angle(m.sub(hydrogen.coord, acceptor.coord), normal))
+
+
+def _pair_at_edge(key, edge, *, above=True):
+    """Build the pair with ``key`` on ``edge`` to floating precision.
+
+    Floating error can land the measured value a hair on the wrong side of the edge, which
+    would grade the neighbouring band; the target is then nudged by tiny steps until the
+    measured value is on the intended side. Returns the module, structure, grid and atoms.
+    """
+    target = edge
+    for step in range(1, 200):
+        m, s, grid, atoms = hbond_pair(**_edge_kwargs(key, target))
+        measured = _measured(m, s, atoms, key)
+        if (measured >= edge) == above:
+            return m, s, grid, atoms
+        target += (1 if above else -1) * step * 1e-13
+    raise AssertionError(f"could not place {key} on {edge}")
+
+
+# The two floors that cannot be placed exactly with every other criterion Good: H...A of 0 puts
+# the H on the acceptor, and D...A below the H...A of the Good band breaks the triangle for a
+# Good D-H...A angle. Each uses the nearest placeable stand-in inside the same band.
+_FLOOR_STAND_INS = {("h_a", 0.0): 1e-6, ("d_a", 0.0): 2.0}
+
+
+@pytest.mark.parametrize(
+    ("key", "grade", "low"),
+    [(key, grade, low) for key, bands in HBOND_TABLE.items() for grade, low, _high in bands],
+)
+def test_hbond_band_edges(key, grade, low):
+    stand_in = _FLOOR_STAND_INS.get((key, low))
+    if stand_in is None:
+        m, s, grid, _atoms = _pair_at_edge(key, low)
+    else:
+        m, s, grid, _atoms = hbond_pair(**_edge_kwargs(key, stand_in))
+    rows = m.detect_hbond(s, grid)
+    assert [r.grade for r in rows] == [grade]
+    if stand_in is None:
+        assert rows[0].measures[key] == pytest.approx(low, abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("key", "edge", "above"),
+    [("h_a", 2.8, True), ("d_a", 3.6, True), ("dha", 120.0, False), ("hax", 90.0, False)],
+)
+def test_hbond_just_past_the_outermost_edges(key, edge, above):
+    # The upper edges are exclusive, so the edge value itself is already past; the lower edges
+    # are inclusive, so those cases sit a hair below. The out-of-plane angle cannot pass 90.
+    if above:
+        m, s, grid, _atoms = _pair_at_edge(key, edge)
+    else:
+        m, s, grid, _atoms = hbond_pair(**_edge_kwargs(key, edge - 1e-6))
+    assert m.detect_hbond(s, grid) == []
+
+
+def test_sulfur_is_not_a_hbond_acceptor():
+    m, s, grid, atoms = hbond_pair(acceptor="S")
+    assert m.is_acceptor(s, atoms[0])
+    assert m.detect_hbond(s, grid) == []
+    assert [r.grade for r in _hbond_rows(acceptor="O")] == ["good"]
+    assert [r.grade for r in _hbond_rows(acceptor="N")] == ["good"]
 
 
 def test_hbond_angle_bands_include_180():
@@ -360,8 +461,9 @@ def test_salt_bridge_grades(phi, min_target, grade, cen):
     if rows:
         assert rows[0].measures["min"] == pytest.approx(min_target, abs=1e-6)
         assert rows[0].measures["cen"] == pytest.approx(cen, abs=0.1)
-        assert rows[0].atoms1 == ("A/ARG 1/+",)
-        assert rows[0].atoms2 == ("A/ASP 1/-",)
+        # The participants are the atoms of each charged group, in key order.
+        assert rows[0].atoms1 == ("A/ARG 1/CZ", "A/ARG 1/NE", "A/ARG 1/NH1", "A/ARG 1/NH2")
+        assert rows[0].atoms2 == ("A/ASP 1/C", "A/ASP 1/OD1", "A/ASP 1/OD2")
 
 
 def test_salt_bridge_ends_are_the_closest_heteroatoms():

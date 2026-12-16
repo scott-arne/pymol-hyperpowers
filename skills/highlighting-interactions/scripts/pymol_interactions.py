@@ -277,6 +277,14 @@ def is_acceptor(s: Structure, a: Atom) -> bool:
     return False
 
 
+def is_hbond_acceptor(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` can accept a hydrogen bond: an O or N that passes :func:`is_acceptor`.
+
+    Sulfur acceptors belong to the halogen-bond class only, so they are excluded here.
+    """
+    return a.elem.upper() in ("O", "N") and is_acceptor(s, a)
+
+
 def is_sp2_acceptor(s: Structure, a: Atom) -> bool:
     """Return whether ``a`` has a lone-pair plane to check: a carbonyl-like O or an aromatic ring N."""
     elem = a.elem.upper()
@@ -609,7 +617,7 @@ def detect_hbond(s: Structure, grid: Grid, heavy: bool = False) -> list[Interact
     for h in sorted((a for a in s.atoms if a.side in (1, 2) and is_polar_h(s, a)), key=lambda a: (a.side, a.key)):
         donor = next(n for n in s.heavy_neighbors(h) if n.elem.upper() in ("N", "O", "S"))
         for acc in sorted(grid.near(h.coord, _HBOND_SEARCH_RADIUS), key=lambda a: a.key):
-            if acc.side != 3 - h.side or not is_acceptor(s, acc):
+            if acc.side != 3 - h.side or not is_hbond_acceptor(s, acc):
                 continue
             h_a = dist(h.coord, acc.coord)
             d_a = dist(donor.coord, acc.coord)
@@ -687,8 +695,8 @@ def detect_salt_bridge(s: Structure, grid: Grid) -> list[Interaction]:
                 Interaction(
                     "salt_bridge",
                     grade,
-                    (g1.label(),),
-                    (g2.label(),),
+                    tuple(a.label() for a in g1.atoms),
+                    tuple(a.label() for a in g2.atoms),
                     {"min": min_dist, "cen": cen_dist},
                     "",
                     a1.key,
