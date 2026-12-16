@@ -1,0 +1,344 @@
+"""Live tests of the ``interactions`` command: the script runs inside a real headless PyMOL."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from support.pymol_script import RESULT_MARK, result_json, run_pymol
+
+pytestmark = pytest.mark.live
+
+ROOT = Path(__file__).resolve().parents[2]
+DATA = ROOT / "tests" / "data"
+SCRIPT = ROOT / "skills" / "highlighting-interactions" / "scripts" / "pymol_interactions.py"
+GOOD_OR_MEDIUM = ("good", "medium")
+
+# Shared setup for every probe script. The prep is skills/using-pymol/SKILL.md "Adding polar hydrogens"
+# with the ligand residue name as a parameter. Rows are returned through RESULT_MARK as JSON.
+PRELUDE = f"""
+import contextlib, io, json, time
+from pymol import cmd
+
+DATA = {str(DATA)!r}
+cmd.run({str(SCRIPT)!r})
+interactions = cmd.keyword["interactions"][0]
+
+
+def prep(lig_resn, extra=()):
+    cmd.remove("hydro")
+    cmd.alter("polymer.protein and ((resn ASP and name OD2) or (resn GLU and name OE2))", "formal_charge=-1")
+    cmd.alter("polymer.protein and ((resn LYS and name NZ) or (resn ARG and name NH2))", "formal_charge=1")
+    for selection in extra:
+        cmd.alter(selection, "formal_charge=1")
+    cmd.h_add("polymer.protein and elem N+O+S")
+    cmd.h_add(f"resn {{lig_resn}} and elem N+O+S")
+    cmd.hide("everything", "hydro and nbr. elem C")
+
+
+def group_of(name):
+    # get_session reports the group of any object type, distance objects included; it is the last field.
+    return cmd.get_session(name, partial=1)["names"][0][-1]
+
+
+def endpoints(name):
+    # Each dash is stored as two xyz points; map each back to the atom sitting there.
+    atoms = []
+    cmd.iterate_state(1, "all", "atoms.append((elem, x, y, z))", space={{"atoms": atoms}})
+    flat = cmd.get_session(name, partial=1)["names"][0][5][2][0][1]
+    found = []
+    for k in range(0, len(flat), 3):
+        point = flat[k : k + 3]
+        elem = min(atoms, key=lambda a: sum((a[1 + i] - point[i]) ** 2 for i in range(3)))[0]
+        found.append(elem)
+    return found
+
+
+def emit(value):
+    print({RESULT_MARK!r} + json.dumps(value))
+"""
+
+
+def probe(tmp_path: Path, body: str, timeout: float = 120) -> Any:
+    """Run ``body`` after the prelude and return the JSON it passed to ``emit``."""
+    return result_json(run_pymol(PRELUDE + body, tmp_path, timeout))
+
+
+# --- 1HSG ---------------------------------------------------------------------------------------
+
+HSG_BODY = f"""
+cmd.load({str(DATA / "1hsg.cif")!r}, "hsg")
+prep("MK1")
+# The helper is off by default; using-pymol turns it on so that side chains meet the cartoon.
+cmd.set("cartoon_side_chain_helper", 1)
+cmd.select("lig", "resn MK1")
+cmd.select("site", "byres (polymer.protein within 5 of resn MK1)")
+rows = interactions("lig", "site", quiet=1)
+helper = {{}}
+for label, sel in {{
+    "g27_c": "chain B and resi 27 and name C",
+    "g27_o": "chain B and resi 27 and name O",
+    "g27_ca": "chain B and resi 27 and name CA",
+    "g27_n": "chain B and resi 27 and name N",
+    "d29_n": "chain B and resi 29 and name N",
+    "d29_ca": "chain B and resi 29 and name CA",
+    "d29_h": "chain B and resi 29 and hydro and nbr. name N",
+}}.items():
+    values = []
+    cmd.iterate(sel, "values.append(s.cartoon_side_chain_helper)", space={{"values": values}})
+    helper[label] = values
+objects = cmd.get_names("objects")
+emit({{
+    "rows": rows,
+    "helper": helper,
+    "objects": objects,
+    "enabled": cmd.get_names("objects", enabled_only=1),
+    "groups": {{n: group_of(n) for n in objects if n.startswith("interactions")}},
+}})
+"""
+
+
+@pytest.fixture(scope="module")
+def hsg(tmp_path_factory):
+    return probe(tmp_path_factory.mktemp("hsg"), HSG_BODY)
+
+
+def _hbond(rows, side1, side2):
+    """The hbond rows whose side-1 labels contain ``side1`` and side-2 labels contain ``side2``."""
+    return [
+        r
+        for r in rows
+        if r["class"] == "hbond" and any(side1 in a for a in r["atoms1"]) and any(side2 in a for a in r["atoms2"])
+    ]
+
+
+def test_1hsg_hbonds(hsg):
+    rows = hsg["rows"]
+    # Only this contact reaches Medium with the prep from using-pymol: h_add orients the ligand's OH
+    # and the protein's NH hydrogens, so the others fall in the Poor bands or fail H...A-X >= 90.
+    [gly27] = _hbond(rows, "B/MK1 902/H03", "B/GLY 27/O")
+    assert gly27["grade"] in GOOD_OR_MEDIUM
+    [arg8] = _hbond(rows, "B/ARG 8/H06", "B/MK1 902/N5") or _hbond(rows, "B/MK1 902/N5", "B/ARG 8/H06")
+    assert arg8["grade"] == "poor"
+    [asp29] = _hbond(rows, "B/MK1 902/O4", "B/ASP 29/H01")
+    assert asp29["grade"] == "poor"
+    # Asp25 OD2 is 2.93 A from the ligand OH, but its H...OD2-CG angle is 89 degrees, below the 90 floor.
+    assert not _hbond(rows, "B/MK1 902/H02", "ASP 25/OD2")
+
+
+def test_1hsg_backbone_overrides(hsg):
+    helper = hsg["helper"]
+    for key in ("g27_c", "g27_o", "g27_ca"):
+        assert helper[key] == [False], key
+    # The Gly27 N is not an endpoint, so it keeps the global value (on).
+    assert helper["g27_n"] == [True]
+    # Spec (Decisions): Poor interactions do not trigger the override; the Asp29 N-H contact is Poor.
+    for key in ("d29_n", "d29_ca", "d29_h"):
+        assert helper[key] == [True], key
+
+
+def test_1hsg_poor_objects_disabled(hsg):
+    poor = [n for n in hsg["objects"] if n.endswith("_poor")]
+    assert poor
+    for name in poor:
+        assert hsg["groups"][name] == "interactions"
+        assert name not in hsg["enabled"]
+    shown = [n for n in hsg["objects"] if n.startswith("interactions_") and n not in poor]
+    assert shown
+    for name in shown:
+        assert name in hsg["enabled"]
+
+
+def test_1hsg_chain_timing(tmp_path):
+    body = f"""
+cmd.load({str(DATA / "1hsg.cif")!r}, "hsg")
+prep("MK1")
+start = time.perf_counter()
+cmd.do("interactions chain A and polymer.protein, chain B and polymer.protein")
+emit({{"seconds": time.perf_counter() - start}})
+"""
+    seconds = probe(tmp_path, body)["seconds"]
+    print(f"chain A vs chain B: {seconds:.2f} s")
+    assert seconds < 30
+
+
+# --- the second entries -------------------------------------------------------------------------
+
+SITE_BODY = """
+cmd.load({path!r}, "site_entry")
+prep({resn!r}, extra={extra!r})
+cmd.select("lig", "resn {resn}")
+cmd.select("site", "byres (polymer.protein within 5 of resn {resn})")
+rows = interactions("lig", "site", quiet=1)
+emit(rows)
+"""
+
+
+def _entry_rows(tmp_path_factory, name, resn, extra=()):
+    body = SITE_BODY.format(path=str(DATA / f"{name}_site.cif"), resn=resn, extra=tuple(extra))
+    return probe(tmp_path_factory.mktemp(name), body)
+
+
+@pytest.fixture(scope="module")
+def eqc_rows(tmp_path_factory):
+    return _entry_rows(tmp_path_factory, "3eqc", "3BM")
+
+
+@pytest.fixture(scope="module")
+def ptb_rows(tmp_path_factory):
+    # PDB gives benzamidine no formal charge; without one h_add makes an uncharged amidine.
+    return _entry_rows(tmp_path_factory, "3ptb", "BEN", extra=["resn BEN and name N1"])
+
+
+@pytest.mark.parametrize("kind", ["halogen", "pi_pi"])
+def test_3eqc_classes(eqc_rows, kind):
+    assert [r for r in eqc_rows if r["class"] == kind and r["grade"] in GOOD_OR_MEDIUM]
+
+
+def test_3eqc_ligand_site_has_no_metal_row(eqc_rows):
+    # The Mg is held by Asn195 and Asp208 only, so the ligand does not coordinate it.
+    assert not [r for r in eqc_rows if r["class"] == "metal"]
+
+
+def test_3ptb_salt_bridge(ptb_rows):
+    assert [r for r in ptb_rows if r["class"] == "salt_bridge" and r["grade"] in GOOD_OR_MEDIUM]
+
+
+# --- the hand-built adapter-contract structures -------------------------------------------------
+
+
+def _load(name: str, obj: str = "m") -> str:
+    return f"""
+cmd.load({str(DATA / "interactions" / name)!r}, {obj!r})
+cmd.select("lig", "chain L")
+cmd.select("site", "chain A")
+"""
+
+
+ROW_KEYS = ["atoms1", "atoms2", "class", "drawn", "grade", "measures", "note", "object", "via"]
+
+
+def test_typed_command_and_rerun(tmp_path):
+    body = (
+        _load("hbond_pair.pdb")
+        + """
+cmd.do("interactions lig, site")
+cmd.do("interactions lig, site")
+buffer = io.StringIO()
+with contextlib.redirect_stdout(buffer):
+    rows = interactions("lig", "site", quiet=1)
+quiet_output = buffer.getvalue()
+buffer = io.StringIO()
+with contextlib.redirect_stdout(buffer):
+    interactions("lig", "site", quiet=0)
+loud_output = buffer.getvalue()
+names = cmd.get_names("all")
+emit({"names": names, "rows": rows, "quiet": quiet_output, "loud": loud_output})
+"""
+    )
+    out = probe(tmp_path, body)
+    assert out["names"].count("interactions") == 1
+    assert out["names"].count("interactions_hbond") == 1
+    assert out["rows"]
+    for row in out["rows"]:
+        assert sorted(row) == ROW_KEYS
+    assert "grade" not in out["quiet"]
+    assert out["loud"].lstrip().startswith("class")
+
+
+def test_heavy_flag_typed(tmp_path):
+    body = (
+        _load("hbond_pair.pdb")
+        + """
+cmd.do("interactions lig, site, heavy=0")
+hydrogen = endpoints("interactions_hbond")
+cmd.do("interactions lig, site, heavy=1")
+heavy = endpoints("interactions_hbond")
+emit({"h": hydrogen, "n": heavy})
+"""
+    )
+    out = probe(tmp_path, body)
+    # Each dash has one donor-side end and one acceptor end (O here).
+    assert out["h"].count("H") == 2
+    assert out["n"].count("H") == 0
+    assert out["n"].count("N") == 2
+
+
+def test_labels_hidden_and_centroids_hidden(tmp_path):
+    body = (
+        _load("stack.pdb")
+        + """
+cmd.do("interactions lig, site")
+# The third field of the object header is the bitmask of shown representations; labels are bit 3.
+mask = cmd.get_session("interactions_pi_pi", partial=1)["names"][0][5][0][3]
+emit({
+    "names": cmd.get_names("objects"),
+    "enabled": cmd.get_names("objects", enabled_only=1),
+    "labels_shown": bool(mask & 8),
+})
+"""
+    )
+    out = probe(tmp_path, body)
+    assert "interactions_centroids" in out["names"]
+    # The script hides the centroid pseudoatoms by disabling their object.
+    assert "interactions_centroids" not in out["enabled"]
+    assert not out["labels_shown"]
+
+
+def test_external_zinc_and_ungraded_magnesium(tmp_path):
+    body = (
+        _load("zinc_site.pdb")
+        + """
+emit(interactions("lig", "site", quiet=1))
+"""
+    )
+    rows = probe(tmp_path, body)
+    zinc = [r for r in rows if r["class"] == "metal" and any("ZN" in v for v in r["via"])]
+    labels = sorted(a for r in zinc for a in r["atoms1"] + r["atoms2"])
+    assert labels == ["A/HIS 1/NE2", "L/LIG 1/O1"]
+    assert all(r["grade"] == "good" for r in zinc)
+    magnesium = [r for r in rows if r["class"] == "metal" and r["grade"] == "ungraded"]
+    assert magnesium
+    for row in magnesium:
+        assert any("MG" in v for v in row["via"])
+        assert row["drawn"] is False
+        assert row["object"] is None
+
+
+def test_current_state_used(tmp_path):
+    body = f"""
+cmd.load({str(DATA / "interactions" / "hbond_pair.pdb")!r}, "m")
+cmd.create("pair", "m", 1, 1)
+cmd.create("pair", "m", 1, 2)
+cmd.delete("m")
+cmd.translate([10, 0, 0], "pair and chain L", state=2)
+cmd.select("lig", "pair and chain L")
+cmd.select("site", "pair and chain A")
+counts = {{}}
+for frame in (1, 2):
+    cmd.frame(frame)
+    rows = interactions("lig", "site", quiet=1)
+    counts[frame] = len([r for r in rows if r["class"] == "hbond"])
+emit(counts)
+"""
+    counts = probe(tmp_path, body)
+    assert counts["1"] > 0
+    assert counts["2"] == 0
+
+
+def test_unknown_class_error_reported(tmp_path):
+    body = (
+        _load("hbond_pair.pdb")
+        + """
+buffer = io.StringIO()
+with contextlib.redirect_stdout(buffer):
+    cmd.do("interactions lig, site, classes=hbnd")
+emit({"output": buffer.getvalue(), "names": cmd.get_names("all")})
+"""
+    )
+    out = probe(tmp_path, body)
+    assert "hbond" in out["output"]
+    assert "hbnd" in out["output"]
+    assert "interactions" not in out["names"]
