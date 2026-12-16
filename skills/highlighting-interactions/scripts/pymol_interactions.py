@@ -125,8 +125,10 @@ def plane_deviation(points: Sequence[Vec]) -> float:
 class Atom:
     """One atom as the classifier sees it, independent of PyMOL.
 
-    ``side`` is 0 for context atoms, 1 or 2 for the two selections, and 3 for atoms in
-    both.
+    ``side`` is 0 for atoms reached only through the one-bond extension (geometry
+    partners, never participants), 1 or 2 for the two selections, and 3 for external
+    waters and metals outside both selections (participants only for ``water_bridge``
+    and ``metal``).
     """
 
     key: AtomKey
@@ -172,8 +174,8 @@ class Structure:
         return [a for a in self.bonded(atom) if a.elem == "H"]
 
     def side(self, n: int) -> list[Atom]:
-        """Return the atoms in selection ``n``; side 3 atoms belong to both 1 and 2."""
-        return [a for a in self.atoms if a.side == n or (a.side == 3 and n in (1, 2))]  # noqa: PLR2004
+        """Return the atoms whose ``side`` is exactly ``n``."""
+        return [a for a in self.atoms if a.side == n]
 
 
 def grade_value(bands: Bands, value: float) -> str | None:

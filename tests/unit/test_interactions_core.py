@@ -57,6 +57,7 @@ def test_structure_lookup_and_neighbours():
         atom(1, "C", (0, 0, 0), side=1, name="CA", resn="ASP", resi="29", chain="B"),
         atom(2, "O", (1.2, 0, 0), side=1),
         atom(3, "H", (0, 1, 0), side=1),
+        atom(4, "O", (5, 5, 5), side=3, resn="HOH", water=True),
     ]
     bond(atoms, 0, 1, 2)
     bond(atoms, 0, 2)
@@ -68,6 +69,7 @@ def test_structure_lookup_and_neighbours():
     assert [a.key for a in s.hydrogens(atoms[0])] == [("m", 3)]
     assert len(s.side(1)) == 3
     assert s.side(2) == []
+    assert [a.key for a in s.side(3)] == [("m", 4)]
 
 
 def test_script_compiles_under_python_310():
