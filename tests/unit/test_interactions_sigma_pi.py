@@ -185,6 +185,11 @@ def test_chalcogen_needs_pyridine_type_n(substituent, rows):
     assert len(_chal_rows(n_substituent=substituent)) == rows
 
 
+def test_chalcogen_ignores_a_metal_bonded_to_the_ring_n():
+    # Explicit LINK/CONECT metal bonds must not count as a covalent neighbour of the azole N.
+    assert len(_chal_rows(n_substituent="Zn")) == 1
+
+
 def test_chalcogen_row_shape_and_sides():
     m, s, grid, atoms = chalcogen_contact()
     (row,) = m.detect_chalcogen(s, grid)

@@ -1975,12 +1975,13 @@ def is_electron_poor(s: Structure, ring: Ring) -> bool:
 def _is_pyridine_type_n(s: Structure, a: Atom) -> bool:
     """Return whether ``a`` is a ring N with two heavy neighbours, both in one of its rings, and no hydrogen.
 
+    Metals bonded to the N (explicit coordination) are not neighbours here.
     The count is the one perception gives, so Kekule, aromatic-order and order-less rings agree. A
     pyrrole-type N carries an H or a third heavy neighbour and fails.
     """
     if a.elem.upper() != "N" or hydrogen_count(s, a) != 0:
         return False
-    heavy = s.heavy_neighbors(a)
+    heavy = _covalent_heavy(s, a)
     if len(heavy) != _RING_DEGREE:
         return False
     wanted = {n.key for n in heavy}
