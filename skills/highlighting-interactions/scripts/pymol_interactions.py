@@ -522,6 +522,31 @@ CRITERIA: dict[str, dict[str, Bands]] = {
         "oop": (("good", 0.0, 25.0), ("medium", 25.0, 40.0), ("poor", 40.0, 90.0)),
     },
     "salt_bridge": {},
+    "halogen": {
+        # R_XB above 1.0 is Poor only while X...A is within _HALOGEN_MAX_D.
+        "r_xb": (("poor", 0.0, 0.8), ("good", 0.8, 0.95), ("medium", 0.95, 1.0), ("poor", 1.0, _INF)),
+        "theta1": (("poor", 140.0, 145.0), ("medium", 145.0, 160.0), ("good", 160.0, 180.0)),
+        "theta2": (
+            ("poor", 0.0, 90.0),
+            ("medium", 90.0, 100.0),
+            ("good", 100.0, 140.0),
+            ("medium", 140.0, 155.0),
+            ("poor", 155.0, 180.0),
+        ),
+    },
+    "pi_pi": {
+        "parallel_dcc": (("poor", 0.0, 3.6), ("good", 3.6, 4.0), ("medium", 4.0, 4.4), ("poor", 4.4, 5.5)),
+        "parallel_offset": (("medium", 0.0, 1.2), ("good", 1.2, 2.0), ("medium", 2.0, 2.5), ("poor", 2.5, 3.5)),
+        "parallel_angle": (("good", 0.0, 20.0), ("medium", 20.0, 30.0)),
+        "t_dcc": (("poor", 0.0, 4.6), ("good", 4.6, 5.2), ("medium", 5.2, 5.5), ("poor", 5.5, 6.0)),
+        "t_angle": (("poor", 50.0, 60.0), ("medium", 60.0, 70.0), ("good", 70.0, 90.0)),
+        # The spec gives "<=2.0" for every grade, so the T-shaped offset only gates the row.
+        "t_offset": (("good", 0.0, 2.0),),
+    },
+    "cation_pi": {
+        "d": (("poor", 0.0, 3.4), ("good", 3.4, 4.2), ("medium", 4.2, 5.0), ("poor", 5.0, 6.0)),
+        "angle": (("good", 0.0, 25.0), ("medium", 25.0, 40.0), ("poor", 40.0, 60.0)),
+    },
 }
 
 # Salt-bridge rule edges (angstrom): Good below MIN_GOOD and CEN_GOOD; Medium between
@@ -536,6 +561,16 @@ _HBOND_SEARCH_RADIUS = max(high for _g, _low, high in CRITERIA["hbond"]["h_a"])
 _STEINER_SHORT = 2.5
 _SHORT_H_A = 1.6
 _PLANE_ANGLE = 90.0
+
+BONDI: dict[str, float] = {"CL": 1.75, "BR": 1.85, "I": 1.98, "N": 1.55, "O": 1.52, "S": 1.80}
+_HALOGEN_DONORS = frozenset({"CL", "BR", "I"})
+# Maximum X...A distance of a halogen bond (PLIP's cap); it also bounds the grid search.
+_HALOGEN_MAX_D = 4.0
+_PI_MAX_DCC = 6.0
+_PI_SHORT_PARALLEL = 3.6
+_PI_SHORT_T = 4.6
+_PI_SANDWICH_OFFSET = 1.2
+_CATION_PI_SHORT = 3.4
 
 
 def grade_hbond(
@@ -706,9 +741,152 @@ def detect_salt_bridge(s: Structure, grid: Grid) -> list[Interaction]:
     return rows
 
 
+def _badness(bands: Bands, value: float) -> int:
+    """Return the rank of the grade of ``value`` (higher is worse); a value outside every band ranks worst."""
+    grade = grade_value(bands, value)
+    return _INTERACTION_GRADES.index(grade) if grade else len(_INTERACTION_GRADES)
+
+
+def detect_halogen(s: Structure, grid: Grid) -> list[Interaction]:
+    """Return one row per Cl, Br or I donor and N, O or S acceptor pair across sides 1 and 2.
+
+    theta1 is measured at the halogen from its carbon and theta2 at the acceptor from each
+    of its heavy neighbours; the worst angle of each counts. Neighbours on side 0 supply
+    geometry only. The drawn ends are the halogen and the acceptor.
+    """
+    bands = CRITERIA["halogen"]
+    rows: list[Interaction] = []
+    for x in sorted(
+        (a for a in s.atoms if a.side in (1, 2) and a.elem.upper() in _HALOGEN_DONORS), key=lambda a: a.key
+    ):
+        carbons = s.heavy_neighbors(x)
+        if not carbons:
+            continue
+        for acc in sorted(grid.near(x.coord, _HALOGEN_MAX_D), key=lambda a: a.key):
+            if acc.side != 3 - x.side or acc.elem.upper() not in ("N", "O", "S") or not is_acceptor(s, acc):
+                continue
+            d = dist(x.coord, acc.coord)
+            r_xb = d / (BONDI[x.elem.upper()] + BONDI[acc.elem.upper()])
+            theta1 = max(
+                (angle(c.coord, x.coord, acc.coord) for c in carbons), key=lambda v: _badness(bands["theta1"], v)
+            )
+            theta2s = [angle(x.coord, acc.coord, b.coord) for b in s.heavy_neighbors(acc)]
+            grades = [grade_value(bands["r_xb"], r_xb), grade_value(bands["theta1"], theta1)]
+            grades.extend(grade_value(bands["theta2"], t) for t in theta2s)
+            grade = worst(grades)
+            if grade is None:
+                continue
+            measures = {"d": d, "r_xb": r_xb, "theta1": theta1}
+            if theta2s:
+                measures["theta2"] = max(theta2s, key=lambda v: _badness(bands["theta2"], v))
+            labels1, labels2 = ((x.label(),), (acc.label(),)) if x.side == 1 else ((acc.label(),), (x.label(),))
+            end1, end2 = (x.key, acc.key) if x.side == 1 else (acc.key, x.key)
+            rows.append(Interaction("halogen", grade, labels1, labels2, measures, "", end1, end2))
+    return rows
+
+
+def _ring_pair_row(r1: Ring, r2: Ring) -> Interaction | None:
+    bands = CRITERIA["pi_pi"]
+    v = sub(r2.center, r1.center)
+    dcc = norm(v)
+    if dcc >= _PI_MAX_DCC:
+        return None
+    plane = vector_angle(r1.normal, r2.normal)
+    plane = min(plane, 180.0 - plane)
+    offset = min(norm(sub(v, scale(n, dot(v, n)))) for n in (r1.normal, r2.normal))
+    notes: list[str] = []
+    angle_grade = grade_value(bands["parallel_angle"], plane)
+    if angle_grade is not None:
+        grades = [
+            angle_grade,
+            grade_value(bands["parallel_dcc"], dcc),
+            grade_value(bands["parallel_offset"], offset),
+        ]
+        if dcc < _PI_SHORT_PARALLEL:
+            notes.append("short")
+        if offset < _PI_SANDWICH_OFFSET:
+            notes.append("sandwich")
+    else:
+        # The folded angle ends at 90, which the generic 180-degree rule does not cover.
+        grades = [
+            grade_value(bands["t_angle"], min(plane, math.nextafter(_PLANE_ANGLE, 0.0))),
+            grade_value(bands["t_dcc"], dcc),
+            grade_value(bands["t_offset"], offset),
+        ]
+        if dcc < _PI_SHORT_T:
+            notes.append("short")
+    grade = worst(grades)
+    if grade is None:
+        return None
+    measures = {"dcc": dcc, "offset": offset, "plane_angle": plane}
+    return Interaction(
+        "pi_pi",
+        grade,
+        (r1.label(),),
+        (r2.label(),),
+        measures,
+        "; ".join(notes),
+        Centroid(r1.label(), r1.center),
+        Centroid(r2.label(), r2.center),
+    )
+
+
+def detect_pi_pi(s: Structure, grid: Grid) -> list[Interaction]:  # noqa: ARG001  # ring pairs are few, so no grid
+    """Return one row per ring pair across sides 1 and 2 that stacks or forms a T.
+
+    A fused system gives one row per ring that passes. The drawn ends are the ring centroids.
+    """
+    rows: list[Interaction] = []
+    for r1 in _cached_rings(s, 1):
+        for r2 in _cached_rings(s, 2):
+            row = _ring_pair_row(r1, r2)
+            if row is not None:
+                rows.append(row)
+    return rows
+
+
+def detect_cation_pi(s: Structure, grid: Grid) -> list[Interaction]:  # noqa: ARG001  # groups and rings are few, so no grid
+    """Return one row per cationic group and aromatic ring pair on opposite sides.
+
+    The group is located at its centroid. The drawn cation end is the group atom nearest
+    that centroid; the ring end is the ring centroid.
+    """
+    bands = CRITERIA["cation_pi"]
+    rows: list[Interaction] = []
+    for cation_side in (1, 2):
+        for group in (g for g in charged_groups(s, cation_side) if g.charge > 0):
+            nearest = min(group.atoms, key=lambda a: dist(a.coord, group.center))
+            group_labels = tuple(a.label() for a in group.atoms)
+            for ring in _cached_rings(s, 3 - cation_side):
+                v = sub(group.center, ring.center)
+                d = norm(v)
+                ring_angle = vector_angle(ring.normal, v)
+                ring_angle = min(ring_angle, 180.0 - ring_angle)
+                grade = worst([grade_value(bands["d"], d), grade_value(bands["angle"], ring_angle)])
+                if grade is None:
+                    continue
+                note = "short" if d < _CATION_PI_SHORT else ""
+                ring_end = Centroid(ring.label(), ring.center)
+                measures = {"d": d, "angle": ring_angle}
+                ring_labels = (ring.label(),)
+                if cation_side == 1:
+                    row = Interaction(
+                        "cation_pi", grade, group_labels, ring_labels, measures, note, nearest.key, ring_end
+                    )
+                else:
+                    row = Interaction(
+                        "cation_pi", grade, ring_labels, group_labels, measures, note, ring_end, nearest.key
+                    )
+                rows.append(row)
+    return rows
+
+
 # Each detector is called as ``fn(structure, grid)``; ``detect_hbond`` also takes the
 # keyword ``heavy``, which the adapter passes only to the detectors that accept it.
 DETECTORS: dict[str, Callable[..., list[Interaction]]] = {
     "hbond": detect_hbond,
     "salt_bridge": detect_salt_bridge,
+    "halogen": detect_halogen,
+    "pi_pi": detect_pi_pi,
+    "cation_pi": detect_cation_pi,
 }
