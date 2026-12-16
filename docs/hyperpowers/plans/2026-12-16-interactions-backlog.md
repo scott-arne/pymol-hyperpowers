@@ -198,7 +198,7 @@ Validates the spec's three assumptions. Assumption: `cmd.set_name` on a pseudoat
 
 **Risk tier:** standard — rewrites how the command replaces its output
 
-**Depends on:** Task 5 (its rename probe must pass)
+**Depends on:** Task 5
 
 **Files:**
 - Modify: `skills/highlighting-interactions/scripts/pymol_interactions.py` (`draw` ~2701-2760, `interactions` ~2920)
