@@ -333,16 +333,22 @@ def _ring_only(s: Structure, a: Atom, members: set[AtomKey]) -> bool:
 
 
 def _ring_n_overrides(s: Structure) -> dict[AtomKey, tuple[int, bool]]:
-    """Return ``(count, tautomer unknown)`` for each ring N that the ring rules decide.
+    """Return ``(count, tautomer unknown)`` for each ring N or C that the ring rules decide.
 
     PyMOL's Kekule orders pick a histidine tautomer arbitrarily and aromatic flags give none,
-    so the bond-order count is unreliable for these N and the ring decides instead.
+    so the bond-order count is unreliable for these N and the ring decides instead. In a ring
+    found without bond orders, single-bond counting would also give each ring C a spare H, so
+    a ring C counts the one aromatic H that 3 minus its heavy neighbours leaves.
     """
     if s.ring_n_overrides is not None:
         return s.ring_n_overrides
     found: dict[AtomKey, tuple[int, bool]] = {}
     for ring in perception_rings(s):
         members = {m.key for m in ring.atoms}
+        if all(o == 1 for m in ring.atoms for k, o in m.neighbors if k in members):
+            for m in ring.atoms:
+                if m.elem.upper() == "C":
+                    found.setdefault(m.key, (max(0, _RING_DEGREE + 1 - len(_covalent_heavy(s, m))), False))
         ring_n = [m for m in ring.atoms if m.elem.upper() == "N" and _ring_only(s, m, members)]
         if len(ring.atoms) == _FIVE_RING:
             chalcogen = any(m.elem.upper() in ("O", "S") and _ring_only(s, m, members) for m in ring.atoms)
@@ -377,7 +383,8 @@ def _count_and_flag(s: Structure, a: Atom) -> tuple[int, bool]:
     elem = a.elem.upper()
     if elem == "C":
         placed = len(s.hydrogens(a)) if s.hydrogen_mode != "heavy" else 0
-        result = (placed, False) if placed else (_implicit_count(s, a), False)
+        override = None if placed else _ring_n_overrides(s).get(a.key)
+        result = (placed, False) if placed else override or (_implicit_count(s, a), False)
     elif elem in ("N", "O", "S"):
         if _uses_placed_hydrogens(s, a):
             result = (len(s.hydrogens(a)), False)

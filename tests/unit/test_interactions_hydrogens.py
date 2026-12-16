@@ -850,3 +850,51 @@ def _tilted(m, direction, angle, ref):
     perpendicular = m.scale(perpendicular, 1.0 / m.norm(perpendicular))
     radians = math.radians(angle)
     return m.add(m.scale(u, math.cos(radians)), m.scale(perpendicular, math.sin(radians)))
+
+
+def _benzene_counts(orders, *, toluene=False, mode="auto"):
+    m = load_script()
+    atoms = _ring(["C"] * 6, orders)
+    if toluene:
+        atoms.append(atom(10, "C", (2.9, 0.0, 0.0), side=1, name="CM"))
+        bond(atoms, 0, 6, 1)
+    s = m.Structure(atoms, mode)
+    assert m.perception_rings(s)
+    return [m.hydrogen_count(s, a) for a in atoms]
+
+
+@pytest.mark.parametrize("mode", ["auto", "heavy"])
+def test_order_less_benzene_carbons_count_one(mode):
+    assert _benzene_counts([1] * 6, mode=mode) == [1] * 6
+
+
+def test_order_less_toluene_ipso_counts_zero():
+    counts = _benzene_counts([1] * 6, toluene=True)
+    assert counts[0] == 0
+    assert counts[1:6] == [1] * 5
+
+
+def test_order_less_five_ring_carbons_count_one():
+    m = load_script()
+    atoms = _ring(["N", "C", "C", "C", "C"], [1] * 5)
+    s = m.Structure(atoms)
+    assert m.perception_rings(s)
+    assert [m.hydrogen_count(s, a) for a in atoms[1:]] == [1, 1, 1, 1]
+
+
+def test_kekule_benzene_carbon_counts_unchanged():
+    assert _benzene_counts([2, 1, 2, 1, 2, 1]) == [1] * 6
+    assert _benzene_counts([2, 1, 2, 1, 2, 1], toluene=True)[0] == 0
+
+
+def test_placed_h_on_order_less_ring_carbon_wins():
+    m = load_script()
+    atoms = _ring(["C"] * 6, [1] * 6)
+    atoms.append(atom(10, "H", (2.5, 0.0, 0.0), side=1, name="H0"))
+    atoms.append(atom(11, "H", (2.5, 1.0, 0.0), side=1, name="H1"))
+    bond(atoms, 0, 6)
+    bond(atoms, 0, 7)
+    s = m.Structure(atoms)
+    # C0 has two placed H, so the placed count wins; C1 has none and takes the ring rule.
+    assert m.hydrogen_count(s, atoms[0]) == 2
+    assert m.hydrogen_count(s, atoms[1]) == 1

@@ -63,8 +63,8 @@ def _nudged(build, measure, edge):
     raise AssertionError(f"could not place a value on {edge}")
 
 
-def _benzene(first, center, normal, *, side, resn="PHE"):
-    """Return the six aromatic carbons of a benzene ring (radius 1.39) with Kekule bonds."""
+def _benzene(first, center, normal, *, side, resn="PHE", kekule=True):
+    """Return the six aromatic carbons of a benzene ring (radius 1.39), Kekule bonded unless ``kekule`` is false."""
     m = load_script()
     ref = (1.0, 0.0, 0.0) if abs(normal[0]) < 0.9 else (0.0, 1.0, 0.0)
     u = m.cross(normal, ref)
@@ -76,7 +76,7 @@ def _benzene(first, center, normal, *, side, resn="PHE"):
         point = m.add(center, m.add(m.scale(u, 1.39 * math.cos(t)), m.scale(w, 1.39 * math.sin(t))))
         atoms.append(atom(first + k, "C", point, side=side, name=f"C{k}", resn=resn))
     for k in range(6):
-        bond(atoms, k, (k + 1) % 6, 2 if k % 2 == 0 else 1)
+        bond(atoms, k, (k + 1) % 6, 2 if kekule and k % 2 == 0 else 1)
     return atoms
 
 
@@ -695,3 +695,35 @@ def test_detectors_registered_and_valid():
     for name in ("aromatic_hbond", "ch_pi", "cf_carbonyl", "n_pi_star"):
         assert name in m.valid_classes()
         assert name in m.DETECTORS
+
+
+# ------------------------------------- hydrogen-free rings with every bond order 1
+
+
+@pytest.mark.parametrize("mode", ["auto", "heavy"])
+def test_aromatic_hbond_from_order_less_hydrogen_free_ring(mode):
+    m = load_script()
+    ring = _benzene(0, (0.0, -1.39, 0.0), (0.0, 0.0, 1.0), side=1, resn="LIG", kekule=False)
+    # The ring C0 sits at the origin with its radial (virtual) H on +y; the acceptor lies off the ring plane
+    # at a C-H...O angle of 150 degrees.
+    acceptor = atom(6, "O", (0.0, CH + 2.4 * math.cos(math.radians(30.0)), 1.2), side=2, name="O", resn="ACC")
+    carbon = atom(7, "C", (1.0, CH + 3.0, 2.0), side=2, name="CX", resn="ACC")
+    atoms = [*ring, acceptor, carbon]
+    bond(atoms, 6, 7, 2)
+    s = m.Structure(atoms, mode)
+    assert m.hydrogen_count(s, ring[0]) == 1
+    rows = m.detect_aromatic_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    assert [(r.end1, r.end2) for r in rows] == [(ring[0].key, acceptor.key)]
+    assert "virtual H" in rows[0].note
+
+
+@pytest.mark.parametrize("mode", ["auto", "heavy"])
+def test_ch_pi_from_order_less_hydrogen_free_ring(mode):
+    m = load_script()
+    donor = _benzene(0, (0.0, -1.39, 0.0), (0.0, 0.0, 1.0), side=1, resn="LIG", kekule=False)
+    # A second ring face-on to the virtual H of C0, which points along +y from the origin.
+    target = _benzene(6, (0.0, 3.7, 0.0), (0.0, 1.0, 0.0), side=2)
+    s = m.Structure([*donor, *target], mode)
+    rows = m.detect_ch_pi(s, m.Grid(s.side(1) + s.side(2)))
+    assert donor[0].key in {r.end1 for r in rows}
+    assert {r.kind for r in rows} == {"ch_pi"}
