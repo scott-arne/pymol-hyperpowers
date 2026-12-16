@@ -442,6 +442,48 @@ def test_draw_clash_objects():
     assert not any(c[0] == "disable" for c in stub.calls)
 
 
+def test_draw_clash_colours_per_object():
+    m = load_script()
+    rows = [
+        m.Interaction("clash", "bad", ("A/X 1/C",), ("B/Y 2/C",), {"d": 2.9}, "", ("m", 1), ("m", 2)),
+        m.Interaction("clash", "ugly", ("A/X 1/C",), ("B/Y 2/C",), {"d": 2.0}, "", ("m", 1), ("m", 2)),
+    ]
+    stub = StubCmd()
+    m.draw(stub, "t", rows, _structure())
+    assert ("set_color", ("hp_clash_ugly", [255, 0, 0]), {}) in stub.calls
+    assert ("set", ("dash_color", "hp_clash_bad", "t_clash_bad"), {}) in stub.calls
+    assert ("set", ("dash_color", "hp_clash_ugly", "t_clash_ugly"), {}) in stub.calls
+    group = next(c for c in stub.calls if c[0] == "group")
+    assert "t_clash_bad" in group[1][1]
+    assert "t_clash_ugly" in group[1][1]
+
+
+def test_draw_water_bridge_is_two_dashes_to_the_water():
+    m = load_script()
+    row = m.Interaction(
+        "water_bridge",
+        "good",
+        ("A/X 1/N",),
+        ("B/Y 2/O",),
+        {"leg1": 2.8, "leg2": 2.9},
+        "",
+        ("m", 1),
+        ("m", 2),
+        (("m", 3),),
+    )
+    metal = m.Interaction("metal", "good", ("A/X 1/O",), (), {"d": 2.1}, "", ("m", 1), ("m", 4), (("m", 4),))
+    stub = StubCmd()
+    mapping = m.draw(stub, "t", [row, metal], _structure())
+    assert mapping == {0: "t_water_bridge", 1: "t_metal"}
+    distances = [c[1] for c in stub.calls if c[0] == "distance"]
+    assert distances == [
+        ("t_water_bridge", "(m and index 1)", "(m and index 3)"),
+        ("t_water_bridge", "(m and index 2)", "(m and index 3)"),
+        ("t_metal", "(m and index 1)", "(m and index 4)"),
+    ]
+    assert ("set_color", ("hp_water_bridge", [0, 0, 255]), {}) in stub.calls
+
+
 def test_draw_without_rows_deletes_only():
     m = load_script()
     stub = StubCmd()

@@ -884,6 +884,14 @@ CRITERIA: dict[str, dict[str, Bands]] = {
             ("poor", 0.50, 0.75),
         ),
     },
+    # The spec grades each water-bridge leg by distance and gates a donor leg on PLIP's
+    # D-H...Ow >= 100, so the angle only gates the row.
+    "water_bridge": {
+        "leg": (("medium", 2.5, 2.6), ("good", 2.6, 3.0), ("medium", 3.0, 3.3), ("poor", 3.3, 4.1)),
+        "theta": (("good", 100.0, 180.0),),
+    },
+    # The ratio is the distance over the sum of the PyMOL vdW radii.
+    "clash": {"ratio": (("ugly", 0.0, 0.75), ("bad", 0.75, 0.89))},
 }
 
 # Salt-bridge rule edges (angstrom): Good below MIN_GOOD and CEN_GOOD; Medium between
@@ -2057,6 +2065,185 @@ def detect_anion_pi(s: Structure, grid: Grid) -> list[Interaction]:  # noqa: ARG
     return rows
 
 
+_WATER_LEG_RADIUS = _outer_edge(CRITERIA["water_bridge"]["leg"])
+_CLASH_RATIO_MAX = _outer_edge(CRITERIA["clash"]["ratio"])
+_CLASH_BOND_DEPTH = 3
+_POLAR_ELEMENTS = ("N", "O")
+
+
+@dataclass
+class _BridgeLeg:
+    """One leg of a water bridge: the atom on side 1 or 2, graded against the water O."""
+
+    atom: Atom
+    grade: str
+    distance: float
+    theta: float | None
+    end: AtomKey
+    labels: tuple[str, ...]
+    virtual: bool
+
+
+def _bridge_leg(s: Structure, a: Atom, water: Atom, *, draw_heavy: bool) -> _BridgeLeg | None:
+    """Grade the leg from ``a`` to the water O, or return ``None`` when it fails a criterion.
+
+    A donor whose hydrogens the mode trusts, or whose virtual H the heavy atoms fix, must have
+    D-H...Ow of at least 100 degrees from its best H. Any other atom is graded by distance alone.
+    """
+    d = dist(a.coord, water.coord)
+    grade = grade_value(CRITERIA["water_bridge"]["leg"], d)
+    if grade is None:
+        return None
+    kind = donor_kind(s, a) if is_donor(s, a) else "rotatable"
+    labels: tuple[str, ...]
+    if kind == "rotatable":
+        return _BridgeLeg(a, grade, d, None, a.key, (a.label(),), False)
+    if kind == "placed":
+        hydrogens = trusted_hydrogens(s, a)
+        best = max(hydrogens, key=lambda h: (angle(a.coord, h.coord, water.coord), h.key))
+        theta = angle(a.coord, best.coord, water.coord)
+        end, labels, virtual = (a.key if draw_heavy else best.key), (a.label(), best.label()), False
+    else:
+        theta = max(angle(a.coord, p, water.coord) for p in virtual_hydrogens(s, a))
+        end, labels, virtual = a.key, (a.label(),), True
+    theta_grade = grade_value(CRITERIA["water_bridge"]["theta"], theta)
+    graded = worst([grade, theta_grade])
+    if graded is None:
+        return None
+    return _BridgeLeg(a, graded, d, theta, end, labels, virtual)
+
+
+def detect_water_bridge(s: Structure, grid: Grid, heavy: bool = False) -> list[Interaction]:
+    """Return one row per side-1 atom, side-3 water O and side-2 atom.
+
+    Each leg is an N or O donor or acceptor within the outer leg distance of the water. The
+    row takes the grade of its worse leg. The measures are ``leg1`` and ``leg2`` and, for a leg
+    from a donor with an H, ``theta1`` and ``theta2``. The water goes in ``side3``, and the legs
+    are drawn from the H (or from the donor heavy atom with ``heavy`` or under ``hydrogens=heavy``)
+    to the water O.
+    """
+    draw_heavy = heavy or s.hydrogen_mode == "heavy"
+    rows: list[Interaction] = []
+    waters = sorted((a for a in s.side(_EXTERNAL_SIDE) if a.elem.upper() == "O"), key=lambda a: a.key)
+    for water in waters:
+        legs: dict[int, list[_BridgeLeg]] = {1: [], 2: []}
+        for a in sorted(grid.near(water.coord, _WATER_LEG_RADIUS), key=lambda a: a.key):
+            if a.side not in legs or a.elem.upper() not in _POLAR_ELEMENTS:
+                continue
+            if not (is_donor(s, a) or is_hbond_acceptor(s, a)):
+                continue
+            leg = _bridge_leg(s, a, water, draw_heavy=draw_heavy)
+            if leg is not None:
+                legs[a.side].append(leg)
+        for leg1 in legs[1]:
+            for leg2 in legs[2]:
+                grade = worst([leg1.grade, leg2.grade])
+                if grade is None:
+                    continue
+                measures = {"leg1": leg1.distance, "leg2": leg2.distance}
+                if leg1.theta is not None:
+                    measures["theta1"] = leg1.theta
+                if leg2.theta is not None:
+                    measures["theta2"] = leg2.theta
+                notes = ["virtual H"] if leg1.virtual or leg2.virtual else []
+                notes.extend(perception_notes(s, [leg1.atom, leg2.atom]))
+                rows.append(
+                    Interaction(
+                        "water_bridge",
+                        grade,
+                        leg1.labels,
+                        leg2.labels,
+                        measures,
+                        compose_note(notes),
+                        leg1.end,
+                        leg2.end,
+                        (water.key,),
+                    )
+                )
+    return rows
+
+
+def _heavy_parent(s: Structure, a: Atom) -> Atom:
+    """Return the heavy atom a hydrogen is bonded to, or ``a`` itself when it is not a hydrogen."""
+    if a.elem.upper() != "H":
+        return a
+    return next((n for n in s.bonded(a) if n.elem.upper() != "H"), a)
+
+
+def _contact_pairs(s: Structure, grid: Grid) -> set[frozenset[AtomKey]]:
+    """Return the atom pairs of every H-bond and salt-bridge row, whichever classes were asked for.
+
+    A row covers its two heavy atoms and each one's hydrogens against the other's heavy atom, so
+    the H of an H-bond and the donor's other hydrogens are included.
+    """
+    pairs: set[frozenset[AtomKey]] = set()
+    for row in [*detect_hbond(s, grid), *detect_salt_bridge(s, grid)]:
+        if isinstance(row.end1, Centroid) or isinstance(row.end2, Centroid):
+            continue
+        p1, p2 = _heavy_parent(s, s.get(row.end1)), _heavy_parent(s, s.get(row.end2))
+        for x in (p1, *s.hydrogens(p1)):
+            pairs.add(frozenset((x.key, p2.key)))
+        for y in (p2, *s.hydrogens(p2)):
+            pairs.add(frozenset((p1.key, y.key)))
+    return pairs
+
+
+def _within_bonds(s: Structure, a: Atom, depth: int) -> set[AtomKey]:
+    """Return the keys of the atoms at most ``depth`` bonds from ``a``, over every atom read."""
+    reached = {a.key}
+    frontier = [a]
+    for _ in range(depth):
+        frontier = [n for x in frontier for n in s.bonded(x) if n.key not in reached]
+        reached.update(n.key for n in frontier)
+    return reached
+
+
+def _is_untrusted_h(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` is a placed H on a donor whose hydrogens the mode does not trust."""
+    if not is_polar_h(s, a):
+        return False
+    parent = _heavy_parent(s, a)
+    return a.key not in {h.key for h in trusted_hydrogens(s, parent)}
+
+
+def detect_clash(s: Structure, grid: Grid) -> list[Interaction]:
+    """Return one row per atom pair across sides 1 and 2 that is closer than the vdW ratios allow.
+
+    The ratio is the distance over the sum of the two PyMOL vdW radii, graded ``ugly`` or ``bad``.
+    Pairs within three bonds (over every atom read), pairs of an H-bond or salt-bridge row, and
+    placed hydrogens that the mode does not trust (those on rotatable donors under ``auto``) are
+    left out. The measures are ``d`` and ``ratio``.
+    """
+    side2 = [a for a in s.side(2) if not (a.elem.upper() == "H" and _is_untrusted_h(s, a))]
+    if not side2:
+        return []
+    allowed = {a.key for a in side2}
+    widest = max(a.vdw for a in side2)
+    contacts: set[frozenset[AtomKey]] | None = None
+    rows: list[Interaction] = []
+    for a in sorted(s.side(1), key=lambda x: x.key):
+        if a.elem.upper() == "H" and _is_untrusted_h(s, a):
+            continue
+        near = [b for b in grid.near(a.coord, _CLASH_RATIO_MAX * (a.vdw + widest)) if b.key in allowed]
+        if not near:
+            continue
+        nearby = _within_bonds(s, a, _CLASH_BOND_DEPTH)
+        for b in sorted(near, key=lambda x: x.key):
+            d = dist(a.coord, b.coord)
+            ratio = d / (a.vdw + b.vdw)
+            grade = grade_value(CRITERIA["clash"]["ratio"], ratio)
+            if grade is None or b.key in nearby:
+                continue
+            if contacts is None:
+                contacts = _contact_pairs(s, grid)
+            if frozenset((a.key, b.key)) in contacts:
+                continue
+            rows.append(
+                Interaction("clash", grade, (a.label(),), (b.label(),), {"d": d, "ratio": ratio}, "", a.key, b.key)
+            )
+    return rows
+
+
 # Each detector is called as ``fn(structure, grid)``; ``detect_hbond`` also takes the
 # keyword ``heavy``, which the adapter passes only to the detectors that accept it.
 DETECTORS: dict[str, Callable[..., list[Interaction]]] = {
@@ -2074,6 +2261,8 @@ DETECTORS: dict[str, Callable[..., list[Interaction]]] = {
     "sulfur_pi": detect_sulfur_pi,
     "anion_pi": detect_anion_pi,
     "n_pi_star": detect_n_pi_star,
+    "water_bridge": detect_water_bridge,
+    "clash": detect_clash,
 }
 
 
@@ -2456,7 +2645,13 @@ def draw(cmd: Any, name: str, rows: Sequence[Interaction], s: Structure) -> dict
         drawn[i] = obj
         if obj is None:
             continue
-        cmd.distance(obj, locate(row.end1), locate(row.end2))
+        if row.kind == "water_bridge":
+            # A bridge is two dashes, each from a leg end to the water O.
+            water = locate(row.side3[0])
+            cmd.distance(obj, locate(row.end1), water)
+            cmd.distance(obj, locate(row.end2), water)
+        else:
+            cmd.distance(obj, locate(row.end1), locate(row.end2))
         cmd.hide("labels", obj)
         colour_of.setdefault(obj, _color_key(row))
     for obj, key in colour_of.items():
