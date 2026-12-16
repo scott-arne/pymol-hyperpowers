@@ -156,6 +156,8 @@ class Structure:
     def __init__(self, atoms: Iterable[Atom]) -> None:
         self.atoms: list[Atom] = list(atoms)
         self._by_key: dict[AtomKey, Atom] = {a.key: a for a in self.atoms}
+        # Ring perception is repeated for every ring-N acceptor query, so it is cached per side.
+        self.ring_cache: dict[int, list[Ring]] = {}
 
     def get(self, key: AtomKey) -> Atom:
         """Return the atom with ``key``."""
@@ -204,3 +206,247 @@ def worst(grades: Iterable[str | None]) -> str | None:
     if not ranks:
         return None
     return _INTERACTION_GRADES[max(ranks)]
+
+
+class Grid:
+    """A spatial hash that finds the atoms near a point without scanning all atoms."""
+
+    def __init__(self, atoms: Iterable[Atom], cell: float = 6.0) -> None:
+        self.cell = cell
+        self._cells: dict[tuple[int, int, int], list[Atom]] = {}
+        for a in atoms:
+            self._cells.setdefault(self._index(a.coord), []).append(a)
+
+    def _index(self, point: Vec) -> tuple[int, int, int]:
+        return (
+            math.floor(point[0] / self.cell),
+            math.floor(point[1] / self.cell),
+            math.floor(point[2] / self.cell),
+        )
+
+    def near(self, point: Vec, radius: float) -> list[Atom]:
+        """Return the atoms within ``radius`` of ``point``; ``radius`` must not exceed the cell size."""
+        cx, cy, cz = self._index(point)
+        found: list[Atom] = []
+        for ix in (cx - 1, cx, cx + 1):
+            for iy in (cy - 1, cy, cy + 1):
+                for iz in (cz - 1, cz, cz + 1):
+                    found.extend(a for a in self._cells.get((ix, iy, iz), ()) if dist(a.coord, point) <= radius)
+        return found
+
+
+METALS: frozenset[str] = frozenset({"NA", "K", "MG", "CA", "MN", "FE", "CO", "NI", "CU", "ZN"})
+
+_RING_SIZES = (5, 6)
+_RING_ELEMENTS = frozenset({"C", "N", "O", "S"})
+_RING_PLANARITY = 0.15
+# Below this summed triangle area (in square angstrom) a polygon has no usable plane.
+_MIN_RING_AREA = 0.1
+_AROMATIC_ORDERS = (2, 4)  # PyMOL reports aromatic bonds as order 4.
+_MAX_ACCEPTOR_N_BONDS = 2
+_MAX_ACCEPTOR_S_HEAVY = 2
+_SP2_NEIGHBOR_COUNT = 3
+
+
+def is_polar_h(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` is a hydrogen bonded to N, O or S."""
+    return a.elem.upper() == "H" and any(n.elem.upper() in ("N", "O", "S") for n in s.bonded(a))
+
+
+def is_donor(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` is an N, O or S carrying a polar hydrogen."""
+    return a.elem.upper() in ("N", "O", "S") and bool(s.hydrogens(a))
+
+
+def is_acceptor(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` can accept a hydrogen bond (or, for S, a halogen bond).
+
+    Every O qualifies. An N qualifies with formal charge 0 or below and at most two
+    bonded atoms, hydrogens included, which excludes amide and ammonium nitrogens. An S
+    qualifies with at most two heavy neighbours and no hydrogen.
+    """
+    elem = a.elem.upper()
+    if elem == "O":
+        return True
+    if elem == "N":
+        return a.formal_charge <= 0 and len(s.bonded(a)) <= _MAX_ACCEPTOR_N_BONDS
+    if elem == "S":
+        return len(s.heavy_neighbors(a)) <= _MAX_ACCEPTOR_S_HEAVY and not s.hydrogens(a)
+    return False
+
+
+def is_sp2_acceptor(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` has a lone-pair plane to check: a carbonyl-like O or an aromatic ring N."""
+    elem = a.elem.upper()
+    if elem == "O":
+        heavy = s.heavy_neighbors(a)
+        return len(heavy) == 1 and len(s.bonded(heavy[0])) == _SP2_NEIGHBOR_COUNT
+    if elem == "N":
+        return any(a.key == m.key for ring in _cached_rings(s, a.side) for m in ring.atoms)
+    return False
+
+
+@dataclass
+class Ring:
+    """An aromatic ring with its centroid and unit plane normal."""
+
+    atoms: tuple[Atom, ...]
+    center: Vec
+    normal: Vec
+
+    def label(self) -> str:
+        """Return ``chain/resn resi/ringN``, for example ``B/PHE 82/ring6``."""
+        first = self.atoms[0]
+        return f"{first.chain}/{first.resn} {first.resi}/ring{len(self.atoms)}"
+
+
+def _cached_rings(s: Structure, side: int) -> list[Ring]:
+    if side not in s.ring_cache:
+        s.ring_cache[side] = aromatic_rings(s, side)
+    return s.ring_cache[side]
+
+
+def _polygon_area(points: Sequence[Vec]) -> float:
+    """Return the area of the polygon, as half the norm of the summed fan cross products."""
+    center = centroid(points)
+    total: Vec = (0.0, 0.0, 0.0)
+    for i, p in enumerate(points):
+        total = add(total, cross(sub(p, center), sub(points[(i + 1) % len(points)], center)))
+    return 0.5 * norm(total)
+
+
+def _find_cycles(members: dict[AtomKey, list[AtomKey]]) -> list[list[AtomKey]]:
+    """Return the shortest cycle through each bond, up to ring size 6, without duplicates."""
+    seen: set[frozenset[AtomKey]] = set()
+    cycles: list[list[AtomKey]] = []
+    max_path = max(_RING_SIZES) - 1
+    for u, neighbors in members.items():
+        for v in neighbors:
+            if u >= v:
+                continue
+            # Breadth-first search for the shortest u-to-v path that avoids the u-v bond itself.
+            parents: dict[AtomKey, AtomKey | None] = {u: None}
+            frontier = [u]
+            depth = 0
+            found = False
+            while frontier and depth < max_path and not found:
+                depth += 1
+                following: list[AtomKey] = []
+                for node in frontier:
+                    for nxt in members[node]:
+                        if (node == u and nxt == v) or nxt in parents:
+                            continue
+                        parents[nxt] = node
+                        if nxt == v:
+                            found = True
+                            break
+                        following.append(nxt)
+                    if found:
+                        break
+                frontier = following
+            if not found:
+                continue
+            path: list[AtomKey] = []
+            step: AtomKey | None = v
+            while step is not None:
+                path.append(step)
+                step = parents[step]
+            path.reverse()
+            key_set = frozenset(path)
+            if len(path) in _RING_SIZES and key_set not in seen:
+                seen.add(key_set)
+                start = path.index(min(path))
+                cycles.append(path[start:] + path[:start])
+    return cycles
+
+
+def aromatic_rings(s: Structure, side: int) -> list[Ring]:
+    """Return the planar aromatic 5- and 6-membered rings made of atoms on ``side``.
+
+    Only rings of five and six atoms are searched, so a fused system such as indole
+    gives its two rings and no envelope. Ring atoms must be C, N, O or S within 0.15 A
+    of their Newell plane. Every ring carbon needs a bond of order 2 or 4, unless no
+    atom on this side has a bond above order 1 (ligands loaded without bond orders).
+    A polygon with no defined plane is rejected, so degenerate coordinates never pass as planar.
+    """
+    candidates = {a.key: a for a in s.side(side) if a.elem.upper() in _RING_ELEMENTS}
+    graph = {key: [k for k, _order in a.neighbors if k in candidates and k != key] for key, a in candidates.items()}
+    has_orders = any(order > 1 for a in s.side(side) for _k, order in a.neighbors)
+    rings: list[Ring] = []
+    for cycle in _find_cycles(graph):
+        atoms = tuple(candidates[k] for k in cycle)
+        if has_orders and any(
+            a.elem.upper() == "C" and not any(order in _AROMATIC_ORDERS for _k, order in a.neighbors) for a in atoms
+        ):
+            continue
+        points = [a.coord for a in atoms]
+        if _polygon_area(points) < _MIN_RING_AREA:
+            continue
+        if plane_deviation(points) > _RING_PLANARITY:
+            continue
+        rings.append(Ring(atoms=atoms, center=centroid(points), normal=newell_normal(points)))
+    return rings
+
+
+@dataclass
+class ChargedGroup:
+    """A charged functional group: the charged atoms with their resonance partners."""
+
+    atoms: tuple[Atom, ...]
+    charge: int
+    center: Vec
+    heteroatoms: tuple[Atom, ...]
+
+    def label(self) -> str:
+        """Return ``chain/resn resi/+`` or ``/-`` from the sign of the net charge."""
+        first = self.atoms[0]
+        sign = "+" if self.charge > 0 else "-"
+        return f"{first.chain}/{first.resn} {first.resi}/{sign}"
+
+
+_CENTRAL_ELEMENTS = frozenset({"C", "P", "S"})
+
+
+def charged_groups(s: Structure, side: int) -> list[ChargedGroup]:
+    """Return the charged groups of the atoms on ``side``.
+
+    A charged atom joins the other same-element atoms bonded to the same central C, P
+    or S, together with that central atom (carboxylate, guanidinium, phosphate). Two
+    charged atoms sharing a central atom form one group. A charged atom with no such
+    partner (Lys NZ) is a group on its own.
+    """
+    members = {a.key: a for a in s.side(side)}
+    groups: list[set[AtomKey]] = []
+    for a in members.values():
+        if a.formal_charge == 0:
+            continue
+        group = {a.key}
+        for central in s.bonded(a):
+            if central.elem.upper() not in _CENTRAL_ELEMENTS:
+                continue
+            partners = [
+                p for p in s.bonded(central) if p.key in members and p.elem.upper() == a.elem.upper() and p is not a
+            ]
+            if partners:
+                group |= {central.key, *(p.key for p in partners)}
+        # Merge with any existing group that shares an atom, so a shared central atom gives one group.
+        overlapping = [g for g in groups if g & group]
+        for g in overlapping:
+            group |= g
+            groups.remove(g)
+        groups.append(group)
+    result: list[ChargedGroup] = []
+    for keys in groups:
+        atoms = tuple(s.get(k) for k in sorted(keys))
+        charge = sum(a.formal_charge for a in atoms)
+        if charge == 0:
+            continue
+        result.append(
+            ChargedGroup(
+                atoms=atoms,
+                charge=charge,
+                center=centroid([a.coord for a in atoms]),
+                heteroatoms=tuple(a for a in atoms if a.elem.upper() in ("N", "O")),
+            )
+        )
+    return result
