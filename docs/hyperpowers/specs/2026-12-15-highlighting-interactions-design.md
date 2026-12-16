@@ -1,7 +1,7 @@
 # Highlighting interactions skill design
 
 Date: 2026-12-15
-Status: approved (spec review passed; user approved 2026-12-15)
+Status: approved (spec review passed; user approved 2026-12-15). Amended 2026-12-16: hydrogen handling (the `hydrogens` parameter, heavy-atom perception and grading), approved by the user during execution.
 
 A second skill beside `skills/using-pymol`. It tells an agent how to find, grade and draw the non-covalent interactions between two selections in PyMOL, such as a ligand and its binding site or two protein chains. A classifier script ships with the skill and does the work. Each interaction is colored like Maestro's 3D Workspace and graded Good, Medium or Poor by its geometry (clashes are graded bad or ugly, and a metal contact with no target distance is listed as ungraded). Good and Medium are drawn, Poor ones are kept in disabled objects, and every grade is printed in a table.
 
@@ -24,14 +24,25 @@ The Python package does not change. The base spec forbids prescriptive science i
 - **Colours follow Maestro's 3D Workspace.** Maestro has no metal-coordination interaction type in its Workspace, so metal contacts take the gray of its Ligand Interaction Diagram. Classes Maestro does not show get colours chosen here, labeled as such in `criteria.md`. Rejected: guide 1's green zero-order bond for metals, which no Schrödinger source supports.
 - **Detection limits are the outer edges of the Poor bands, not Maestro's cutoffs.** Each class has its own grading bands, so a separate detection cutoff would only add a second number to keep in step with them. Where this differs from Maestro (π–cation: 6.0 Å here, 6.6 Å in Maestro), `criteria.md` says so.
 - **Each criterion is graded separately; the interaction takes its worst criterion grade.** An interaction outside every band of any one criterion is not reported. This keeps one rule for every class and makes each band table read the same way. Rejected: weighted scores, which need weights that no source gives.
-- **The classifier needs polar hydrogens in the model and stops with an error when there are none.** Donor and acceptor perception counts the hydrogens on N and O. A Lys NZ with three H, an amide N with one and a pyridine N with none cannot be told apart reliably from heavy atoms alone in a ligand with no bond orders. The error names the `using-pymol` hydrogen steps. When the user asked for no hydrogens, `heavy=1` grades from the hydrogens but draws the dashes from the donor heavy atom, so the hydrogens can stay hidden. Rejected: a heavy-atom fallback that guesses donors, which silently grades the wrong pairs.
+- Superseded (2026-12-16) by the **hydrogen-handling** decision at the end of this list. **The classifier needs polar hydrogens in the model and stops with an error when there are none.** Donor and acceptor perception counts the hydrogens on N and O. A Lys NZ with three H, an amide N with one and a pyridine N with none cannot be told apart reliably from heavy atoms alone in a ligand with no bond orders. The error names the `using-pymol` hydrogen steps. When the user asked for no hydrogens, `heavy=1` grades from the hydrogens but draws the dashes from the donor heavy atom, so the hydrogens can stay hidden. Rejected: a heavy-atom fallback that guesses donors, which silently grades the wrong pairs.
 - **The script reads each selection extended by one bond (`(sel) extend 1`).** Hydrogens bonded to a selection's atoms belong to that side, even when the selection was named before `h_add` and so lacks them (the stale-selection trap described in `using-pymol`).
-- **Classes that need C–H hydrogens add them when they are missing.** These are the aromatic C–H···O/N and CH–π classes. The script runs `h_add` on the carbons of both selections, hides the new hydrogens and prints that it did so. `using-pymol` allows nonpolar hydrogens in the model as long as they are hidden. Rejected: computing virtual hydrogens, which is exact for aromatic C–H but ambiguous for CH2 and CH3.
+- Superseded (2026-12-16) by the **C–H without `h_add`** decision at the end of this list. **Classes that need C–H hydrogens add them when they are missing.** These are the aromatic C–H···O/N and CH–π classes. The script runs `h_add` on the carbons of both selections, hides the new hydrogens and prints that it did so. `using-pymol` allows nonpolar hydrogens in the model as long as they are hidden. Rejected: computing virtual hydrogens, which is exact for aromatic C–H but ambiguous for CH2 and CH3.
 - **The two selections must not share atoms.** The script stops with an error if they overlap. With disjoint sides each pair is counted once and no intra-residue pair can appear. Rejected: deduplicating overlapping selections.
 - **The script turns the side-chain helper off for backbone atoms in drawn interactions.** `using-pymol` rule 4 shows a backbone atom only when it takes part in a highlighted interaction. The script knows which atoms those are, so for each drawn interaction it turns the helper off for that backbone atom, its hydrogen and the path to CA, and prints what it changed. Poor interactions do not trigger it. Rejected: leaving this to the agent, which needs two `iterate` checks that the script has already done.
 - **Ranges the guides disagreed on are settled from primary sources.** Each table below says which guide it follows, or "neither". Two guide claims were wrong and are corrected:
   - guide 2's metal targets are Harding 2006 Table 1 means, whereas Harding's recommended targets are in Table 4;
   - its "target + 0.75 Å" ceiling comes from MESPEUS, not Harding.
+- **Hydrogen handling (2026-12-16): a `hydrogens` parameter, `auto` by default, and heavy-atom grading where a hydrogen position is not fixed.** Live 1HSG showed why. `h_add` placed the MK1 hydroxyl H with H···Asp25 OD2 1.98 Å but H···A–X 89°, so the catalytic Asp25 H-bond was missed: a rotatable H sits wherever `h_add` put it, not where the H-bond needs it. The user also wants structures without hydrogens to work without adding arbitrary ones, and accepts heavy-atom detection and drawing as a mode of its own. So:
+  - `auto` uses a placed H only where the heavy atoms fix its position (a planar N–H). It grades every rotatable donor (O–H, S–H, an sp3 N, water) from heavy atoms. A structure with no hydrogens is graded entirely from heavy atoms, with no error and no `h_add`.
+  - `explicit` trusts every placed H, for prepared or simulated models.
+  - `heavy` ignores hydrogens for both grading and drawing.
+  - Hydrogen counts come from bond orders and formal charges where hydrogens are absent (Perception below). Where that is ambiguous (a His ring N, a ligand with no bond orders), the row says so in its note rather than the script guessing silently, which was the objection to the old fallback.
+
+  Rejected:
+  - grading a rotatable donor at its best rotamer, which reports an H-bond whose H position no model contains;
+  - keeping the error and documenting the hydroxyl problem.
+- **C–H without `h_add` (2026-12-16).** `aromatic_hbond` and `ch_pi` use a placed C–H where one exists and the mode trusts it; otherwise a virtual H wherever the heavy atoms fix the position, and a heavy-atom rule for methyl groups. Nothing is added to the user's model. Rejected: the earlier `h_add` step, which changes the model and places methyl H arbitrarily.
+- **Flagging suspect hydrogen placements is future work.** Heavy-atom contacts can show that a placed H points away from an H-bond it could make; reporting that is out of scope here (see Out of scope).
 
 ## Skill files
 
@@ -48,19 +59,20 @@ Frontmatter `name: highlighting-interactions`. The description gives triggering 
 
 Body:
 
-1. **Prerequisite:** build the scene with `using-pymol`. Set formal charges, add polar hydrogens, make the `byres` site selection and show sticks. The salt-bridge and cation–π classes find charged groups from formal charges, so charges matter here even where `using-pymol` treats them only as a protonation step.
+1. **Prerequisite:** build the scene with `using-pymol`. Set formal charges, make the `byres` site selection and show sticks. Polar hydrogens are optional: with the default `hydrogens=auto` the script grades rotatable donors from heavy atoms anyway, and a model without hydrogens works. The salt-bridge and cation–π classes find charged groups from formal charges, and hydrogen counts on unprotonated atoms come from charges and bond orders, so charges matter here even where `using-pymol` treats them only as a protonation step. A ligand loaded from PDB format has no bond orders; load mmCIF where possible.
 2. **Load the script:** `run <skill dir>/scripts/pymol_interactions.py` through `do`. It registers the `interactions` command.
 3. **Call it:** `interactions lig, site` for a complex, or `interactions chain A, chain B` for an interface. Add classes by name: `interactions lig, site, classes=default+water_bridge`.
 4. **Read the printed table and report from it.** Name each interaction with its grade and its key measurements.
 5. **Show Poor contacts only when asked:** `enable interactions_hbond_poor`.
-6. **Check:** take a screenshot, and confirm the dashes start at hydrogens and that backbone atoms in drawn interactions are attached to their residue.
+6. **Check:** take a screenshot, and confirm that H-bond dashes start at hydrogens except on rows the table notes as graded from heavy atoms or a virtual H (those start at the donor heavy atom), and that backbone atoms in drawn interactions are attached to their residue.
 
 The body also carries:
 
 - the colour legend;
 - the class names;
 - how to remove the objects (`delete interactions*`);
-- a Common mistakes table (charges not set; the overlapping selections error; enabling the Poor objects without being asked; reporting Maestro's cutoffs as this classifier's bands);
+- a Common mistakes table (charges not set; the overlapping selections error; enabling the Poor objects without being asked; reporting Maestro's cutoffs as this classifier's bands; reporting a row noted `tautomer unknown` or `bond orders missing` without that caveat);
+- when to choose each `hydrogens` mode;
 - a pointer to `criteria.md` for the bands and sources.
 
 It says to read `criteria.md` when the user asks why an interaction was graded as it was, or asks for the criteria.
@@ -80,18 +92,21 @@ The tables in Classes and criteria below, as agent-facing reference:
 Inside PyMOL, after `run`:
 
 ```
-interactions sel1, sel2 [, classes [, name [, heavy [, quiet]]]]
+interactions sel1, sel2 [, classes [, name [, heavy [, quiet [, hydrogens]]]]]
 ```
 
 ```python
 def interactions(sel1: str, sel2: str, classes: str = "default", name: str = "interactions",
-                 heavy: int = 0, quiet: int = 0) -> list[dict]: ...
+                 heavy: int = 0, quiet: int = 0, hydrogens: str = "auto") -> list[dict]: ...
 ```
+
+`hydrogens` comes last so that existing positional calls keep their meaning.
 
 - `classes`: a `+`-separated list of class names, `default` or `all`; for example `default+water_bridge` or `hbond+halogen`. An unknown name raises an error that lists the valid ones. The separator is `+` because PyMOL's command parser splits arguments on commas.
 - `name`: the prefix for every object made and the group that holds them. Calling again with the same `name` deletes that group's objects first.
-- `heavy`: draw hydrogen-bond and water-bridge dashes from the donor heavy atom instead of its hydrogen (for scenes where the user asked for no hydrogens). Grading is unchanged.
+- `heavy`: draw hydrogen-bond and water-bridge dashes from the donor heavy atom instead of its hydrogen (for scenes where the user asked for no hydrogens). Grading is unchanged. Rows graded from heavy atoms or from a virtual H are always drawn from the donor heavy atom, since there is no placed H to draw to.
 - `quiet`: suppress the printed table. The return value is unchanged.
+- `hydrogens`: `auto`, `explicit` or `heavy` (Hydrogen handling below). Any other value raises an error that lists the three. `hydrogens=heavy` draws every dash from heavy atoms whatever `heavy` says.
 - Uses PyMOL's current state.
 - Return: one dict per interaction with these keys:
   - `class` and `grade` (`"good"`, `"medium"`, `"poor"`; `"bad"` or `"ugly"` for clashes; `"ungraded"` for a metal contact with no target distance);
@@ -106,8 +121,10 @@ Errors are raised as `pymol.CmdException` with a one-line message, which `do` re
 
 - a selection matched no atoms;
 - the selections overlap;
-- no polar hydrogens on either side;
-- an unknown class.
+- an unknown class;
+- a `heavy` or `quiet` value other than 0 or 1, or a `hydrogens` value other than the three modes.
+
+The earlier "no polar hydrogens" error is removed (decision: hydrogen handling).
 
 ### Objects
 
@@ -136,7 +153,7 @@ After the table come:
 
 - one line per class: its counts per grade;
 - the backbone helper overrides applied;
-- whether C–H hydrogens were added.
+- the `hydrogens` mode, and how many rows were graded from heavy atoms and how many from a virtual H.
 
 ## Script architecture
 
@@ -158,22 +175,63 @@ After the table come:
 - **Neighbour grid:** a spatial hash with 6.0 Å cells, the largest search distance of any class, so every class searches one grid. The goal is a ligand against its site in under 2 s, and one chain against another, about 300 residues each, in under 30 s, inside PyMOL. Assumption: these times hold on the user's laptop; validate in the live test by timing a 1HSG chain A against chain B run.
 - **Perception:**
   - **Polar hydrogen:** H bonded to N, O or S.
-  - **Donor:** N, O or S carrying a polar hydrogen.
-  - **Acceptor:** every O. An N with formal charge 0 or below and at most two bonded atoms, hydrogens included. An S with at most two heavy neighbours and no hydrogen (thioether, thiolate). The S acceptors are used only by the halogen-bond class.
-  - **sp2 acceptor**, for the out-of-plane check: an O whose single heavy neighbour has three neighbours, or a ring N in an aromatic ring.
+  - **Hydrogen count** of an N, O or S: the number of hydrogens it carries, defined under Hydrogen handling below. Every rule here that counts hydrogens on N, O or S uses this count, including metal donor typing.
+  - **Donor:** N, O or S whose hydrogen count is at least 1.
+  - **Acceptor:** every O. An N with formal charge 0 or below and at most two bonded atoms, hydrogens included (counted by its hydrogen count). An S with at most two heavy neighbours and a hydrogen count of 0 (thioether, thiolate). The S acceptors are used only by the halogen-bond class.
+  - **sp2 acceptor**, for the out-of-plane check: a ring N in an aromatic ring, or an O with exactly one heavy neighbour that is sp2 by bond order. That is: its bond to that neighbour has order 2; or it has a hydrogen count of 0 and the neighbour has an order-2 bond to another terminal O or N (a carboxylate or carboxylic acid); or, only when the residue has no bond above order 1, its hydrogen count is 0 and the neighbour has three neighbours. A hydroxyl O whose bond has order 1 is not sp2. Correction (2026-12-16): this first read "an O whose single heavy neighbour has three neighbours", which made the MK1 hydroxyl O4 in 1HSG sp2 whenever its carbon carried no H.
   - **Aromatic ring:** a 5- or 6-membered cycle in the bond graph, whose ring atoms are C, N, O or S and lie within 0.15 Å of their Newell plane. In addition, every ring carbon must have a bond of order 2 or 4, unless the molecule has no bond of order above 1 at all; ligands loaded without bond orders still get their rings. A ring is reported with its atoms, centroid and normal.
   - **Charged groups:** an atom with a nonzero formal charge, plus its resonance partners. These are the other atoms of the same element bonded to the same central C, P or S, together with that central atom. A carboxylate is {C, O, O}, a guanidinium {CZ, NE, NH1, NH2} and Lys {NZ}. The group's sign is the sum of the formal charges, and its centroid is the mean of its atoms. Two charged atoms that share a central atom form one group.
   - **Metal:** element Na, K, Mg, Ca, Mn, Fe, Co, Ni, Cu or Zn.
 - **Grading:** a band table maps a criterion to an ordered list of `(grade, low, high)` intervals. Grading a measure returns the first interval containing it, or nothing. An interaction's grade is the worst grade across its criteria. If any criterion returns nothing, the pair is not an interaction.
 - **Detectors:** one function per class, `detect_<class>(structure, grid) -> list[Interaction]`. Each finds candidate pairs across the two sides and computes the measures. It then grades them, fills the note, and records the atoms to draw between. Rings and centroids are drawn as centroid points.
 
+### Hydrogen handling (added 2026-12-16)
+
+This subsection defines the hydrogen count used by Perception and which hydrogens each class grades with, for the three `hydrogens` modes. Under `heavy` the structure is read without hydrogens, so no detector sees them.
+
+**Hydrogen count of an N, O or S.**
+
+- Under `auto` and `explicit`, when the atom's residue has at least one placed hydrogen, the count is the number of placed hydrogens bonded to the atom. A residue with hydrogens was protonated by the user's preparation, so a polar atom in it with none has none.
+- Otherwise the count is implicit. The target valence is 3 for N, 2 for O and 2 for S, adjusted by the formal charge (N⁺ 4, N⁻ 2, O⁻ 1, O⁺ 3, S⁻ 1). The count is that target minus the sum of the orders of its bonds to covalent heavy neighbours (bonds to metals excluded), with an order-4 (aromatic) bond counting 1.5, rounded down and floored at 0.
+- **Five-membered aromatic rings** (rings found by the aromatic-ring rule) override the implicit count for each ring N that has two ring neighbours and no other heavy neighbour, because PyMOL's Kekulé orders pick a His tautomer arbitrarily and aromatic flags give none:
+  - when the ring has an O or S with two ring neighbours (oxazole, thiazole), each such N counts 0;
+  - when it has exactly one such N (pyrrole, indole, Trp NE1), that N counts 1;
+  - when it has two or more (imidazole, His, pyrazole, triazoles), each counts 1 if the ring's net formal charge is positive. Otherwise each is **tautomer unknown**: it is both a donor with count 1 and an acceptor, and every row that uses it as either carries the note `tautomer unknown`.
+- **Missing bond orders:** in a residue of two or more heavy atoms, not water, with no bond above order 1, implicit counts come from single bonds, so a carbonyl O reads as a hydroxyl. Every row whose donor or acceptor in such a residue has an implicit count carries the note `bond orders missing`. A truly saturated ligand gets the note too; it is harmless there.
+
+**Hydrogen count of a C:** the number of placed hydrogens when it has at least one (and the mode is not `heavy`), otherwise 4 minus the sum of its bond orders as above, floored at 0. Carbons are usually unprotonated after a polar-H preparation, so a residue having hydrogens does not make a bare carbon count 0.
+
+**How a donor is graded.** Each N, O or S donor falls into exactly one of three kinds:
+
+- **Placed:** it carries placed hydrogens that the mode trusts. `explicit` trusts every placed H. `auto` trusts placed H only on a planar N (below). `heavy` trusts none. Graded by the H-bond table from each placed H, as before.
+- **Virtual:** a planar N whose hydrogen positions the heavy atoms fix, with no trusted placed H. Graded by the H-bond table from each virtual H, with the note `virtual H`.
+  - A **planar N** is an N in an aromatic ring, an N with a bond of order 2 or 4, or an N bonded to an atom that has a bond of order 2 or 4 (amide, guanidinium, amidine, aniline).
+  - The position is **fixed** when the N has two heavy neighbours and count 1: the H lies on the external bisector of the two N→neighbour unit vectors, in their plane. It is also fixed when the N has one heavy neighbour Y and count 2: both H lie in the plane of N, Y and another neighbour Z of Y, at 120° to N→Y, one each side. Any choice of Z gives the same pair.
+  - N–H is 1.01 Å. A planar N with any other pattern (for example an imine N–H with one heavy neighbour) is rotatable.
+- **Rotatable:** every other donor: O–H, S–H, an sp3 N (NH₃⁺, amine NH₂ and NH), water, and a planar N without a fixed pattern. Graded by the heavy-atom H-bond table (Classes and criteria), with the note `graded from heavy atoms`.
+
+A placed H on a rotatable donor is ignored under `auto` for grading, drawing and clashes, because its position is wherever `h_add` put it.
+
+**Which end is drawn.** Placed rows draw from the H, or from the donor heavy atom with `heavy=1` or `hydrogens=heavy`. Virtual and rotatable rows always draw from the donor heavy atom.
+
+**C–H donors** (`aromatic_hbond`, `ch_pi`). The C–H is placed when the mode trusts placed C–H: `explicit` always, `auto` for every carbon except a methyl. Otherwise:
+
+- A **virtual** C–H, 1.08 Å, for a carbon whose H positions its heavy neighbours fix:
+  - sp2 (in an aromatic ring, or with a bond of order 2 or 4) with two heavy neighbours: on the external bisector;
+  - sp2 with one heavy neighbour: the planar NH₂ construction above;
+  - sp3 with three heavy neighbours: opposite the sum of the three unit vectors;
+  - sp3 with two heavy neighbours u₁ and u₂: with b the unit vector along −(u₁ + u₂) and n the unit vector along u₁ × u₂, the two H are at 1.08·(cos 54.75°·b ± sin 54.75°·n), the tetrahedral pair.
+- A **methyl** carbon (sp3, one heavy neighbour) is rotatable. Only `ch_pi` can use one; it is graded by the heavy-atom CH–π rule.
+
+Rows that use a virtual C–H carry `virtual H`; rows from a methyl graded from heavy atoms carry `graded from heavy atoms`.
+
 ### Adapter (PyMOL)
 
-1. Normalise the arguments: `heavy` and `quiet` arrive as strings when the command is typed (`"0"` is truthy), so each is converted with `int()` and must be 0 or 1; `classes` is split on `+` and validated.
-2. Check the selections: they are non-empty and disjoint, and polar hydrogens exist.
-3. If a C–H class is requested and carbons in either selection have no hydrogens, run `h_add` on those carbons and hide the new hydrogens. This happens before the model is read, so the new hydrogens are in it.
-4. Read `cmd.get_model(f"({sel1}) extend 1 or ({sel2}) extend 1 or <external>", state)`, where `<external>` is the water and metal selection below. Assign sides: atoms in `(sel1) extend 1` that are in `sel1` or are hydrogens bonded to a `sel1` atom are side 1, likewise side 2; external waters and metals are side 3; every other atom read is side 0.
-5. Run the detectors.
+1. Normalise the arguments: `heavy` and `quiet` arrive as strings when the command is typed (`"0"` is truthy), so each is converted with `int()` and must be 0 or 1; `classes` is split on `+` and validated; `hydrogens` is stripped, lowercased and must be one of the three modes.
+2. Check the selections: they are non-empty and disjoint. (Polar hydrogens are no longer required.)
+3. Removed 2026-12-16: the script no longer runs `h_add` (decision: C–H without `h_add`).
+4. Read `cmd.get_model(f"({sel1}) extend 1 or ({sel2}) extend 1 or <external>", state)`, where `<external>` is the water and metal selection below. Assign sides: atoms in `(sel1) extend 1` that are in `sel1` or are hydrogens bonded to a `sel1` atom are side 1, likewise side 2; external waters and metals are side 3; every other atom read is side 0. Under `hydrogens=heavy`, hydrogens are dropped here.
+5. Run the detectors, passing the `hydrogens` mode to those that grade from hydrogens.
 6. Delete the old group.
 7. Make the pseudoatoms and add the distances.
 8. Set the colours, hide the labels and disable the Poor objects.
@@ -190,7 +248,7 @@ All distances are in Å and all angles in degrees. One boundary rule governs eve
 
 | Class (`classes` name) | Default | Colour (RGB) | Colour source | Drawn between |
 |---|---|---|---|---|
-| Hydrogen bond (`hbond`) | yes | yellow (255, 255, 0) | Maestro 3D | donor H and acceptor |
+| Hydrogen bond (`hbond`) | yes | yellow (255, 255, 0) | Maestro 3D | donor H and acceptor (the donor heavy atom for virtual and rotatable donors) |
 | Salt bridge (`salt_bridge`) | yes | magenta-pink (249, 86, 239) | Maestro 3D | the closest heteroatom pair of the two groups |
 | Halogen bond (`halogen`) | yes | purple (170, 0, 255) | Maestro 3D | X and acceptor |
 | π–π stacking (`pi_pi`) | yes | sky blue (6, 197, 255) | Maestro 3D | ring centroids |
@@ -232,6 +290,29 @@ Neither guide's metal colour had a source.
   - Baker & Hubbard 1984 set 120° as the floor.
   - Steiner 2002 Table 2 is a strength scale; it is used only for the charge-assisted note.
   - Maestro detects at H···A ≤ 2.8 Å, D–H···A ≥ 120° and H···A–X ≥ 90°.
+- **Virtual H rows** (planar N donors without a trusted placed H) use this table unchanged.
+
+### Hydrogen bond graded from heavy atoms (`hbond`, rotatable donors; added 2026-12-16, neither guide)
+
+Used for every rotatable donor (Hydrogen handling). The class name and colour are those of `hbond`; the rows go into the same objects. Each rotatable donor and acceptor pair gives at most one row, whatever number of hydrogens the donor carries.
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| D···A | 2.6–3.0 | 2.5–2.6, 3.0–3.3 | <2.5, 3.3–3.6 |
+| X–D···A | 89.5–129.5 | 75.5–89.5, 129.5–143.5 | 68.5–75.5, 143.5–150.5 (deriv.) |
+| D···A–X | 110–150 | 90–110, 150–180 | — |
+| D out of the acceptor plane (sp2 acceptors only) | ≤25 | 25–40 | 40–90 |
+
+- **D···A** keeps the H-bond table's bands, including the charge-assisted rule (below 2.5 Å in a cation–anion pair grades Medium, with the same note).
+- **X–D···A:** X is each covalent heavy neighbour of the donor; the worst angle counts. A donor with no heavy neighbour (water) has no such angle and skips this criterion. Derivation: a rotatable H lies on a cone at about 109.5° to X–D, so the smallest angle any rotamer makes between D→H and D→A is |X–D···A − 109.5°|. With D–H 0.97 Å and H···A 1.9 Å, the angle at D that corresponds to D–H···A of 150°, 130° and 120° is 20.0°, 33.6° and 40.6°, which gives the ±20°, ±34° and ±41° bands around 109.5°. An sp3 N with two heavy neighbours has a nearly fixed H, but treating it like the others keeps one rule.
+- **D···A–X** and the **out-of-plane angle** are the H-bond table's criteria with D in place of H, and the same bands. D sits about 1 Å further back along the same line as H in a straight H-bond, so the two angles differ by a few degrees for Good geometry; this is an approximation, stated in `criteria.md`.
+- **Both directions:** when two rotatable donors are each also an acceptor (two hydroxyls, a hydroxyl and a water), both directions are graded. If both pass, one row is kept: the better grade, and on a tie the one whose donor is on side 1. It carries the note `either may donate`.
+- **Measures:** `d_a`, `xda` (the worst X–D···A), `dax` (the worst D···A–X) and `oop`. The table prints them as `D..A`, `X-D..A`, `D..A-X` and `oop`.
+- **Sources:**
+  - McDonald & Thornton 1994 (HBPLUS): heavy-atom criteria D···A ≤ 3.9 Å with D–A–AA and other angles ≥ 90°, used when hydrogens are absent or rotatable.
+  - Mills & Dean 1996, as used in ChimeraX's H-bond finder: hydroxyl donors judged from heavy atoms, with D···A of about 3.0–3.2 Å depending on the pair.
+  - Baker & Hubbard 1984: the 120° D–H···A floor behind the Poor band.
+  - Arpeggio (Jubb 2017) reports angle-free "polar" contacts for the same reason; this table keeps an angle because a rotatable H still has to reach the acceptor from its cone.
 
 ### Salt bridge (heavy-atom distance from guide 1; the Kumar & Nussinov centroid check from guide 2)
 
@@ -371,7 +452,7 @@ Targets in Å, Harding 2006 Table 4:
 
 ### Aromatic C–H···O/N (`aromatic_hbond`, guide 2)
 
-The donor is a C–H whose carbon is in an aromatic ring; the acceptor is as for H-bonds.
+The donor is a C–H whose carbon is in an aromatic ring; the acceptor is as for H-bonds. The H is the placed one or a virtual one (Hydrogen handling); an aromatic C–H position is fixed by the ring, so the virtual H is exact.
 
 | Criterion | Good | Medium | Poor |
 |---|---|---|---|
@@ -393,7 +474,16 @@ Sources:
 | C–H···centroid | ≥150 | 135–150 | 120–135 |
 | H projected onto the ring plane, distance from the centroid | ≤1.2 | ≤1.2 | ≤1.2 |
 
-The C–H comes from any carbon on the other side from the ring, aromatic or not.
+The C–H comes from any carbon on the other side from the ring, aromatic or not. The H is placed or virtual (Hydrogen handling).
+
+A methyl carbon without a trusted placed H is graded from heavy atoms instead (added 2026-12-16):
+
+| Criterion | Good | Medium | Poor |
+|---|---|---|---|
+| C···centroid | ≤4.0 | 4.0–4.3 | 4.3–4.5 |
+| C projected onto the ring plane, distance from the centroid | ≤2.1 | ≤2.1 | ≤2.1 (deriv.) |
+
+The 2.1 Å is Brandl's 1.2 Å for the H plus the largest in-plane offset of a 1.09 Å C–H at the 120° C–H···centroid floor (1.09 · sin 60° ≈ 0.94 Å). Brandl's criteria themselves need the H; this heavy-atom form is derived here. These rows carry `graded from heavy atoms` and are drawn from the C.
 
 Sources:
 
@@ -480,7 +570,7 @@ The donor is a carbonyl O, and the acceptor is the carbonyl C of a C=O on the ot
 
 ### Water bridge (`water_bridge`, guide 2)
 
-A bridge is one water O with one polar leg to each side. A leg runs from an N or O donor or acceptor on that side to the water O. Each leg is graded by its distance; a leg whose atom is a donor with a hydrogen must also have D–H···Ow ≥ 100° (PLIP's θ). The bridge takes the grade of its worse leg.
+A bridge is one water O with one polar leg to each side. A leg runs from an N or O donor or acceptor on that side to the water O. Each leg is graded by its distance; a leg whose atom is a donor with a hydrogen must also have D–H···Ow ≥ 100° (PLIP's θ). Since 2026-12-16 that check uses a placed H the mode trusts or a virtual H (Hydrogen handling); a rotatable donor, and every donor under `hydrogens=heavy`, has no H to check, and its leg is graded by distance alone. Legs drawn from a virtual or rotatable donor start at the donor heavy atom. The bridge takes the grade of its worse leg.
 
 | Criterion | Good | Medium | Poor |
 |---|---|---|---|
@@ -493,7 +583,7 @@ Sources:
 
 ### Clash (`clash`)
 
-This class covers any atom pair across the sides, hydrogens included. It excludes pairs within three bonds, and pairs that are in an H-bond or a salt bridge.
+This class covers any atom pair across the sides, hydrogens included. It excludes pairs within three bonds, and pairs that are in an H-bond or a salt bridge. Under `auto` it leaves out placed hydrogens on rotatable donors, and under `heavy` there are no hydrogens (Hydrogen handling).
 
 - *ratio* is the distance divided by the sum of the two atoms' PyMOL vdW radii.
 - The pair is `ugly` when the ratio is ≤ 0.75 and `bad` when it is ≤ 0.89. Both are drawn, in red and orange.
@@ -559,6 +649,9 @@ The full list, with DOIs, goes into `criteria.md`:
 - Lucas 2016 Chem Sci 7:1038
 - Bartlett 2010 Nat Chem Biol 6:615
 - Salentin 2015 NAR 43:W443 (PLIP)
+- McDonald & Thornton 1994 J Mol Biol 238:777 (HBPLUS)
+- Mills & Dean 1996 J Comput Aided Mol Des 10:607
+- Jubb 2017 J Mol Biol 429:365 (Arpeggio)
 
 Assumption: the DOIs are correct. They came from search results; the least certain are Horowitz & Trievel and de Freitas & Schapira. Validate by resolving each DOI before `criteria.md` is committed, and drop any DOI that does not resolve rather than guess it.
 
@@ -578,7 +671,7 @@ Assumption: the DOIs are correct. They came from search results; the least certa
 
 The work is one plan in three stages, each ending with its tests passing:
 
-1. **Core and default classes:** the core, the six default detectors, the adapter, the unit tests for them, the Python 3.10 check and the live tests (1HSG, the second entry, the adapter contract).
+1. **Core and default classes:** the core, the six default detectors, the adapter, the unit tests for them, the Python 3.10 check and the live tests (1HSG, the second entry, the adapter contract). Hydrogen handling (2026-12-16) is added at the end of this stage, after its live tests: the hydrogen count and the `hydrogens` parameter first, then virtual-H and heavy-atom grading with their live tests. The Stage 2 classes are built on it.
 2. **Opt-in classes:** the ten opt-in detectors, their unit tests and their adapter-contract cases.
 3. **Skill and repository:** `SKILL.md` and `criteria.md` (with the DOIs resolved), the README, pyproject and plugin-manifest changes, the `using-pymol` pointer, and the skill tests below.
 
@@ -592,8 +685,16 @@ The work is one plan in three stages, each ending with its tests passing:
     - charged groups: carboxylate, guanidinium, Lys and phosphate;
     - donors and acceptors: an amide N is not an acceptor, a pyridine N is, and a hydroxyl O is both;
     - an H-bond to a pyridine N graded on the ring's plane, in plane (Good) and 30° out of it (Medium).
+  - **Hydrogen handling (2026-12-16):**
+    - implicit counts: Lys NZ (+1) 3, backbone amide N 1, Pro N 0, Arg NH1 and NH2 2 each under either Kekulé assignment, carboxylate O (−1) 0, carbonyl O 0, hydroxyl O 1, pyridine N 0 with Kekulé orders and with aromatic order 4, Trp NE1 1 under both, a neutral His ring giving `tautomer unknown` on both ring N, a His ring with a +1 N giving 1 on both;
+    - a residue with placed hydrogens takes its N, O and S counts from them, and a bare carbon in it still gets its implicit count;
+    - a ligand with no bond order above 1 gives `bond orders missing` on its rows;
+    - virtual H positions: a backbone N–H on the external bisector at 1.01 Å, an Arg NH₂ pair at 120° in the guanidinium plane, an aromatic C–H on the bisector at 1.08 Å, and an sp3 CH₂ pair at the tetrahedral angles;
+    - the heavy-atom table's band edges (X–D···A at 89.5, 129.5, 143.5 and 150.5; a water donor with no X–D···A), the charge-assisted rule on it, and the both-directions rule (two hydroxyls give one row with `either may donate`);
+    - under `auto`, a hydroxyl with a misplaced H (the 1HSG MK1 geometry: H···A–X 89°) is still found from heavy atoms; under `explicit` it is not;
+    - the methyl CH–π heavy rule at the 2.1 Å projection edge.
   - **Detectors:** each graded class gets synthetic geometries for Good, Medium and Poor, plus one miss just outside the bands; `clash` gets bad, ugly and a miss; `metal` also gets an ungraded pair (Mg and N). They are built from ideal coordinates, for example a formamide dimer, a chlorobenzene–carbonyl pair at set angles, a benzene dimer at set offsets, a Zn site and a guanidinium–carboxylate pair.
-  - **Errors:** an empty `sel1`, an empty `sel2`, overlapping selections, no polar hydrogens, an unknown class, and `heavy` or `quiet` other than 0 or 1 each raise their error. These run against a small fake standing in for the adapter's model reader.
+  - **Errors:** an empty `sel1`, an empty `sel2`, overlapping selections, an unknown class, `heavy` or `quiet` other than 0 or 1, and a `hydrogens` value other than the three modes each raise their error. A model with no hydrogens raises nothing (amended 2026-12-16). These run against a small fake standing in for the adapter's model reader.
 - **Python 3.10:** run the script under the interpreter from `support.py310.python310()`. It compiles, imports with no PyMOL present, and classifies one synthetic H-bond. This is the same pattern as the plugin tests.
 - **Live tests (`tests/live/test_live_interactions.py`, `-m live`):** start headless PyMOL and run the script on structures saved in `tests/data`.
   - **1HSG:** check the H-bonds the using-pymol work verified:
@@ -603,6 +704,11 @@ The work is one plan in three stages, each ending with its tests passing:
     - B/Asp29 H to MK1 O4.
 
     Also check the helper overrides on B/Gly27 and B/Asp29, that the Poor objects are disabled, and the chain A against chain B timing.
+
+    Hydrogen handling (2026-12-16) adds three 1HSG checks. Assumption: these rows appear as stated; validate in the live-test task for hydrogen handling, and report any that do not to the human partner rather than loosening them.
+    - With polar hydrogens and `hydrogens=auto`, an MK1 hydroxyl O to an A/Asp25 or B/Asp25 carboxylate O row graded from heavy atoms at Good or Medium (the H-bond the placed H missed).
+    - With no hydrogens in the model and the default mode, no error, and the B/Asp29 N to MK1 O4 row graded with a virtual H.
+    - `hydrogens=heavy` on the protonated model draws no dash from a hydrogen.
   - **A second entry** with a halogen bond, a salt bridge and an aromatic stack. Assumption: a PDB entry under about 300 residues has a ligand with all three. Validate this in the plan's live-test task by fetching candidates and running the classifier; if none has all three, use two entries.
   - The structures are fetched once, outside the sandbox, and committed: 1HSG whole (the chain-against-chain timing needs both chains), the second entry trimmed to the ligand plus residues within 8 Å. Charges and hydrogens are added by the test itself.
   - **Adapter contract, on small synthetic PDB files in `tests/data`** (hand-built coordinates, so each case is exact). Typed command text through PyMOL's parser:
@@ -614,11 +720,12 @@ The work is one plan in three stages, each ending with its tests passing:
     - a water outside both selections bridges them, and a Zn outside both selections is graded against both sides;
     - an Mg–N contact returns `ungraded`, `drawn` false and `object` None;
     - `clash` creates `_clash_bad` and `_clash_ugly` with their two colours;
-    - requesting `ch_pi` on a model without C–H hydrogens adds and hides them and finds the contact;
+    - requesting `ch_pi` on a model without C–H hydrogens finds the contact from a virtual H and leaves the model's atom count unchanged (amended 2026-12-16; it first said the script adds and hides hydrogens);
+    - `hydrogens=heavy` and `hydrogens=explicit`, typed, are accepted, and `hydrogens=none` raises the error naming the three modes;
     - helper overrides are applied for a backbone N–H donor, a backbone O acceptor, and a backbone carbonyl C endpoint (an `n_pi_star` contact), each with its path to CA.
 - **Skill tests (the hyperpowers:writing-skills cycle, the same procedure used for `using-pymol`):** each scenario runs as a fresh subagent on a headless or GUI PyMOL session; the transcript and the final screenshot are kept in the SDD workspace as evidence.
   - **RED:** three subagents without the skill are asked to highlight and assess the interactions in a complex. Record what they draw, which colours, whether they grade, and whether the dashes start at hydrogens.
-  - **GREEN:** the same scenarios with the skill. Pass: the agent loads the script, calls `interactions`, reports grades from the table, leaves Poor objects disabled, and its dashes start at hydrogens.
+  - **GREEN:** the same scenarios with the skill. Pass: the agent loads the script, calls `interactions`, reports grades from the table, leaves Poor objects disabled, and its H-bond dashes start at hydrogens except on rows noted as graded from heavy atoms or a virtual H.
   - **REFACTOR:** close any gaps found, and run one pressure case (the user wants it quick; charges are not set). Pass: the agent sets charges before calling.
   - **The `using-pymol` pointer:** the one-line edit gets one RED run (an agent asked to grade interactions with only `using-pymol` loaded) and one GREEN run (it finds and uses the new skill).
 - **Checks before commit:**
@@ -633,4 +740,6 @@ The work is one plan in three stages, each ending with its tests passing:
 - Multi-state or trajectory analysis (interaction frequencies, as in Desmond SID).
 - 2D diagrams.
 - Writing the table to a file. The agent can save the returned rows.
+- Flagging placed hydrogens that heavy-atom contacts suggest are wrong (for example a hydroxyl H pointing away from an acceptor its heavy atom H-bonds). Recorded as future work by the user on 2026-12-16; the heavy-atom grading added here is the input it would use.
+- Choosing His tautomers or flipping Asn, Gln and His side chains, as Reduce or PDB2PQR do. Rows that depend on such a choice carry `tautomer unknown` instead.
 - Any change to the MCP server, the PyMOL plugin (`src/pymol_hyperpowers/plugin.py`) or the wire protocol. The Claude Code plugin manifest's description does change (see Repository changes outside the skill).
