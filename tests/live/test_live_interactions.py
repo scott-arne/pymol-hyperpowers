@@ -457,3 +457,112 @@ emit(result)
     for mode in ("auto", "heavy"):
         assert out[f"{mode}/atoms"], mode
         assert out[f"{mode}/atoms"] == out[f"{mode}/residue"], mode
+
+
+# --- the opt-in classes (water bridge, clash, CH-pi, n->pi*) ------------------------------------
+
+
+def test_water_bridge_class_and_object(tmp_path):
+    body = (
+        _load("water_bridge.pdb")
+        + """
+rows = interactions("lig", "site", classes="default+water_bridge", quiet=1)
+with_objects = cmd.get_names("objects")
+cmd.delete("interactions*")
+interactions("lig", "site", quiet=1)
+emit({"rows": rows, "with": with_objects, "without": cmd.get_names("objects")})
+"""
+    )
+    out = probe(tmp_path, body)
+    [bridge] = [r for r in out["rows"] if r["class"] == "water_bridge"]
+    assert len(bridge["via"]) == 1
+    assert "HOH" in bridge["via"][0]
+    assert bridge["object"] == "interactions_water_bridge"
+    assert "interactions_water_bridge" in out["with"]
+    assert "interactions_water_bridge" not in out["without"]
+
+
+def test_clash_objects_and_colors(tmp_path):
+    body = (
+        _load("clash.pdb")
+        + """
+rows = interactions("lig", "site", classes="clash", quiet=1)
+objects = cmd.get_names("objects")
+colors = {}
+for obj in ("interactions_clash_bad", "interactions_clash_ugly"):
+    color_name = cmd.get_setting_text("dash_color", obj)
+    colors[obj] = [color_name, list(cmd.get_color_tuple(color_name))]
+emit({
+    "rows": rows,
+    "objects": objects,
+    "enabled": cmd.get_names("objects", enabled_only=1),
+    "colors": colors,
+})
+"""
+    )
+    out = probe(tmp_path, body)
+    assert sorted((r["grade"], r["measures"]["ratio"]) for r in out["rows"]) == [
+        ("bad", pytest.approx(0.8, abs=1e-4)),
+        ("ugly", pytest.approx(0.7, abs=1e-4)),
+    ]
+    for obj in ("interactions_clash_bad", "interactions_clash_ugly"):
+        assert obj in out["objects"]
+        assert obj in out["enabled"]
+    assert out["colors"]["interactions_clash_bad"][0] == "hp_clash_bad"
+    assert out["colors"]["interactions_clash_ugly"][0] == "hp_clash_ugly"
+    assert out["colors"]["interactions_clash_bad"][1] == pytest.approx((1.0, 136 / 255, 0.0), abs=0.01)
+    assert out["colors"]["interactions_clash_ugly"][1] == pytest.approx((1.0, 0.0, 0.0), abs=0.01)
+
+
+def test_ch_pi_without_hydrogens(tmp_path):
+    body = (
+        _load("ch_pi.pdb")
+        + """
+# The centroid pseudoatom lives in its own object, so count the loaded structure, not "all".
+before = cmd.count_atoms("m")
+rows = interactions("lig", "site", classes="ch_pi", quiet=1)
+emit({"rows": rows, "before": before, "after": cmd.count_atoms("m"), "hydrogens": cmd.count_atoms("m and hydro")})
+"""
+    )
+    out = probe(tmp_path, body)
+    [row] = out["rows"]
+    assert row["class"] == "ch_pi"
+    assert "graded from heavy atoms" in row["note"]
+    assert out["before"] == out["after"]
+    assert out["hydrogens"] == 0
+
+
+def test_all_classes_registered(tmp_path):
+    body = (
+        _load("hbond_pair.pdb")
+        + """
+module = cmd.keyword["interactions"][0].__globals__
+names = module["parse_classes"]("all")
+rows = interactions("lig", "site", classes="all", quiet=1)
+emit({"names": names, "order": list(module["CLASS_ORDER"]), "rows": len(rows)})
+"""
+    )
+    out = probe(tmp_path, body)
+    assert len(out["names"]) == 16
+    assert out["names"] == out["order"]
+    assert out["rows"] >= 1
+
+
+def test_n_pi_star_backbone_c_override(tmp_path):
+    body = (
+        _load("n_pi_star.pdb")
+        + """
+cmd.set("cartoon_side_chain_helper", 1)
+rows = interactions("lig", "site", classes="n_pi_star", quiet=1)
+helper = {}
+for name in ("C", "CA", "N"):
+    values = []
+    cmd.iterate(f"chain A and name {name}", "values.append(s.cartoon_side_chain_helper)", space={"values": values})
+    helper[name] = values
+emit({"rows": rows, "helper": helper})
+"""
+    )
+    out = probe(tmp_path, body)
+    [row] = out["rows"]
+    assert row["class"] == "n_pi_star"
+    assert out["helper"] == {"C": [False], "CA": [False], "N": [True]}
