@@ -198,7 +198,7 @@ Targets in Å, Harding 2006 Table 4:
 
 - **Donor type:**
   - water O (`is_water`) → OH2;
-  - an O in an anionic group, or a carboxylate O → Asp/Glu O;
+  - an O in an anionic group, or a carboxylate O → Asp/Glu O; also an O with formal charge −1 and at most one heavy neighbour, or a terminal O on an N of bond-order sum 4 or more (phenolate, N-oxide, nitro O⁻, lone hydroxide), with the note `anionic O target used` when the centre is not C, P or S;
   - an O double-bonded to C, or a backbone O → C=O;
   - any other O (hydroxyl, ether) → OH2, as the nearest analogue, with the note `OH2 target used`;
   - an N in an aromatic ring → His N;
@@ -238,7 +238,7 @@ Sources:
 
 The C–H comes from any carbon on the other side from the ring, aromatic or not. The H is placed or virtual (see Hydrogen handling below).
 
-A methyl carbon without a trusted placed H is graded from heavy atoms instead:
+A methyl carbon without a trusted placed H is graded from heavy atoms instead. In a residue without bond orders, a carbon whose only heavy neighbour is a C at most 1.25 Å away is a terminal alkyne carbon (sp, 1 H), not a methyl:
 
 | Criterion | Good | Medium | Poor |
 |---|---|---|---|
@@ -268,7 +268,7 @@ Sources:
 
 ## Chalcogen (`chalcogen`, guide 2, deriv.)
 
-The donor is an S in an aromatic ring that also contains N (thiazole, thiadiazole). The acceptor is an O or N acceptor. The angle is C–S···A, and the larger of the two C neighbours counts.
+The donor is an S in an aromatic ring that also contains a pyridine-type N (thiazole, thiadiazole): a ring N with two ring neighbours, no other heavy neighbour and no H. A ring whose only N is pyrrole-type does not qualify. The acceptor is an O or N acceptor. The angle is C–S···A, and the larger of the two C neighbours counts.
 
 | Criterion | Good | Medium | Poor |
 |---|---|---|---|

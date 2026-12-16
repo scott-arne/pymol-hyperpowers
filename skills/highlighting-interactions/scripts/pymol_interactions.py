@@ -374,10 +374,27 @@ def _resonance_group_count(s: Structure, a: Atom) -> int | None:
     return max(0, share)
 
 
+_SP_BOND_MAX = 1.25
+
+
+def _is_sp_terminal_carbon(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` is a terminal alkyne carbon of a residue without bond orders.
+
+    Without orders every bond reads as single, so the length decides: a C#C bond is about 1.20 A
+    and a C-C single bond about 1.53 A, so the cutoff cannot catch a real methyl.
+    """
+    if a.elem.upper() != "C" or _residue_has_bond_orders(s, a):
+        return False
+    heavy = _covalent_heavy(s, a)
+    return len(heavy) == 1 and heavy[0].elem.upper() == "C" and dist(a.coord, heavy[0].coord) <= _SP_BOND_MAX
+
+
 def _implicit_count(s: Structure, a: Atom) -> int:
     """Return the hydrogens that fill the valence of ``a`` after its heavy bonds, adjusted by its charge."""
     if _on_saturated_n(s, a):
         return 0
+    if _is_sp_terminal_carbon(s, a):
+        return 1
     group = _resonance_group_count(s, a)
     if group is not None:
         return group
@@ -1636,6 +1653,12 @@ def donor_type(s: Structure, a: Atom) -> tuple[str, str]:
         double_c = central.elem.upper() == "C" and any(k == central.key and order == 2 for k, order in a.neighbors)  # noqa: PLR2004
         if double_c or (a.is_protein and a.name == "O"):
             return "CO", ""
+    # A phenolate, alkoxide, N-oxide O or lone hydroxide is as anionic as a carboxylate O, but its
+    # centre is not one of the usual ones, so the note flags that the Asp/Glu target is borrowed.
+    anionic = a.formal_charge < 0 or _on_saturated_n(s, a)
+    other_centre = not heavy or heavy[0].elem.upper() not in _ANIONIC_CENTRALS
+    if len(heavy) <= 1 and anionic and other_centre and not _placed_hydrogens(s, a):
+        return "ASPGLU_O", "anionic O target used"
     return "OH2", "OH2 target used"
 
 
@@ -1949,17 +1972,35 @@ def is_electron_poor(s: Structure, ring: Ring) -> bool:
     return len(fluorines) >= _RING_F_MIN
 
 
+def _is_pyridine_type_n(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` is a ring N with two heavy neighbours, both in one of its rings, and no hydrogen.
+
+    The count is the one perception gives, so Kekule, aromatic-order and order-less rings agree. A
+    pyrrole-type N carries an H or a third heavy neighbour and fails.
+    """
+    if a.elem.upper() != "N" or hydrogen_count(s, a) != 0:
+        return False
+    heavy = s.heavy_neighbors(a)
+    if len(heavy) != _RING_DEGREE:
+        return False
+    wanted = {n.key for n in heavy}
+    return any(
+        a.key in members and wanted <= members for members in ({m.key for m in r.atoms} for r in perception_rings(s))
+    )
+
+
 def detect_chalcogen(s: Structure, grid: Grid) -> list[Interaction]:
     """Return one row per ring S and O or N acceptor pair across sides 1 and 2.
 
-    The S must lie in an aromatic ring that also holds an N (thiazole, thiadiazole), the only S with
-    a sigma-hole worth grading. The C-S...A angle is the larger of the two made with the S's C neighbours.
+    The S must lie in an aromatic ring that also holds a pyridine-type N (thiazole, thiadiazole), the
+    only S with a sigma-hole worth grading; a pyrrole-type N donates electron density into the ring instead.
+    The C-S...A angle is the larger of the two made with the S's C neighbours.
     """
     bands = CRITERIA["chalcogen"]
     azole_s = {
         a.key
         for ring in perception_rings(s)
-        if any(m.elem.upper() == "N" for m in ring.atoms)
+        if any(_is_pyridine_type_n(s, m) for m in ring.atoms)
         for a in ring.atoms
         if a.elem.upper() == "S"
     }

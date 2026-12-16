@@ -1123,3 +1123,15 @@ def test_group_terminal_minimum_is_not_the_ring_degree(monkeypatch):
     )
     s = m.Structure(atoms)
     assert [m.hydrogen_count(s, atoms[i]) for i in (1, 2)] == [0, 0]
+
+
+@pytest.mark.parametrize(("length", "count", "methyl"), [(1.20, 1, False), (1.52, 3, True)])
+def test_terminal_alkyne_carbon_without_bond_orders(length, count, methyl):
+    atoms = _mol(["C", "C", "C"], [(0, 1, 1), (1, 2, 1)])
+    atoms[0].coord = (0.0, 0.0, 0.0)
+    atoms[1].coord = (length, 0.0, 0.0)
+    atoms[2].coord = (length + 1.5, 1.0, 0.0)
+    m = load_script()
+    s = m.Structure(atoms)
+    assert m.hydrogen_count(s, atoms[0]) == count
+    assert m._is_methyl(s, atoms[0]) is methyl

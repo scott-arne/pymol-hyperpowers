@@ -117,7 +117,9 @@ def test_is_electron_poor_excludes_a_pyrrole_type_n():
 # ---------------------------------------------------------------- chalcogen
 
 
-def chalcogen_contact(*, d=3.1, csa=160.0, via=1, ring_n="N", s_side=1, acceptor_order=2, acceptor="O"):
+def chalcogen_contact(
+    *, d=3.1, csa=160.0, via=1, ring_n="N", s_side=1, acceptor_order=2, acceptor="O", n_substituent=None
+):
     """Build a thiazole S (atom 0) with an acceptor ``d`` from it at C-S...A angle ``csa`` to neighbour ``via``.
 
     The acceptor leaves the extension of the S-C(via) bond out of the ring plane, so the other C neighbour
@@ -136,6 +138,12 @@ def chalcogen_contact(*, d=3.1, csa=160.0, via=1, ring_n="N", s_side=1, acceptor
     carbon = atom(11, "C", m.add(a_pos, m.scale(w, 1.23)), side=0, name="CX", resn="ACC")
     atoms = [*ring, acc, carbon]
     bond(atoms, 5, 6, acceptor_order)
+    if n_substituent:
+        # Out of the ring plane, on the side away from the acceptor, so it never meets the contact.
+        n_pos = ring[2].coord
+        sub = atom(12, n_substituent, (n_pos[0] * 1.8, n_pos[1] * 1.8, -1.0), side=s_side, name="SUB", resn="LIG")
+        atoms.append(sub)
+        bond(atoms, 2, len(atoms) - 1)
     return (m, *_structure(atoms)[1:], atoms)
 
 
@@ -170,6 +178,11 @@ def test_chalcogen_grades(kwargs, grade):
 def test_chalcogen_accepts_an_n_acceptor_and_not_a_carbon():
     assert [r.grade for r in _chal_rows(acceptor="N")] == ["good"]
     assert _chal_rows(acceptor="C") == []
+
+
+@pytest.mark.parametrize(("substituent", "rows"), [(None, 1), ("H", 0), ("C", 0)])
+def test_chalcogen_needs_pyridine_type_n(substituent, rows):
+    assert len(_chal_rows(n_substituent=substituent)) == rows
 
 
 def test_chalcogen_row_shape_and_sides():

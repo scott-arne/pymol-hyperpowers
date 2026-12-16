@@ -438,3 +438,56 @@ def test_metal_row_tautomer_unknown():
     s = m.Structure(atoms)
     (row,) = m.detect_metal(s, m.Grid(atoms))
     assert "tautomer unknown" in row.note.split("; ")
+
+
+def _bare(atoms, **kw):
+    m = load_script()
+    return m, m.Structure(atoms, **kw)
+
+
+ANIONIC_NOTE = ("ASPGLU_O", "anionic O target used")
+
+
+def test_phenolate_oxygen_keeps_its_c_centre_behaviour_without_note():
+    # The central atom is C, one of the existing anionic centres, so the O types as before with no note.
+    atoms = [
+        atom(1, "O", (0.0, 0.0, 0.0), side=2, name="O1", resn="LIG", charge=-1),
+        atom(2, "C", (1.3, 0.0, 0.0), side=2, name="C1", resn="LIG"),
+        atom(3, "C", (2.0, 1.2, 0.0), side=2, name="C2", resn="LIG"),
+    ]
+    bond(atoms, 0, 1)
+    bond(atoms, 1, 2, 2)
+    m, s = _bare(atoms)
+    assert m.donor_type(s, atoms[0]) == ("ASPGLU_O", "")
+
+
+def test_n_oxide_oxygen_types_anionic_with_note():
+    atoms = [
+        atom(1, "O", (0.0, 0.0, 0.0), side=2, name="O1", resn="LIG"),
+        atom(2, "N", (1.3, 0.0, 0.0), side=2, name="N1", resn="LIG"),
+        atom(3, "C", (2.0, 1.1, 0.0), side=2, name="C1", resn="LIG"),
+        atom(4, "C", (2.0, -1.1, 0.0), side=2, name="C2", resn="LIG"),
+    ]
+    bond(atoms, 0, 1)
+    bond(atoms, 1, 2, 2)
+    bond(atoms, 1, 3)
+    m, s = _bare(atoms)
+    assert m.donor_type(s, atoms[0]) == ANIONIC_NOTE
+
+
+def test_hydroxide_outside_water_types_anionic_with_note():
+    m = load_script()
+    lone = atom(1, "O", (0.0, 0.0, 0.0), side=2, name="O", resn="OH", charge=-1)
+    assert m.donor_type(m.Structure([lone]), lone) == ANIONIC_NOTE
+    water = atom(2, "O", (0.0, 0.0, 0.0), side=2, name="O", resn="HOH", charge=-1, water=True)
+    assert m.donor_type(m.Structure([water]), water) == ("OH2", "")
+
+
+def test_asp_carboxylate_still_anionic_without_note():
+    m, s, _grid, atoms = _site("ZN", "carboxylate", 2.1)
+    assert m.donor_type(s, atoms[1]) == ("ASPGLU_O", "")
+
+
+def test_alcohol_still_water_target():
+    m, s, _grid, atoms = _site("ZN", "hydroxyl", 2.1)
+    assert m.donor_type(s, atoms[1]) == ("OH2", "OH2 target used")
