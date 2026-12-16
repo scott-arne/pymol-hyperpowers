@@ -208,7 +208,7 @@ This subsection defines the hydrogen count used by Perception and which hydrogen
 **How a donor is graded.** Each N, O or S donor falls into exactly one of three kinds:
 
 - **Placed:** it carries placed hydrogens that the mode trusts. `explicit` trusts every placed H. `auto` trusts placed H only on a planar N (below). `heavy` trusts none. Graded by the H-bond table from each placed H, as before.
-- **Virtual:** a planar N whose hydrogen positions the heavy atoms fix, with no trusted placed H. Graded by the H-bond table from each virtual H, with the note `virtual H`.
+- **Virtual:** a planar N whose hydrogen positions the heavy atoms fix, with no trusted placed H. Graded by the H-bond table from each virtual H, with the note `virtual H`. Correction (2026-12-16, Task 9): a virtual donor gives one row per acceptor, from its best-graded virtual H, because every virtual-H row is drawn from the same donor N and two rows would be the same dash.
   - A **planar N** is an N in an aromatic ring, an N with a bond of order 2 or 4, or an N bonded to an atom that has a bond of order 2 or 4 (amide, guanidinium, amidine, aniline).
   - The position is **fixed** when the N has two heavy neighbours and count 1: the H lies on the external bisector of the two N→neighbour unit vectors, in their plane. It is also fixed when the N has one heavy neighbour Y and count 2: both H lie in the plane of N, Y and another neighbour Z of Y, at 120° to N→Y, one each side. Any choice of Z gives the same pair.
   - N–H is 1.01 Å. A planar N with any other pattern (for example an imine N–H with one heavy neighbour) is rotatable.
