@@ -326,6 +326,16 @@ def test_perception_context_amide_n():
     assert m.perception_rings(s) is m.perception_rings(s)
 
 
+def test_compose_note_splits_joined_parts():
+    m = load_script()
+    assert m.compose_note(["graded from heavy atoms; tautomer unknown", "either may donate"]) == (
+        "graded from heavy atoms; either may donate; tautomer unknown"
+    )
+    assert m.compose_note(["shorter than typical; check for a clash", "virtual H"]) == (
+        "virtual H; shorter than typical; check for a clash"
+    )
+
+
 def test_compose_note_order():
     m = load_script()
     parts = ["charge-assisted", "bond orders missing", "graded from heavy atoms", "either may donate", ""]
@@ -489,6 +499,7 @@ def test_two_hydroxyls_one_row():
     assert row.atoms2 == (atoms[2].label(),)
     assert (row.end1, row.end2) == (atoms[0].key, atoms[2].key)
     assert "either may donate" in row.note
+    assert row.note.index("graded from heavy atoms") < row.note.index("either may donate")
 
 
 def _misplaced_hydroxyl():

@@ -444,7 +444,9 @@ def compose_note(parts: Iterable[str]) -> str:
     ``bond orders missing``; the class's own notes follow in the order given.
     """
     seen: list[str] = []
-    for part in parts:
+    # A part may already be a joined note (a merged row's note), so split it back into notes;
+    # a class note containing "; " survives because its pieces stay adjacent and in order.
+    for part in (p for joined in parts for p in joined.split("; ")):
         if part and part not in seen:
             seen.append(part)
     ordered = [n for n in _NOTE_ORDER if n in seen]
