@@ -226,6 +226,8 @@ class Grid:
 
     def near(self, point: Vec, radius: float) -> list[Atom]:
         """Return the atoms within ``radius`` of ``point``; ``radius`` must not exceed the cell size."""
+        if radius > self.cell:
+            raise ValueError(f"radius {radius} exceeds the grid cell {self.cell}")
         cx, cy, cz = self._index(point)
         found: list[Atom] = []
         for ix in (cx - 1, cx, cx + 1):
