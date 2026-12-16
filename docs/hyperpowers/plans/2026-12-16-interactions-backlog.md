@@ -119,7 +119,7 @@
 **Mirror:** `tests/unit/test_interactions_metal.py:180-200` (graded Zn rows), `tests/unit/test_interactions_sigma_pi.py:166-180` (chalcogen cases).
 
 - [ ] **Step 1: Write the failing tests:**
-  - `test_phenolate_oxygen_types_anionic_with_note`: `donor_type` of a phenolate O (charge −1, bonded to an aromatic C) returns `("ASPGLU_O", "anionic O target used")`.
+  - `test_phenolate_oxygen_keeps_its_c_centre_behaviour_without_note`: `donor_type` of a phenolate O (charge −1, bonded to an aromatic C) returns `("ASPGLU_O", "")`. Correction (2026-12-16): spec 2.4 keeps C, P and S centres without the note; the earlier wording here expected the note.
   - `test_n_oxide_oxygen_types_anionic_with_note`: pyridine N-oxide O without charges returns `("ASPGLU_O", "anionic O target used")`.
   - `test_hydroxide_outside_water_types_anionic_with_note`: an O with charge −1 and no heavy neighbour in a non-water residue returns `("ASPGLU_O", "anionic O target used")`; the same atom in resn HOH returns `("OH2", "")`.
   - `test_asp_carboxylate_still_anionic_without_note`: returns `("ASPGLU_O", "")`; `test_alcohol_still_water_target`: returns `("OH2", "OH2 target used")`.

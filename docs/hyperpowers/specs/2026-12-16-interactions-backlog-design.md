@@ -54,7 +54,7 @@ In `donor_type` (interactions spec, Metal coordination; Task 8 correction), a no
 
 When the central atom is not C, P or S, or the O has no heavy neighbour, the row carries the note `anionic O target used`. The existing C, P and S cases keep their behaviour and no note. A water residue stays `OH2` whatever its charge.
 
-Tests: a Zn with a phenolate O⁻ types `ASPGLU_O` with the note; a pyridine N-oxide O without charges types `ASPGLU_O` with the note; an Asp carboxylate without charges still types `ASPGLU_O` with no note; a neutral alcohol O still types `OH2` with `OH2 target used`.
+Tests: a hydroxide O⁻ outside a water residue types `ASPGLU_O` with the note, and a phenolate O⁻ keeps `ASPGLU_O` with no note, because its centre is a C; a pyridine N-oxide O without charges types `ASPGLU_O` with the note; an Asp carboxylate without charges still types `ASPGLU_O` with no note; a neutral alcohol O still types `OH2` with `OH2 target used`.
 
 ### 2.5 Chalcogen donors need a pyridine-type ring N
 
