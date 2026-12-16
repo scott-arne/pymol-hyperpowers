@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, TypeVar, Union
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -27,6 +27,7 @@ Vec = tuple[float, float, float]
 AtomKey = tuple[str, int]
 ResidueKey = tuple[str, str, str, str, str]
 Bands = tuple[tuple[str, float, float], ...]
+T = TypeVar("T")
 
 HYDROGEN_MODES: tuple[str, ...] = ("auto", "explicit", "heavy")
 GRADE_ORDER: tuple[str, ...] = ("good", "medium", "poor", "ugly", "bad", "ungraded")
@@ -803,6 +804,43 @@ CRITERIA: dict[str, dict[str, Bands]] = {
         "d": (("poor", 0.0, 3.4), ("good", 3.4, 4.2), ("medium", 4.2, 5.0), ("poor", 5.0, 6.0)),
         "angle": (("good", 0.0, 25.0), ("medium", 25.0, 40.0), ("poor", 40.0, 60.0)),
     },
+    # Every band of C...A (aromatic_hbond), the projection (ch_pi) and the heavy-atom projection is
+    # the same grade in the spec, so each only gates the row.
+    "aromatic_hbond": {
+        "h_a": (("good", 0.0, 2.5), ("medium", 2.5, 2.7), ("poor", 2.7, 2.8)),
+        "cha": (("poor", 90.0, 120.0), ("medium", 120.0, 140.0), ("good", 140.0, 180.0)),
+        "c_a": (("good", 0.0, 3.7),),
+    },
+    "ch_pi": {
+        "c_cen": (("good", 0.0, 4.0), ("medium", 4.0, 4.3), ("poor", 4.3, 4.5)),
+        "ch_cen": (("poor", 120.0, 135.0), ("medium", 135.0, 150.0), ("good", 150.0, 180.0)),
+        "proj": (("good", 0.0, 1.2),),
+    },
+    # A methyl without a trusted H is graded from its C alone.
+    "ch_pi_heavy": {
+        "c_cen": (("good", 0.0, 4.0), ("medium", 4.0, 4.3), ("poor", 4.3, 4.5)),
+        "c_proj": (("good", 0.0, 2.1),),
+    },
+    "cf_carbonyl": {
+        "f_c": (("good", 2.8, 3.2), ("medium", 3.2, 3.5), ("poor", 3.5, 3.7)),
+        "f_c_o": (
+            ("poor", 60.0, 70.0),
+            ("medium", 70.0, 80.0),
+            ("good", 80.0, 100.0),
+            ("medium", 100.0, 110.0),
+            ("poor", 110.0, 120.0),
+        ),
+    },
+    "n_pi_star": {
+        "o_c": (("good", 0.0, 3.2), ("medium", 3.2, 3.4), ("poor", 3.4, 3.5)),
+        "o_c_o": (
+            ("poor", 79.0, 89.0),
+            ("medium", 89.0, 99.0),
+            ("good", 99.0, 119.0),
+            ("medium", 119.0, 129.0),
+            ("poor", 129.0, 139.0),
+        ),
+    },
     # Delta is the metal-donor distance minus the Harding target. Na and K have wider bands
     # because their targets are less well determined.
     "metal": {
@@ -1567,6 +1605,225 @@ def detect_metal(s: Structure, grid: Grid) -> list[Interaction]:
     return rows
 
 
+def _outer_edge(bands: Bands) -> float:
+    return max(high for _grade, _low, high in bands)
+
+
+_AROMATIC_HBOND_RADIUS = _outer_edge(CRITERIA["aromatic_hbond"]["c_a"])
+_CH_PI_RADIUS = _outer_edge(CRITERIA["ch_pi"]["c_cen"])
+_CF_RADIUS = _outer_edge(CRITERIA["cf_carbonyl"]["f_c"])
+_N_PI_RADIUS = _outer_edge(CRITERIA["n_pi_star"]["o_c"])
+_N_PI_SHORT = 2.6
+_DOUBLE_BOND = 2
+
+
+def _best(options: Iterable[tuple[str, T]]) -> tuple[str, T] | None:
+    """Return the option with the best grade (the first on a tie), or ``None`` without options."""
+    return min(options, key=lambda o: _INTERACTION_GRADES.index(o[0]), default=None)
+
+
+def _ordered_row(  # noqa: PLR0917  # one row from its already computed parts
+    kind: str,
+    grade: str,
+    first_side: int,
+    parts_a: tuple[tuple[str, ...], Endpoint],
+    parts_b: tuple[tuple[str, ...], Endpoint],
+    measures: dict[str, float],
+    note: str,
+) -> Interaction:
+    """Build a row in which participant ``a`` is on ``first_side`` and ``b`` on the other side."""
+    labels_a, end_a = parts_a
+    labels_b, end_b = parts_b
+    if first_side == 1:
+        return Interaction(kind, grade, labels_a, labels_b, measures, note, end_a, end_b)
+    return Interaction(kind, grade, labels_b, labels_a, measures, note, end_b, end_a)
+
+
+def _plane_distance(ring: Ring, point: Vec) -> float:
+    """Return the distance from the ring centroid of ``point`` projected onto the ring plane."""
+    v = sub(point, ring.center)
+    return norm(sub(v, scale(ring.normal, dot(v, ring.normal))))
+
+
+def _carbonyl_oxygens(s: Structure, c: Atom) -> list[Atom]:
+    """Return the oxygens double-bonded to ``c``."""
+    return [
+        o
+        for o in s.bonded(c)
+        if o.elem.upper() == "O" and any(k == c.key and n == _DOUBLE_BOND for k, n in o.neighbors)
+    ]
+
+
+def _carbonyl_carbons(s: Structure, o: Atom) -> list[Atom]:
+    """Return the carbons double-bonded to the oxygen ``o``."""
+    return [
+        c
+        for c in s.bonded(o)
+        if c.elem.upper() == "C" and any(k == c.key and n == _DOUBLE_BOND for k, n in o.neighbors)
+    ]
+
+
+def detect_aromatic_hbond(s: Structure, grid: Grid) -> list[Interaction]:
+    """Return one row per aromatic C-H and acceptor pair across sides 1 and 2.
+
+    The H is a trusted placed one or, failing that, the virtual H the ring fixes (drawn from the C,
+    with the note ``virtual H``). The acceptor is as for H-bonds.
+    """
+    bands = CRITERIA["aromatic_hbond"]
+    in_ring = {m.key for ring in perception_rings(s) for m in ring.atoms if m.elem.upper() == "C"}
+    rows: list[Interaction] = []
+    for c in sorted((a for a in s.atoms if a.side in (1, 2) and a.key in in_ring), key=lambda a: a.key):
+        placed = trusted_hydrogens(s, c)
+        points: list[tuple[Vec, Atom | None]] = [(h.coord, h) for h in placed]
+        if not placed:
+            points = [(p, None) for p in virtual_hydrogens(s, c)]
+        if not points:
+            continue
+        for acc in sorted(grid.near(c.coord, _AROMATIC_HBOND_RADIUS), key=lambda a: a.key):
+            if acc.side != 3 - c.side or not is_hbond_acceptor(s, acc):
+                continue
+            c_a = dist(c.coord, acc.coord)
+            for coord, h in points:
+                h_a = dist(coord, acc.coord)
+                cha = angle(c.coord, coord, acc.coord)
+                grade = worst(
+                    [grade_value(bands["h_a"], h_a), grade_value(bands["cha"], cha), grade_value(bands["c_a"], c_a)]
+                )
+                if grade is None:
+                    continue
+                note = compose_note(["" if h is not None else "virtual H", *perception_notes(s, [acc])])
+                labels = (c.label(),) if h is None else (c.label(), h.label())
+                measures = {"h_a": h_a, "cha": cha, "c_a": c_a}
+                end = c.key if h is None else h.key
+                rows.append(
+                    _ordered_row(
+                        "aromatic_hbond", grade, c.side, (labels, end), ((acc.label(),), acc.key), measures, note
+                    )
+                )
+    return rows
+
+
+def _ch_pi_row(s: Structure, c: Atom, ring: Ring) -> Interaction | None:
+    """Grade the C of side ``c.side`` against ``ring``: from its trusted or virtual H, else (a methyl) from the C."""
+    c_cen = dist(c.coord, ring.center)
+    if grade_value(CRITERIA["ch_pi"]["c_cen"], c_cen) is None:
+        return None
+    ring_labels = (ring.label(),)
+    ring_end = Centroid(ring.label(), ring.center)
+    placed = trusted_hydrogens(s, c)
+    points: list[tuple[Vec, Atom | None]] = [(h.coord, h) for h in placed]
+    if not placed:
+        points = [(p, None) for p in virtual_hydrogens(s, c)]
+    if not points:
+        if not _is_methyl(s, c):
+            return None
+        heavy = CRITERIA["ch_pi_heavy"]
+        c_proj = _plane_distance(ring, c.coord)
+        grade = worst([grade_value(heavy["c_cen"], c_cen), grade_value(heavy["c_proj"], c_proj)])
+        if grade is None:
+            return None
+        measures = {"c_cen": c_cen, "c_proj": c_proj}
+        return _ordered_row(
+            "ch_pi", grade, c.side, ((c.label(),), c.key), (ring_labels, ring_end), measures, "graded from heavy atoms"
+        )
+    bands = CRITERIA["ch_pi"]
+    options: list[tuple[str, tuple[Vec, Atom | None, dict[str, float]]]] = []
+    for coord, h in points:
+        ch_cen = angle(c.coord, coord, ring.center)
+        proj = _plane_distance(ring, coord)
+        grade = worst(
+            [grade_value(bands["c_cen"], c_cen), grade_value(bands["ch_cen"], ch_cen), grade_value(bands["proj"], proj)]
+        )
+        if grade is not None:
+            options.append((grade, (coord, h, {"c_cen": c_cen, "ch_cen": ch_cen, "proj": proj})))
+    # One row per C and ring, from the best H: the H of a CH2 are drawn to the same centroid.
+    found = _best(options)
+    if found is None:
+        return None
+    grade, (_coord, h, measures) = found
+    labels = (c.label(),) if h is None else (c.label(), h.label())
+    end = c.key if h is None else h.key
+    note = "virtual H" if h is None else ""
+    return _ordered_row("ch_pi", grade, c.side, (labels, end), (ring_labels, ring_end), measures, note)
+
+
+def detect_ch_pi(s: Structure, grid: Grid) -> list[Interaction]:
+    """Return one row per carbon and aromatic ring pair on opposite sides.
+
+    The C-H is a trusted placed one or a virtual one; a methyl without a trusted H is graded from
+    heavy atoms. Rows without a placed H are drawn from the C; the ring end is its centroid.
+    """
+    rows: list[Interaction] = []
+    for ring_side in (1, 2):
+        for ring in _cached_rings(s, ring_side):
+            near = grid.near(ring.center, _CH_PI_RADIUS)
+            for c in sorted(
+                (a for a in near if a.side == 3 - ring_side and a.elem.upper() == "C"), key=lambda a: a.key
+            ):
+                row = _ch_pi_row(s, c, ring)
+                if row is not None:
+                    rows.append(row)
+    return rows
+
+
+def detect_cf_carbonyl(s: Structure, grid: Grid) -> list[Interaction]:
+    """Return one row per C-bound fluorine and carbonyl carbon pair across sides 1 and 2."""
+    bands = CRITERIA["cf_carbonyl"]
+    rows: list[Interaction] = []
+    fluorines = (a for a in s.atoms if a.side in (1, 2) and a.elem.upper() == "F")
+    for f in sorted(fluorines, key=lambda a: a.key):
+        if not any(n.elem.upper() == "C" for n in s.heavy_neighbors(f)):
+            continue
+        for c in sorted(grid.near(f.coord, _CF_RADIUS), key=lambda a: a.key):
+            if c.side != 3 - f.side or c.elem.upper() != "C":
+                continue
+            f_c = dist(f.coord, c.coord)
+            options: list[tuple[str, dict[str, float]]] = []
+            for o in _carbonyl_oxygens(s, c):
+                f_c_o = angle(f.coord, c.coord, o.coord)
+                grade = worst([grade_value(bands["f_c"], f_c), grade_value(bands["f_c_o"], f_c_o)])
+                if grade is not None:
+                    options.append((grade, {"f_c": f_c, "f_c_o": f_c_o}))
+            found = _best(options)
+            if found is not None:
+                grade, measures = found
+                rows.append(
+                    _ordered_row(
+                        "cf_carbonyl", grade, f.side, ((f.label(),), f.key), ((c.label(),), c.key), measures, ""
+                    )
+                )
+    return rows
+
+
+def detect_n_pi_star(s: Structure, grid: Grid) -> list[Interaction]:
+    """Return one row per carbonyl O and carbonyl C pair, the C on the other side from the O."""
+    bands = CRITERIA["n_pi_star"]
+    rows: list[Interaction] = []
+    for o in sorted((a for a in s.atoms if a.side in (1, 2) and a.elem.upper() == "O"), key=lambda a: a.key):
+        if not _carbonyl_carbons(s, o):
+            continue
+        for c in sorted(grid.near(o.coord, _N_PI_RADIUS), key=lambda a: a.key):
+            if c.side != 3 - o.side or c.elem.upper() != "C":
+                continue
+            o_c = dist(o.coord, c.coord)
+            options: list[tuple[str, dict[str, float]]] = []
+            for partner in _carbonyl_oxygens(s, c):
+                o_c_o = angle(o.coord, c.coord, partner.coord)
+                grade = worst([grade_value(bands["o_c"], o_c), grade_value(bands["o_c_o"], o_c_o)])
+                if grade is not None:
+                    options.append((grade, {"o_c": o_c, "o_c_o": o_c_o}))
+            found = _best(options)
+            if found is not None:
+                grade, measures = found
+                note = "short (Bartlett outlier range)" if o_c < _N_PI_SHORT else ""
+                rows.append(
+                    _ordered_row(
+                        "n_pi_star", grade, o.side, ((o.label(),), o.key), ((c.label(),), c.key), measures, note
+                    )
+                )
+    return rows
+
+
 # Each detector is called as ``fn(structure, grid)``; ``detect_hbond`` also takes the
 # keyword ``heavy``, which the adapter passes only to the detectors that accept it.
 DETECTORS: dict[str, Callable[..., list[Interaction]]] = {
@@ -1576,6 +1833,10 @@ DETECTORS: dict[str, Callable[..., list[Interaction]]] = {
     "pi_pi": detect_pi_pi,
     "cation_pi": detect_cation_pi,
     "metal": detect_metal,
+    "aromatic_hbond": detect_aromatic_hbond,
+    "ch_pi": detect_ch_pi,
+    "cf_carbonyl": detect_cf_carbonyl,
+    "n_pi_star": detect_n_pi_star,
 }
 
 
@@ -1629,7 +1890,9 @@ _WATER_RADIUS = 4.1
 _METAL_RADIUS = 3.5
 _BACKBONE_NAMES = frozenset({"N", "C", "O", "CA"})
 _OVERRIDE_GRADES = ("good", "medium")
-_ANGLE_KEYS = frozenset({"dha", "hax", "xda", "dax", "oop", "theta1", "theta2", "plane_angle", "angle"})
+_ANGLE_KEYS = frozenset(
+    {"dha", "hax", "xda", "dax", "oop", "theta1", "theta2", "plane_angle", "angle", "cha", "ch_cen", "f_c_o", "o_c_o"}
+)
 _MEASURE_LABELS = {
     "h_a": "H..A",
     "d_a": "D..A",
@@ -1638,6 +1901,15 @@ _MEASURE_LABELS = {
     "xda": "X-D..A",
     "dax": "D..A-X",
     "plane_angle": "plane",
+    "cha": "C-H..A",
+    "c_a": "C..A",
+    "c_cen": "C..cen",
+    "ch_cen": "C-H..cen",
+    "c_proj": "C proj",
+    "f_c": "F..C",
+    "f_c_o": "F..C=O",
+    "o_c": "O..C",
+    "o_c_o": "O..C=O",
 }
 
 
