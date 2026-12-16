@@ -261,6 +261,22 @@ def test_3eqc_ligand_site_has_no_metal_row(eqc_rows):
     assert not [r for r in eqc_rows if r["class"] == "metal"]
 
 
+def test_3eqc_halogen_bond_is_not_a_clash(tmp_path):
+    # The Good I23...Val127 O halogen bond sits inside 0.89 of the vdW sum, so it must not also be a clash.
+    body = SITE_BODY.replace("quiet=1)", 'classes="halogen+clash", quiet=1)').format(
+        path=str(DATA / "3eqc_site.cif"), resn="3BM", extra=()
+    )
+    rows = probe(tmp_path, body)
+    assert [r for r in rows if r["class"] == "halogen" and any(a.endswith("/I23") for a in r["atoms1"] + r["atoms2"])]
+    assert not [
+        r
+        for r in rows
+        if r["class"] == "clash"
+        and any(a.endswith("/I23") for a in r["atoms1"] + r["atoms2"])
+        and any("VAL 127" in a and a.endswith("/O") for a in r["atoms1"] + r["atoms2"])
+    ]
+
+
 def test_3ptb_salt_bridge(ptb_rows):
     assert [r for r in ptb_rows if r["class"] == "salt_bridge" and r["grade"] in GOOD_OR_MEDIUM]
 

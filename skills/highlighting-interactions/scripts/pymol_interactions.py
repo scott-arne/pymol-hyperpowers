@@ -2171,13 +2171,27 @@ def _heavy_parent(s: Structure, a: Atom) -> Atom:
 
 
 def _contact_pairs(s: Structure, grid: Grid) -> set[frozenset[AtomKey]]:
-    """Return the atom pairs of every H-bond and salt-bridge row, whichever classes were asked for.
+    """Return the atom pairs of the contact classes a clash must not repeat, whichever classes were asked for.
 
-    A row covers its two heavy atoms and each one's hydrogens against the other's heavy atom, so
-    the H of an H-bond and the donor's other hydrogens are included.
+    These are the H-bond and salt-bridge rows and the atom-to-atom rows of the halogen, metal,
+    chalcogen, aromatic H-bond, C-F...C=O and n->pi* classes, which sit inside the clash cutoff by
+    design. A row covers its two heavy atoms and each one's hydrogens against the other's heavy
+    atom, so the H of an H-bond and the donor's other hydrogens are included. A row with a
+    centroid end is not an atom pair. An external metal is on side 3, so its pair never meets a
+    side-1 to side-2 clash pair and excludes nothing.
     """
     pairs: set[frozenset[AtomKey]] = set()
-    for row in [*detect_hbond(s, grid), *detect_salt_bridge(s, grid)]:
+    detectors = (
+        detect_hbond,
+        detect_salt_bridge,
+        detect_halogen,
+        detect_metal,
+        detect_chalcogen,
+        detect_aromatic_hbond,
+        detect_cf_carbonyl,
+        detect_n_pi_star,
+    )
+    for row in (r for detect in detectors for r in detect(s, grid)):
         if isinstance(row.end1, Centroid) or isinstance(row.end2, Centroid):
             continue
         p1, p2 = _heavy_parent(s, s.get(row.end1)), _heavy_parent(s, s.get(row.end2))
@@ -2210,7 +2224,8 @@ def detect_clash(s: Structure, grid: Grid) -> list[Interaction]:
     """Return one row per atom pair across sides 1 and 2 that is closer than the vdW ratios allow.
 
     The ratio is the distance over the sum of the two PyMOL vdW radii, graded ``ugly`` or ``bad``.
-    Pairs within three bonds (over every atom read), pairs of an H-bond or salt-bridge row, and
+    Pairs within three bonds (over every atom read), pairs of an H-bond, salt-bridge, halogen, metal,
+    chalcogen, aromatic H-bond, C-F...C=O or n->pi* row (see ``_contact_pairs``), and
     placed hydrogens that the mode does not trust (those on rotatable donors under ``auto``) are
     left out. The measures are ``d`` and ``ratio``.
     """

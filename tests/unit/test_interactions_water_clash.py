@@ -1,6 +1,9 @@
 import math
 
 import pytest
+from test_interactions_aromatic import halogen_pair
+from test_interactions_metal import _site
+from test_interactions_sigma_pi import chalcogen_contact
 
 from support.interactions import atom, bond, load_script
 
@@ -347,3 +350,51 @@ def test_clash_bond_graph_includes_context_atoms():
     bond(atoms, 1, 2)
     s = m.Structure(atoms)
     assert m.detect_clash(s, m.Grid(s.side(1) + s.side(2))) == []
+
+
+def _ratio(m, a, b):
+    return m.dist(a.coord, b.coord) / (a.vdw + b.vdw)
+
+
+def test_clash_excludes_halogen_bond():
+    # The 3EQC case: C-I...O=C at 3.11 A and 177 degrees is a Good halogen bond that is also inside 0.89 of the vdW sum.
+    m, s, grid, atoms = halogen_pair(halogen="I", d=3.11, theta1=177.0)
+    atoms[0].vdw, atoms[2].vdw = 1.98, 1.52  # PyMOL's radii; the builder's default is 1.7 for every atom
+    (halogen,) = m.detect_halogen(s, grid)
+    assert halogen.grade == "good"
+    assert _ratio(m, atoms[0], atoms[2]) < 0.89
+    assert [r.kind for r in m.detect_clash(s, grid)] == []
+
+
+def test_clash_excludes_metal_coordination():
+    m, s, grid, atoms = _site("ZN", "his", 2.03)
+    (metal,) = m.detect_metal(s, grid)
+    assert metal.grade == "good"
+    assert _ratio(m, atoms[0], atoms[1]) < 0.89
+    assert (metal.end1, metal.end2) == (atoms[0].key, atoms[1].key)
+    # Only the metal and the donor are excluded; the donor's ring neighbours are other pairs.
+    pairs = {frozenset((r.end1, r.end2)) for r in m.detect_clash(s, grid)}
+    assert frozenset((atoms[0].key, atoms[1].key)) not in pairs
+
+
+def test_clash_excludes_chalcogen_bond():
+    m, s, grid, atoms = chalcogen_contact(d=2.9)
+    atoms[0].vdw, atoms[5].vdw = 1.80, 1.52  # PyMOL's radii for S and O
+    (chalcogen,) = m.detect_chalcogen(s, grid)
+    assert _ratio(m, atoms[0], atoms[5]) < 0.89
+    assert (chalcogen.end1, chalcogen.end2) == (atoms[0].key, atoms[5].key)
+    pairs = {frozenset((r.end1, r.end2)) for r in m.detect_clash(s, grid)}
+    assert frozenset((atoms[0].key, atoms[5].key)) not in pairs
+
+
+def test_clash_keeps_a_pair_beside_an_excluded_contact():
+    # The exclusion is per pair: a second acceptor atom in the same close range still clashes.
+    m, s, grid, atoms = halogen_pair(halogen="I", d=3.11, theta1=177.0)
+    extra = atom(50, "O", (2.9, 0.5, 0.0), side=2, name="OX", resn="ACC")
+    extra.vdw = 1.52
+    atoms[0].vdw, atoms[2].vdw = 1.98, 1.52
+    s = m.Structure([*atoms, extra])
+    grid = m.Grid(s.side(1) + s.side(2))
+    keys = {frozenset((r.end1, r.end2)) for r in m.detect_clash(s, grid)}
+    assert frozenset((atoms[0].key, extra.key)) in keys
+    assert frozenset((atoms[0].key, atoms[2].key)) not in keys
