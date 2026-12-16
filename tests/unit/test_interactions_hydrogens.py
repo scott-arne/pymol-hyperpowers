@@ -358,3 +358,344 @@ def test_hydroxyl_sp2_by_bond_order():
     s = m.Structure(atoms)
     assert not m.is_sp2_acceptor(s, atoms[1])
     assert m.is_sp2_acceptor(s, atoms[5])
+
+
+# --- Virtual-H and heavy-atom hydrogen-bond grading (Task 9) -------------------------------------
+
+# The heavy-atom hydrogen-bond table of the spec, transcribed band by band.
+HEAVY_TABLE = {
+    "d_a": (("poor", 0.0, 2.5), ("medium", 2.5, 2.6), ("good", 2.6, 3.0), ("medium", 3.0, 3.3), ("poor", 3.3, 3.6)),
+    "xda": (
+        ("poor", 68.5, 75.5),
+        ("medium", 75.5, 89.5),
+        ("good", 89.5, 129.5),
+        ("medium", 129.5, 143.5),
+        ("poor", 143.5, 150.5),
+    ),
+    "dax": (("medium", 90.0, 110.0), ("good", 110.0, 150.0), ("medium", 150.0, 180.0)),
+    "oop": (("good", 0.0, 25.0), ("medium", 25.0, 40.0), ("poor", 40.0, 90.0)),
+}
+HEAVY_GOOD = {"d_a": 2.8, "xda": [109.5], "dax": [120.0], "oop": 10.0}
+
+
+def _polar(a, deg, length):
+    """Return the offset of length ``length`` at ``deg`` degrees from +x in the xy plane."""
+    r = math.radians(deg)
+    return (length * math.cos(r), length * math.sin(r), 0.0)
+
+
+def _plus(a, b):
+    return tuple(x + y for x, y in zip(a, b, strict=True))
+
+
+def _heavy_pair(*, d_a=2.8, xda=109.5, dax=120.0, donor="hydroxyl", acc_charge=0, donor_charge=0):
+    """Return a donor with no H at the origin and a carbonyl-type acceptor ``d_a`` away on +x."""
+    m = load_script()
+    a_pos = (d_a, 0.0, 0.0)
+    if donor == "water":
+        atoms = [atom(0, "O", (0, 0, 0), side=1, name="OW", resn="HOH", water=True)]
+    elif donor == "lysine":
+        atoms = [atom(0, "N", (0, 0, 0), side=1, name="NZ", resn="LYS", charge=donor_charge)]
+        atoms.append(atom(1, "C", _polar(0, xda, 1.5), side=1, name="CE", resn="LYS"))
+        bond(atoms, 0, 1)
+    else:
+        atoms = [atom(0, "O", (0, 0, 0), side=1, name="OH", resn="DON")]
+        atoms.append(atom(1, "C", _polar(0, xda, 1.43), side=1, name="C", resn="DON"))
+        bond(atoms, 0, 1)
+    first = len(atoms)
+    toward_donor = 180.0
+    atoms.append(atom(10, "O", a_pos, side=2, name="OA", resn="ACC", resi="2", charge=acc_charge))
+    atoms.append(
+        atom(11, "C", _plus(a_pos, _polar(0, toward_donor - dax, 1.25)), side=2, name="CA", resn="ACC", resi="2")
+    )
+    bond(atoms, first, first + 1, 1 if acc_charge else 2)
+    if acc_charge:
+        # The second carboxylate O makes the anionic group; it points away from the donor.
+        atoms.append(
+            atom(12, "O", _plus(atoms[first + 1].coord, _polar(0, 20.0, 1.25)), side=2, name="OB", resn="ACC", resi="2")
+        )
+        bond(atoms, first + 1, first + 2, 2)
+    return m, m.Structure(atoms), atoms
+
+
+def _heavy_rows(**kwargs):
+    m, s, _atoms = _heavy_pair(**kwargs)
+    return m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+
+
+def test_hbond_heavy_criteria_table():
+    assert load_script().CRITERIA["hbond_heavy"] == HEAVY_TABLE
+
+
+@pytest.mark.parametrize(
+    ("key", "grade", "low"),
+    [(key, grade, low) for key, bands in HEAVY_TABLE.items() for grade, low, _high in bands],
+)
+def test_grade_hbond_heavy_band_edges(key, grade, low):
+    m = load_script()
+    values = {**HEAVY_GOOD}
+    values[key] = [low] if key in ("xda", "dax") else low
+    assert m.grade_hbond_heavy(**values) == grade
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "grade"),
+    [
+        ({"xda": 68.5}, "poor"),
+        ({"xda": 75.5}, "medium"),
+        ({"xda": 89.5}, "good"),
+        ({"xda": 129.5}, "medium"),
+        ({"xda": 143.5}, "poor"),
+        ({"xda": 150.5}, None),
+        ({"xda": 68.4}, None),
+        ({"dax": 89.0}, None),
+        ({"d_a": 3.6}, None),
+    ],
+)
+def test_hbond_heavy_band_edges(kwargs, grade):
+    rows = _heavy_rows(**kwargs)
+    assert [r.grade for r in rows] == ([grade] if grade else [])
+    if grade:
+        assert "graded from heavy atoms" in rows[0].note
+        assert rows[0].measures["xda"] == pytest.approx(kwargs.get("xda", 109.5))
+
+
+def test_water_donor_has_no_xda():
+    (row,) = _heavy_rows(donor="water")
+    assert row.grade == "good"
+    assert "xda" not in row.measures
+    assert row.measures["d_a"] == pytest.approx(2.8)
+
+
+def test_heavy_charge_assisted_short():
+    (row,) = _heavy_rows(donor="lysine", donor_charge=1, acc_charge=-1, d_a=2.4)
+    assert row.grade == "medium"
+    assert "short charge-assisted (Steiner strong)" in row.note
+
+
+def test_two_hydroxyls_one_row():
+    m = load_script()
+    atoms = [
+        atom(0, "O", (0, 0, 0), side=1, name="O1", resn="ONE"),
+        atom(1, "C", _polar(0, 109.5, 1.43), side=1, name="C1", resn="ONE"),
+        atom(2, "O", (2.8, 0, 0), side=2, name="O2", resn="TWO", resi="2"),
+        atom(3, "C", _plus((2.8, 0, 0), _polar(0, 70.5, 1.43)), side=2, name="C2", resn="TWO", resi="2"),
+    ]
+    bond(atoms, 0, 1)
+    bond(atoms, 2, 3)
+    s = m.Structure(atoms)
+    (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    assert row.atoms1 == (atoms[0].label(),)
+    assert row.atoms2 == (atoms[2].label(),)
+    assert (row.end1, row.end2) == (atoms[0].key, atoms[2].key)
+    assert "either may donate" in row.note
+
+
+def _misplaced_hydroxyl():
+    """Return a hydroxyl whose placed H is at H...A 1.98 and H...A-X 89 degrees, as in 1HSG's MK1."""
+    h = (1.98, 0.0, 0.0)
+    d = _plus(h, _polar(0, 30.0, 0.97))
+    to_h = (h[0] - d[0], h[1] - d[1])
+    norm = math.hypot(*to_h)
+    turn = math.radians(109.5)
+    ux, uy = to_h[0] / norm, to_h[1] / norm
+    c = _plus(
+        d, (1.43 * (ux * math.cos(turn) - uy * math.sin(turn)), 1.43 * (ux * math.sin(turn) + uy * math.cos(turn)), 0)
+    )
+    atoms = [
+        atom(0, "O", d, side=1, name="O4", resn="MK1"),
+        atom(1, "H", h, side=1, name="HO4", resn="MK1"),
+        atom(2, "C", c, side=1, name="C4", resn="MK1"),
+        atom(10, "O", (0, 0, 0), side=2, name="OD2", resn="ASP", resi="25"),
+        atom(11, "C", _polar(0, -89.0, 1.25), side=2, name="CG", resn="ASP", resi="25"),
+    ]
+    bond(atoms, 0, 1)
+    bond(atoms, 0, 2)
+    bond(atoms, 3, 4, 2)
+    return atoms
+
+
+def test_auto_finds_misplaced_hydroxyl():
+    m = load_script()
+    atoms = _misplaced_hydroxyl()
+    s = m.Structure(atoms, "auto")
+    (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    assert "graded from heavy atoms" in row.note
+    assert (row.end1, row.end2) == (atoms[0].key, atoms[3].key)
+    explicit = m.Structure(_misplaced_hydroxyl(), "explicit")
+    assert m.detect_hbond(explicit, m.Grid(explicit.side(1) + explicit.side(2))) == []
+
+
+def _backbone_nh(*, hydrogen=False, acceptor_distance=2.9):
+    """Return a backbone N (with or without its H) and a carbonyl O on its external bisector."""
+    atoms = [
+        atom(0, "N", (0, 0, 0), side=1, name="N", resn="GLY", resi="2", protein=True),
+        atom(1, "C", _polar(0, -58.5, 1.46), side=1, name="CA", resn="GLY", resi="2", protein=True),
+        atom(2, "C", _polar(0, 58.5, 1.33), side=0, name="C", resn="GLY", resi="1", protein=True),
+        atom(
+            3,
+            "O",
+            _plus(_polar(0, 58.5, 1.33), _polar(0, 0.0, 1.23)),
+            side=0,
+            name="O",
+            resn="GLY",
+            resi="1",
+            protein=True,
+        ),
+        atom(
+            4,
+            "C",
+            _plus(_polar(0, -58.5, 1.46), _polar(0, -60.0, 1.52)),
+            side=1,
+            name="C",
+            resn="GLY",
+            resi="2",
+            protein=True,
+        ),
+        atom(
+            5,
+            "O",
+            _plus(_plus(_polar(0, -58.5, 1.46), _polar(0, -60.0, 1.52)), _polar(0, 0.0, 1.23)),
+            side=1,
+            name="O",
+            resn="GLY",
+            resi="2",
+            protein=True,
+        ),
+        atom(10, "O", (-acceptor_distance, 0, 0), side=2, name="OA", resn="ACC", resi="5"),
+        atom(
+            11, "C", _plus((-acceptor_distance, 0, 0), _polar(0, 120.0, 1.23)), side=2, name="CA", resn="ACC", resi="5"
+        ),
+    ]
+    bond(atoms, 0, 1)
+    bond(atoms, 0, 2)
+    bond(atoms, 2, 3, 2)
+    bond(atoms, 1, 4)
+    bond(atoms, 4, 5, 2)
+    bond(atoms, 6, 7, 2)
+    if hydrogen:
+        atoms.append(atom(20, "H", (-1.01, 0, 0), side=1, name="H", resn="GLY", resi="2", protein=True))
+        bond(atoms, 0, len(atoms) - 1)
+    return atoms
+
+
+def test_virtual_backbone_nh():
+    m = load_script()
+    atoms = _backbone_nh()
+    s = m.Structure(atoms)
+    (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    assert row.grade == "good"
+    assert row.note == "virtual H"
+    assert row.end1 == atoms[0].key
+    assert row.atoms1 == (atoms[0].label(),)
+    (h,) = m.virtual_hydrogens(s, atoms[0])
+    assert m.dist(h, atoms[0].coord) == pytest.approx(1.01)
+    plane = m.cross(m.sub(atoms[2].coord, atoms[0].coord), m.sub(atoms[1].coord, atoms[0].coord))
+    assert m.dot(plane, m.sub(h, atoms[0].coord)) == pytest.approx(0.0, abs=1e-9)
+    assert m.donor_kind(s, atoms[0]) == "virtual"
+
+
+def test_placed_nh_used_under_auto():
+    m = load_script()
+    atoms = _backbone_nh(hydrogen=True)
+    s = m.Structure(atoms)
+    assert m.donor_kind(s, atoms[0]) == "placed"
+    (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    assert row.atoms1 == (atoms[0].label(), atoms[-1].label())
+    assert row.end1 == atoms[-1].key
+    assert row.note == ""
+
+
+def test_trusted_hydrogens_by_mode():
+    m = load_script()
+    atoms = _backbone_nh(hydrogen=True)
+    for mode, expected in (("auto", 1), ("explicit", 1), ("heavy", 0)):
+        s = m.Structure(atoms, mode)
+        assert len(m.trusted_hydrogens(s, atoms[0])) == expected
+    misplaced = _misplaced_hydroxyl()
+    assert m.trusted_hydrogens(m.Structure(misplaced, "auto"), misplaced[0]) == []
+    assert len(m.trusted_hydrogens(m.Structure(misplaced, "explicit"), misplaced[0])) == 1
+
+
+def test_virtual_arg_nh2_pair():
+    m = load_script()
+    # CZ(0) NE(1) NH1(2) NH2(3) CD(4), in the xy plane.
+    atoms = _mol(["C", "N", "N", "N", "C"], [(0, 1, 1), (0, 2, 2), (0, 3, 1), (1, 4, 1)], {2: 1}, resn="ARG")
+    for i, deg in ((1, 90.0), (2, 210.0), (3, 330.0)):
+        atoms[i].coord = _polar(0, deg, 1.33)
+    atoms[0].coord = (0.0, 0.0, 0.0)
+    atoms[4].coord = _plus(atoms[1].coord, _polar(0, 150.0, 1.46))
+    s = m.Structure(atoms)
+    pair = m.virtual_hydrogens(s, atoms[3])
+    assert len(pair) == 2 == m.hydrogen_count(s, atoms[3])
+    n, cz = atoms[3].coord, atoms[0].coord
+    for h in pair:
+        assert m.dist(h, n) == pytest.approx(1.01)
+        assert m.angle(h, n, cz) == pytest.approx(120.0)
+        assert h[2] == pytest.approx(0.0, abs=1e-9)
+    assert m.donor_kind(s, atoms[3]) == "virtual"
+
+
+def test_virtual_aromatic_ch():
+    m = load_script()
+    atoms = _ring(["C"] * 6, [2, 1, 2, 1, 2, 1])
+    s = m.Structure(atoms)
+    (h,) = m.virtual_hydrogens(s, atoms[0])
+    assert m.dist(h, atoms[0].coord) == pytest.approx(1.08)
+    assert h[0] == pytest.approx(1.4 + 1.08)
+    assert h[2] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_virtual_sp3_ch2():
+    m = load_script()
+    atoms = _mol(["C", "N", "C"], [(0, 1, 1), (0, 2, 1)], resn="GLY")
+    atoms[0].coord = (0.0, 0.0, 0.0)
+    atoms[1].coord = _polar(0, 35.0, 1.46)
+    atoms[2].coord = _polar(0, -35.0, 1.52)
+    s = m.Structure(atoms)
+    pair = m.virtual_hydrogens(s, atoms[0])
+    assert len(pair) == 2
+    for h in pair:
+        assert m.dist(h, atoms[0].coord) == pytest.approx(1.08)
+    assert m.angle(pair[0], atoms[0].coord, pair[1]) == pytest.approx(109.5, abs=1.0)
+
+
+def test_methyl_has_no_virtual_h():
+    m = load_script()
+    atoms = _mol(["C", "C"], [(0, 1, 1)])
+    s = m.Structure(atoms)
+    assert m.virtual_hydrogens(s, atoms[0]) == []
+    hydroxyl = _mol(["O", "C"], [(0, 1, 1)])
+    assert m.virtual_hydrogens(m.Structure(hydroxyl), hydroxyl[0]) == []
+
+
+def test_tautomer_unknown_note():
+    m = load_script()
+    ring = _imidazole()
+    for a in ring:
+        a.side = 1
+    n = ring[0].coord
+    outward = m.scale(
+        m.sub(n, m.centroid([a.coord for a in ring])), 1.0 / m.norm(m.sub(n, m.centroid([a.coord for a in ring])))
+    )
+    o_pos = m.add(n, m.scale(outward, 2.9))
+    c_dir = _tilted(m, m.scale(outward, -1.0), 120.0, (0.0, 0.0, 1.0))
+    atoms = [
+        *ring,
+        atom(10, "O", o_pos, side=2, name="OA", resn="ACC", resi="2"),
+        atom(11, "C", m.add(o_pos, m.scale(c_dir, 1.23)), side=2, name="CA", resn="ACC", resi="2"),
+    ]
+    bond(atoms, 5, 6, 2)
+    s = m.Structure(atoms)
+    rows = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    assert [r.grade for r in rows] == ["good"]
+    assert "tautomer unknown" in rows[0].note
+    assert "virtual H" in rows[0].note
+
+
+def _tilted(m, direction, angle, ref):
+    u = m.scale(direction, 1.0 / m.norm(direction))
+    perpendicular = m.sub(ref, m.scale(u, m.dot(ref, u)))
+    perpendicular = m.scale(perpendicular, 1.0 / m.norm(perpendicular))
+    radians = math.radians(angle)
+    return m.add(m.scale(u, math.cos(radians)), m.scale(perpendicular, math.sin(radians)))

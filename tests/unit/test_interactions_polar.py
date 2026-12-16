@@ -123,13 +123,21 @@ def hbond_pair(
         m, h_pos, a_pos, dha, donor=donor, donor_charge=donor_charge, side=donor_side, first=20, length=length
     )
     atoms += [d, h]
-    s = m.Structure(atoms)
+    s = m.Structure(atoms, "explicit")
     return m, s, m.Grid(s.side(1) + s.side(2)), atoms
+
+
+def _placed(rows):
+    """Keep the rows graded from a placed H.
+
+    A synthetic acceptor with no H is a hydroxyl by valence, so it also donates from heavy atoms.
+    """
+    return [r for r in rows if len(r.atoms1) == 2 or len(r.atoms2) == 2]
 
 
 def _hbond_rows(**kwargs):
     m, s, grid, _atoms = hbond_pair(**{k: v for k, v in kwargs.items() if k != "heavy"})
-    return m.detect_hbond(s, grid, heavy=kwargs.get("heavy", False))
+    return _placed(m.detect_hbond(s, grid, heavy=kwargs.get("heavy", False)))
 
 
 def test_hbond_criteria_table():
@@ -207,13 +215,13 @@ def test_hbond_fused_ring_n_uses_its_own_ring():
     direction = (math.cos(math.radians(28.0)), math.sin(math.radians(28.0)), 0.0)
     h_pos = m.add(n7.coord, m.scale(direction, 1.9))
     d, h = _donor_atoms(m, h_pos, n7.coord, 165.0, donor="O", donor_charge=0, side=1, first=20)
-    s = m.Structure([*atoms, d, h])
+    s = m.Structure([*atoms, d, h], "explicit")
     rings = {len(r.atoms): r for r in m.aromatic_rings(s, 2)}
     assert set(rings) == {5, 6}
     # Precondition: the H is far out of the 6-ring plane, so using that ring would give Medium.
     six_angle = abs(90.0 - m.vector_angle(direction, rings[6].normal))
     assert 25.0 < six_angle < 40.0
-    rows = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    rows = _placed(m.detect_hbond(s, m.Grid(s.side(1) + s.side(2))))
     assert [r.grade for r in rows] == ["good"]
     assert rows[0].measures["oop"] == pytest.approx(0.0, abs=1e-6)
 
@@ -257,8 +265,8 @@ def test_bifurcated_donor_reports_both():
         x = atom(i + 1, "C", m.add(a_pos, m.scale(x_dir, 1.4)), side=2, name=f"X{i}", resn="ACC")
         atoms += [acceptor, x]
         bond(atoms, len(atoms) - 2, len(atoms) - 1)
-    s = m.Structure(atoms)
-    rows = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    s = m.Structure(atoms, "explicit")
+    rows = _placed(m.detect_hbond(s, m.Grid(s.side(1) + s.side(2))))
     assert [r.grade for r in rows] == ["good", "good"]
     assert {r.atoms2 for r in rows} == {("A/ACC 1/A10",), ("A/ACC 1/A20",)}
 
@@ -266,9 +274,9 @@ def test_bifurcated_donor_reports_both():
 def test_heavy_ends_at_donor():
     m, s, grid, atoms = hbond_pair()
     donor, hydrogen, acceptor = atoms[-2], atoms[-1], atoms[0]
-    (row,) = m.detect_hbond(s, grid)
+    (row,) = _placed(m.detect_hbond(s, grid))
     assert (row.end1, row.end2) == (hydrogen.key, acceptor.key)
-    (heavy_row,) = m.detect_hbond(s, grid, heavy=True)
+    (heavy_row,) = _placed(m.detect_hbond(s, grid, heavy=True))
     assert (heavy_row.end1, heavy_row.end2) == (donor.key, acceptor.key)
     assert row.atoms1 == (donor.label(), hydrogen.label())
     assert row.atoms2 == (acceptor.label(),)
@@ -277,7 +285,7 @@ def test_heavy_ends_at_donor():
 def test_ends_follow_side_order_when_donor_is_on_side_two():
     m, s, grid, atoms = hbond_pair(donor_side=2)
     donor, hydrogen, acceptor = atoms[-2], atoms[-1], atoms[0]
-    (row,) = m.detect_hbond(s, grid, heavy=True)
+    (row,) = _placed(m.detect_hbond(s, grid, heavy=True))
     assert (row.end1, row.end2) == (acceptor.key, donor.key)
     assert row.atoms1 == (acceptor.label(),)
     assert row.atoms2 == (donor.label(), hydrogen.label())
@@ -354,7 +362,7 @@ def test_hbond_band_edges(key, grade, low):
         m, s, grid, _atoms = _pair_at_edge(key, low)
     else:
         m, s, grid, _atoms = hbond_pair(**_edge_kwargs(key, stand_in))
-    rows = m.detect_hbond(s, grid)
+    rows = _placed(m.detect_hbond(s, grid))
     assert [r.grade for r in rows] == [grade]
     if stand_in is None:
         assert rows[0].measures[key] == pytest.approx(low, abs=1e-9)
@@ -371,7 +379,7 @@ def test_hbond_just_past_the_outermost_edges(key, edge, above):
         m, s, grid, _atoms = _pair_at_edge(key, edge)
     else:
         m, s, grid, _atoms = hbond_pair(**_edge_kwargs(key, edge - 1e-6))
-    assert m.detect_hbond(s, grid) == []
+    assert _placed(m.detect_hbond(s, grid)) == []
 
 
 def test_sulfur_is_not_a_hbond_acceptor():
@@ -379,7 +387,7 @@ def test_sulfur_is_not_a_hbond_acceptor():
     # A thiolate: with no charge a one-neighbour S counts one hydrogen and is a thiol.
     atoms[0].formal_charge = -1
     assert m.is_acceptor(s, atoms[0])
-    assert m.detect_hbond(s, grid) == []
+    assert _placed(m.detect_hbond(s, grid)) == []
     assert [r.grade for r in _hbond_rows(acceptor="O")] == ["good"]
     # An imine N (order-2 bond) counts one hydrogen and keeps a free lone pair; a single-bonded
     # one is an amine NH2, which the hydrogen count now excludes.
@@ -539,13 +547,13 @@ def test_salt_bridge_band_edges(min_dist, cen_dist, grade):
 
 def test_salt_bridge_and_hbond_both_reported():
     m, s, grid, _atoms = hbond_pair(kind="carboxylate", donor="N", donor_charge=1, acceptor_charge=-1)
-    assert len(m.detect_hbond(s, grid)) == 1
+    assert len(_placed(m.detect_hbond(s, grid))) == 1
     assert len(m.detect_salt_bridge(s, grid)) == 1
 
 
 def test_no_charges_no_salt_bridge():
     m, s, grid, _atoms = hbond_pair(kind="carboxylate", donor="N")
-    assert len(m.detect_hbond(s, grid)) == 1
+    assert len(_placed(m.detect_hbond(s, grid))) == 1
     assert m.detect_salt_bridge(s, grid) == []
 
 

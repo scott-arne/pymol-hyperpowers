@@ -126,9 +126,65 @@ def test_1hsg_hbonds(hsg):
     # O4 is a hydroxyl O on an sp3 carbon (C-O bond order 1), so there is no out-of-plane check.
     assert asp29["grade"] == "medium"
     assert "oop" not in asp29["measures"]
-    # Asp25 OD2 is 2.93 A from the ligand OH, but its H...OD2-CG angle is 89 degrees, below the 90 floor.
-    # Heavy-atom grading for rotatable donors is a planned later change, so the row stays absent for now.
-    assert not _hbond(rows, "B/MK1 902/H02", "ASP 25/OD2")
+    # The ligand OH is a rotatable donor, so it is graded from heavy atoms; see the Asp25 test below.
+
+
+HSG_HYDROGEN_BODY = f"""
+cmd.load({str(DATA / "1hsg.cif")!r}, "hsg")
+prep("MK1")
+cmd.select("lig", "resn MK1")
+cmd.select("site", "byres (polymer.protein within 5 of resn MK1)")
+cmd.do("interactions lig, site, hydrogens=heavy, quiet=1")
+heavy_ends = []
+for obj in cmd.get_names("objects"):
+    if obj.startswith("interactions_") and obj != "interactions_centroids":
+        heavy_ends += endpoints(obj)
+cmd.delete("hsg")
+cmd.load({str(DATA / "1hsg.cif")!r}, "bare")
+cmd.remove("hydro")
+cmd.alter("polymer.protein and ((resn ASP and name OD2) or (resn GLU and name OE2))", "formal_charge=-1")
+cmd.alter("polymer.protein and ((resn LYS and name NZ) or (resn ARG and name NH2))", "formal_charge=1")
+cmd.select("lig", "resn MK1")
+cmd.select("site", "byres (polymer.protein within 5 of resn MK1)")
+cmd.set("cartoon_side_chain_helper", 1)
+bare_rows = interactions("lig", "site", quiet=1)
+helper = []
+cmd.iterate("chain B and resi 29 and name N", "helper.append(s.cartoon_side_chain_helper)", space={{"helper": helper}})
+emit({{"heavy_ends": heavy_ends, "bare_rows": bare_rows, "helper": helper}})
+"""
+
+
+@pytest.fixture(scope="module")
+def hsg_hydrogens(tmp_path_factory):
+    return probe(tmp_path_factory.mktemp("hsg_hydrogens"), HSG_HYDROGEN_BODY)
+
+
+def test_1hsg_auto_finds_asp25_from_heavy_atoms(hsg):
+    rows = [
+        r
+        for r in hsg["rows"]
+        if r["class"] == "hbond"
+        and any("MK1" in a and a.endswith("/O2") for a in r["atoms1"])
+        and any("ASP 25" in a and a.endswith(("/OD1", "/OD2")) for a in r["atoms2"])
+    ]
+    assert rows
+    assert all(r["grade"] in GOOD_OR_MEDIUM for r in rows)
+    assert all("graded from heavy atoms" in r["note"] for r in rows)
+
+
+def test_1hsg_without_hydrogens(hsg_hydrogens):
+    rows = hsg_hydrogens["bare_rows"]
+    pair = {"B/ASP 29/N", "B/MK1 902/O4"}
+    [asp29] = [r for r in rows if r["class"] == "hbond" and set(r["atoms1"]) | set(r["atoms2"]) == pair]
+    assert "virtual H" in asp29["note"]
+    # A virtual row ends at the donor N, which must still switch the cartoon helper off.
+    assert hsg_hydrogens["helper"] == [False]
+
+
+def test_1hsg_heavy_mode_draws_no_hydrogen(hsg_hydrogens):
+    ends = hsg_hydrogens["heavy_ends"]
+    assert ends
+    assert "H" not in ends
 
 
 def test_1hsg_backbone_overrides(hsg):
@@ -350,3 +406,47 @@ emit({"output": buffer.getvalue(), "names": cmd.get_names("all")})
     assert "hbond" in out["output"]
     assert "hbnd" in out["output"]
     assert "interactions" not in out["names"]
+
+
+def test_hydrogens_typed_and_error(tmp_path):
+    body = (
+        _load("hbond_pair.pdb")
+        + """
+for mode in ("explicit", "heavy"):
+    cmd.do(f"interactions lig, site, hydrogens={mode}")
+good = cmd.get_names("all")
+cmd.delete("interactions*")
+buffer = io.StringIO()
+with contextlib.redirect_stdout(buffer):
+    cmd.do("interactions lig, site, hydrogens=none")
+emit({"good": good, "output": buffer.getvalue(), "names": cmd.get_names("all")})
+"""
+    )
+    out = probe(tmp_path, body)
+    assert "interactions_hbond" in out["good"]
+    for mode in ("auto", "explicit", "heavy"):
+        assert mode in out["output"]
+    assert not [n for n in out["names"] if n.startswith("interactions")]
+
+
+def test_atom_limited_selection_same_row(tmp_path):
+    body = (
+        _load("hbond_pair.pdb")
+        + """
+cmd.select("backbone_n", "chain A and name N+H")
+result = {}
+for mode in ("auto", "heavy"):
+    for label, sel in (("residue", "site"), ("atoms", "backbone_n")):
+        rows = interactions("lig", sel, hydrogens=mode, quiet=1)
+        result[f"{mode}/{label}"] = [
+            (r["grade"], r["note"])
+            for r in rows
+            if r["class"] == "hbond" and "A/GLY 1/N" in r["atoms1"] + r["atoms2"]
+        ]
+emit(result)
+"""
+    )
+    out = probe(tmp_path, body)
+    for mode in ("auto", "heavy"):
+        assert out[f"{mode}/atoms"], mode
+        assert out[f"{mode}/atoms"] == out[f"{mode}/residue"], mode

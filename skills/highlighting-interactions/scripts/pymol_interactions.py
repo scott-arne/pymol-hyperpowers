@@ -756,6 +756,25 @@ CRITERIA: dict[str, dict[str, Bands]] = {
         "hax": (("medium", 90.0, 110.0), ("good", 110.0, 150.0), ("medium", 150.0, 180.0)),
         "oop": (("good", 0.0, 25.0), ("medium", 25.0, 40.0), ("poor", 40.0, 90.0)),
     },
+    # Used for rotatable donors, which have no H to measure from. The bands are in the spec.
+    "hbond_heavy": {
+        "d_a": (
+            ("poor", 0.0, 2.5),
+            ("medium", 2.5, 2.6),
+            ("good", 2.6, 3.0),
+            ("medium", 3.0, 3.3),
+            ("poor", 3.3, 3.6),
+        ),
+        "xda": (
+            ("poor", 68.5, 75.5),
+            ("medium", 75.5, 89.5),
+            ("good", 89.5, 129.5),
+            ("medium", 129.5, 143.5),
+            ("poor", 143.5, 150.5),
+        ),
+        "dax": (("medium", 90.0, 110.0), ("good", 110.0, 150.0), ("medium", 150.0, 180.0)),
+        "oop": (("good", 0.0, 25.0), ("medium", 25.0, 40.0), ("poor", 40.0, 90.0)),
+    },
     "salt_bridge": {},
     "halogen": {
         # R_XB above 1.0 is Poor only while X...A is within _HALOGEN_MAX_D.
@@ -811,6 +830,13 @@ _SALT_CEN_POOR = 5.5
 # The grid search must reach the largest distance that still gives a row.
 _SALT_SEARCH_RADIUS = 6.0
 _HBOND_SEARCH_RADIUS = max(high for _g, _low, high in CRITERIA["hbond"]["h_a"])
+_HBOND_HEAVY_SEARCH_RADIUS = max(high for _g, _low, high in CRITERIA["hbond_heavy"]["d_a"])
+# A donor-centred search for placed and virtual H must cover H...A plus the longest N-H or O-H.
+_HBOND_DONOR_SEARCH_RADIUS = _HBOND_SEARCH_RADIUS + 1.2
+_NH_LENGTH = 1.01
+_CH_LENGTH = 1.08
+_TRIGONAL = 120.0
+_TETRAHEDRAL_HALF = 54.75
 _STEINER_SHORT = 2.5
 _SHORT_H_A = 1.6
 _PLANE_ANGLE = 90.0
@@ -888,53 +914,295 @@ def _hax_badness(value: float) -> int:
     return _INTERACTION_GRADES.index(grade) if grade else len(_INTERACTION_GRADES)
 
 
-def _hbond_note(*, charge_assisted: bool, d_a: float, h_a: float) -> str:
+def _hbond_note(*, charge_assisted: bool, d_a: float, h_a: float | None) -> str:
     if charge_assisted:
         return "short charge-assisted (Steiner strong)" if d_a < _STEINER_SHORT else "charge-assisted"
-    return "shorter than typical; check for a clash" if h_a < _SHORT_H_A else ""
+    return "shorter than typical; check for a clash" if h_a is not None and h_a < _SHORT_H_A else ""
+
+
+def _unit(v: Vec) -> Vec | None:
+    length = norm(v)
+    return scale(v, 1.0 / length) if length > 0.0 else None
+
+
+def _is_sp2_atom(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` has a bond of order 2 or 4 or is in an aromatic ring."""
+    if any(o in _AROMATIC_ORDERS for _k, o in a.neighbors):
+        return True
+    return any(a.key == m.key for ring in perception_rings(s) for m in ring.atoms)
+
+
+def is_planar_n(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` is a planar N: aromatic, double-bonded, or bonded to an atom with a double bond.
+
+    That covers amide, guanidinium, amidine and aniline N, whose hydrogens lie in the plane of
+    the heavy atoms.
+    """
+    if a.elem.upper() != "N":
+        return False
+    return _is_sp2_atom(s, a) or any(any(o in _AROMATIC_ORDERS for _k, o in n.neighbors) for n in _covalent_heavy(s, a))
+
+
+def _planar_pair(s: Structure, a: Atom, bond_length: float) -> list[Vec]:
+    """Return the two H positions of a planar X with one heavy neighbour Y, or ``[]`` without a plane partner.
+
+    Both lie in the plane of X, Y and another neighbour Z of Y, at 120 degrees to X-Y.
+    """
+    (y,) = _covalent_heavy(s, a)
+    z = next((n for n in _covalent_heavy(s, y) if n.key != a.key), None)
+    along = _unit(sub(y.coord, a.coord))
+    if z is None or along is None:
+        return []
+    across = sub(z.coord, y.coord)
+    side = _unit(sub(across, scale(along, dot(across, along))))
+    if side is None:
+        return []
+    back = scale(along, math.cos(math.radians(_TRIGONAL)))
+    sine = math.sin(math.radians(_TRIGONAL))
+    return [add(a.coord, scale(add(back, scale(side, sign * sine)), bond_length)) for sign in (1.0, -1.0)]
+
+
+def _external_bisector(s: Structure, a: Atom, bond_length: float) -> list[Vec]:
+    """Return the H position on the external bisector of ``a``'s two heavy neighbours, or ``[]`` when linear."""
+    u1, u2 = (_unit(sub(n.coord, a.coord)) for n in _covalent_heavy(s, a))
+    if u1 is None or u2 is None:
+        return []
+    direction = _unit(scale(add(u1, u2), -1.0))
+    return [] if direction is None else [add(a.coord, scale(direction, bond_length))]
+
+
+def _sp3_carbon_hydrogens(s: Structure, a: Atom) -> list[Vec]:
+    units = [_unit(sub(n.coord, a.coord)) for n in _covalent_heavy(s, a)]
+    vectors = [u for u in units if u is not None]
+    if len(vectors) != len(units):
+        return []
+    if len(vectors) == _RING_DEGREE + 1:
+        direction = _unit(scale(add(add(vectors[0], vectors[1]), vectors[2]), -1.0))
+        return [] if direction is None else [add(a.coord, scale(direction, _CH_LENGTH))]
+    back = _unit(scale(add(vectors[0], vectors[1]), -1.0))
+    normal = _unit(cross(vectors[0], vectors[1]))
+    if back is None or normal is None:
+        return []
+    cos_half = math.cos(math.radians(_TETRAHEDRAL_HALF))
+    sin_half = math.sin(math.radians(_TETRAHEDRAL_HALF))
+    return [
+        add(a.coord, scale(add(scale(back, cos_half), scale(normal, sign * sin_half)), _CH_LENGTH))
+        for sign in (1.0, -1.0)
+    ]
+
+
+def virtual_hydrogens(s: Structure, a: Atom) -> list[Vec]:
+    """Return the H positions that the heavy atoms of ``a`` fix, or ``[]`` when they do not.
+
+    A planar N with two heavy neighbours and one H, or one heavy neighbour and two H, has fixed
+    positions (N-H 1.01 A). So has a carbon whose count and neighbours fix them (C-H 1.08 A):
+    sp2 with one or two heavy neighbours, sp3 with two or three. A methyl carbon, every O and S,
+    and any pattern whose count differs from the hydrogen count gives ``[]``.
+    """
+    elem = a.elem.upper()
+    if elem not in ("N", "C") or (elem == "N" and not is_planar_n(s, a)):
+        return []
+    heavy = len(_covalent_heavy(s, a))
+    count = hydrogen_count(s, a)
+    length = _NH_LENGTH if elem == "N" else _CH_LENGTH
+    planar = elem == "N" or _is_sp2_atom(s, a)
+    if planar and heavy == _RING_DEGREE and count == 1:
+        return _external_bisector(s, a, length)
+    if planar and heavy == 1 and count == _RING_DEGREE:
+        return _planar_pair(s, a, length)
+    if not planar and ((heavy == _RING_DEGREE + 1 and count == 1) or (heavy == _RING_DEGREE and count == _RING_DEGREE)):
+        return _sp3_carbon_hydrogens(s, a)
+    return []
+
+
+def _is_methyl(s: Structure, a: Atom) -> bool:
+    """Return whether ``a`` is an sp3 carbon with one heavy neighbour."""
+    return a.elem.upper() == "C" and len(_covalent_heavy(s, a)) == 1 and not _is_sp2_atom(s, a)
+
+
+def trusted_hydrogens(s: Structure, a: Atom) -> list[Atom]:
+    """Return the placed hydrogens of ``a`` that the mode trusts.
+
+    ``explicit`` trusts every one and ``heavy`` none. ``auto`` trusts them on a planar N and on
+    a carbon other than a methyl, because the position of any other H is wherever ``h_add`` put it.
+    """
+    if s.hydrogen_mode == "heavy":
+        return []
+    placed = s.hydrogens(a)
+    if s.hydrogen_mode == "explicit":
+        return placed
+    elem = a.elem.upper()
+    if (elem == "N" and is_planar_n(s, a)) or (elem == "C" and not _is_methyl(s, a)):
+        return placed
+    return []
+
+
+def donor_kind(s: Structure, a: Atom) -> str:
+    """Return how the donor ``a`` is graded: ``placed``, ``virtual`` or ``rotatable``."""
+    if trusted_hydrogens(s, a):
+        return "placed"
+    if virtual_hydrogens(s, a):
+        return "virtual"
+    return "rotatable"
+
+
+def grade_hbond_heavy(
+    d_a: float,
+    xda: Sequence[float],
+    dax: Sequence[float],
+    *,
+    oop: float | None,
+    charge_assisted: bool = False,
+) -> str | None:
+    """Return the grade of a hydrogen bond measured from the donor heavy atom, or ``None`` when it fails one.
+
+    :param d_a: The D...A distance.
+    :param xda: The X-D...A angle for each heavy neighbour X of the donor; empty for water.
+    :param dax: The D...A-X angle for each heavy neighbour X of the acceptor.
+    :param oop: The out-of-plane angle of an sp2 acceptor, or ``None`` for any other acceptor.
+    :param charge_assisted: Whether the donor is cationic and the acceptor anionic.
+    :returns: The worst criterion grade, with the charge-assisted rule of :func:`grade_hbond`.
+    """
+    bands = CRITERIA["hbond_heavy"]
+    d_a_grade = grade_value(bands["d_a"], d_a)
+    if charge_assisted and d_a < _STEINER_SHORT:
+        d_a_grade = "medium"
+    grades = [d_a_grade]
+    grades.extend(grade_value(bands["xda"], x) for x in xda)
+    grades.extend(grade_value(bands["dax"], x) for x in dax)
+    if oop is not None:
+        grades.append(grade_value(bands["oop"], oop))
+    return worst(grades)
+
+
+def _out_of_plane(s: Structure, acc: Atom, point: Vec) -> float | None:
+    """Return the angle between the A->``point`` vector and the lone-pair plane of an sp2 acceptor."""
+    if not is_sp2_acceptor(s, acc):
+        return None
+    normal = _plane_normal(s, acc)
+    if normal is None:
+        return None
+    return abs(_PLANE_ANGLE - vector_angle(sub(point, acc.coord), normal))
+
+
+Graded = tuple[str, dict[str, float], str]
+
+
+def _hbond_from_point(s: Structure, donor: Atom, h_coord: Vec, acc: Atom, *, charge_assisted: bool) -> Graded | None:
+    """Grade the pair from a hydrogen at ``h_coord``; return ``(grade, measures, note)``."""
+    h_a = dist(h_coord, acc.coord)
+    d_a = dist(donor.coord, acc.coord)
+    dha = angle(donor.coord, h_coord, acc.coord)
+    hax = [angle(h_coord, acc.coord, x.coord) for x in s.heavy_neighbors(acc)]
+    oop = _out_of_plane(s, acc, h_coord)
+    grade = grade_hbond(h_a, d_a, dha, hax, oop=oop, charge_assisted=charge_assisted)
+    if grade is None:
+        return None
+    measures = {"h_a": h_a, "d_a": d_a, "dha": dha}
+    if hax:
+        # The worst angle is the one that grades worst, so report that one.
+        measures["hax"] = max(hax, key=_hax_badness)
+    if oop is not None:
+        measures["oop"] = oop
+    return grade, measures, _hbond_note(charge_assisted=charge_assisted, d_a=d_a, h_a=h_a)
+
+
+def _worst_heavy_angle(angles: Sequence[float], key: str) -> float:
+    def badness(value: float) -> int:
+        grade = grade_value(CRITERIA["hbond_heavy"][key], value)
+        return _INTERACTION_GRADES.index(grade) if grade else len(_INTERACTION_GRADES)
+
+    return max(angles, key=badness)
+
+
+def _hbond_from_heavy(s: Structure, donor: Atom, acc: Atom, *, charge_assisted: bool) -> Graded | None:
+    """Grade the pair from the heavy atoms alone; return ``(grade, measures, note)``."""
+    d_a = dist(donor.coord, acc.coord)
+    xda = [angle(x.coord, donor.coord, acc.coord) for x in _covalent_heavy(s, donor)]
+    dax = [angle(donor.coord, acc.coord, x.coord) for x in s.heavy_neighbors(acc)]
+    oop = _out_of_plane(s, acc, donor.coord)
+    grade = grade_hbond_heavy(d_a, xda, dax, oop=oop, charge_assisted=charge_assisted)
+    if grade is None:
+        return None
+    measures = {"d_a": d_a}
+    if xda:
+        measures["xda"] = _worst_heavy_angle(xda, "xda")
+    if dax:
+        measures["dax"] = _worst_heavy_angle(dax, "dax")
+    if oop is not None:
+        measures["oop"] = oop
+    return grade, measures, _hbond_note(charge_assisted=charge_assisted, d_a=d_a, h_a=None)
+
+
+def _hbond_row(  # noqa: PLR0917  # one row from its already computed parts
+    donor: Atom,
+    acc: Atom,
+    donor_labels: tuple[str, ...],
+    donor_end: AtomKey,
+    graded: Graded,
+    notes: Iterable[str],
+) -> Interaction:
+    grade, measures, note = graded
+    acceptor_labels: tuple[str, ...] = (acc.label(),)
+    row_note = compose_note([*notes, note])
+    if donor.side == 1:
+        return Interaction("hbond", grade, donor_labels, acceptor_labels, measures, row_note, donor_end, acc.key)
+    return Interaction("hbond", grade, acceptor_labels, donor_labels, measures, row_note, acc.key, donor_end)
+
+
+def _merge_directions(candidates: list[tuple[Interaction, int]]) -> Interaction:
+    """Keep the better direction of one rotatable pair; on a tie, the one whose donor is on side 1."""
+    best, _side = min(candidates, key=lambda c: (_INTERACTION_GRADES.index(c[0].grade), c[1]))
+    if len(candidates) > 1:
+        best.note = compose_note([best.note, "either may donate"])
+    return best
 
 
 def detect_hbond(s: Structure, grid: Grid, heavy: bool = False) -> list[Interaction]:
-    """Return one row per polar hydrogen and acceptor pair across sides 1 and 2.
+    """Return one row per donor and acceptor pair across sides 1 and 2.
 
-    A donor with two acceptors in range gives two rows. ``grid`` indexes the participant
-    atoms. With ``heavy`` the drawn end on the donor side is the donor heavy atom, not the H.
+    A donor is graded from each placed H the mode trusts, from the virtual H of a planar N, or,
+    when it is rotatable, from the heavy atoms alone (one row per pair, both directions tried
+    when each end is also a rotatable donor). A donor with two acceptors in range gives two rows.
+    ``grid`` indexes the participant atoms. With ``heavy``, or under ``hydrogens=heavy``, the drawn
+    end on the donor side is the donor heavy atom, not the H; virtual and rotatable rows always are.
     """
     charges = _group_charges(s)
+    draw_heavy = heavy or s.hydrogen_mode == "heavy"
+    donors = sorted((a for a in s.atoms if a.side in (1, 2) and is_donor(s, a)), key=lambda a: (a.side, a.key))
     rows: list[Interaction] = []
-    for h in sorted((a for a in s.atoms if a.side in (1, 2) and is_polar_h(s, a)), key=lambda a: (a.side, a.key)):
-        donor = next(n for n in s.heavy_neighbors(h) if n.elem.upper() in ("N", "O", "S"))
-        for acc in sorted(grid.near(h.coord, _HBOND_SEARCH_RADIUS), key=lambda a: a.key):
-            if acc.side != 3 - h.side or not is_hbond_acceptor(s, acc):
+    rotatable: dict[frozenset[AtomKey], list[tuple[Interaction, int]]] = {}
+    for donor in donors:
+        kind = donor_kind(s, donor)
+        radius = _HBOND_HEAVY_SEARCH_RADIUS if kind == "rotatable" else _HBOND_DONOR_SEARCH_RADIUS
+        for acc in sorted(grid.near(donor.coord, radius), key=lambda a: a.key):
+            if acc.side != 3 - donor.side or not is_hbond_acceptor(s, acc):
                 continue
-            h_a = dist(h.coord, acc.coord)
-            d_a = dist(donor.coord, acc.coord)
-            dha = angle(donor.coord, h.coord, acc.coord)
-            hax = [angle(h.coord, acc.coord, x.coord) for x in s.heavy_neighbors(acc)]
-            oop: float | None = None
-            if is_sp2_acceptor(s, acc):
-                normal = _plane_normal(s, acc)
-                if normal is not None:
-                    oop = abs(_PLANE_ANGLE - vector_angle(sub(h.coord, acc.coord), normal))
-            charge_assisted = charges.get(donor.key, 0) > 0 and charges.get(acc.key, 0) < 0
-            grade = grade_hbond(h_a, d_a, dha, hax, oop=oop, charge_assisted=charge_assisted)
-            if grade is None:
-                continue
-            measures = {"h_a": h_a, "d_a": d_a, "dha": dha}
-            if hax:
-                # The worst angle is the one that grades worst, so report that one.
-                measures["hax"] = max(hax, key=_hax_badness)
-            if oop is not None:
-                measures["oop"] = oop
-            donor_labels: tuple[str, ...] = (donor.label(), h.label())
-            acceptor_labels: tuple[str, ...] = (acc.label(),)
-            donor_end = donor.key if heavy else h.key
-            if h.side == 1:
-                atoms1, atoms2, end1, end2 = donor_labels, acceptor_labels, donor_end, acc.key
+            assisted = charges.get(donor.key, 0) > 0 and charges.get(acc.key, 0) < 0
+            perception = perception_notes(s, [donor, acc])
+            if kind == "placed":
+                for h in sorted(trusted_hydrogens(s, donor), key=lambda a: a.key):
+                    graded = _hbond_from_point(s, donor, h.coord, acc, charge_assisted=assisted)
+                    if graded is not None:
+                        end = donor.key if draw_heavy else h.key
+                        rows.append(_hbond_row(donor, acc, (donor.label(), h.label()), end, graded, perception))
+            elif kind == "virtual":
+                options = (
+                    _hbond_from_point(s, donor, p, acc, charge_assisted=assisted) for p in virtual_hydrogens(s, donor)
+                )
+                # Both H of an NH2 are drawn from the same N, so the pair gives one row, the better one.
+                best = min(
+                    (g for g in options if g is not None), key=lambda g: _INTERACTION_GRADES.index(g[0]), default=None
+                )
+                if best is not None:
+                    rows.append(_hbond_row(donor, acc, (donor.label(),), donor.key, best, ["virtual H", *perception]))
             else:
-                atoms1, atoms2, end1, end2 = acceptor_labels, donor_labels, acc.key, donor_end
-            note = _hbond_note(charge_assisted=charge_assisted, d_a=d_a, h_a=h_a)
-            rows.append(Interaction("hbond", grade, atoms1, atoms2, measures, note, end1, end2))
+                graded = _hbond_from_heavy(s, donor, acc, charge_assisted=assisted)
+                if graded is not None:
+                    notes = ["graded from heavy atoms", *perception]
+                    row = _hbond_row(donor, acc, (donor.label(),), donor.key, graded, notes)
+                    rotatable.setdefault(frozenset((donor.key, acc.key)), []).append((row, donor.side))
+    rows.extend(_merge_directions(found) for found in rotatable.values())
     return rows
 
 
@@ -1804,6 +2072,11 @@ def format_table(
                 lines.append(f"{kind}: {counts}")
     else:
         lines.append("No interactions found.")
+    heavy_rows = sum("graded from heavy atoms" in r.note for r in rows)
+    virtual_rows = sum("virtual H" in r.note for r in rows)
+    lines.append(
+        f"hydrogens: {s.hydrogen_mode}; {heavy_rows} rows graded from heavy atoms; {virtual_rows} rows with a virtual H"
+    )
     lines.extend(extras)
     return "\n".join(lines)
 

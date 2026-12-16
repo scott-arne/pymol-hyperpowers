@@ -740,13 +740,14 @@ def _all_defaults_structure(swap=False):
         a.neighbors.append((b.key, order))
         b.neighbors.append((a.key, order))
 
-    # H-bond: alcohol donor on side 1, alcohol acceptor on side 2.
+    # H-bond: alcohol donor on side 1, carbonyl acceptor on side 2. The acceptor is not a hydroxyl,
+    # because two hydroxyls give one row whose measures depend on which side is side 1.
     d = at("O", (-1.0, 0.0, 0.0), 1, name="OD", resn="DON", resi="1")
     h = at("H", (0.0, 0.0, 0.0), 1, name="H", resn="DON", resi="1")
     link(d, h)
     acc = at("O", (1.9, 0.0, 0.0), 2, name="OA", resn="ACC", resi="2", chain="B")
     cc = at("C", (2.5, 1.0, 0.0), 2, name="CA", resn="ACC", resi="2", chain="B")
-    link(acc, cc)
+    link(acc, cc, 2)
     # Salt bridge: Lys-like cation against a carboxylate.
     at("N", (30.0, 0.0, 0.0), 1, name="NZ", resn="LYS", resi="3", charge=1)
     c = at("C", (33.6, 0.5, 0.0), 2, name="CG", resn="ASP", resi="4", chain="B")
@@ -805,3 +806,19 @@ def test_swapped_sides_give_mirrored_rows():
     expected = sorted(_normalise(r, flip=True) for r in original)
     assert sorted(_normalise(r) for r in swapped) == expected
     assert len(swapped) == len(original)
+
+
+def test_footer_counts():
+    m = load_script()
+    ends = (("m", 1), ("m", 2))
+    rows = [
+        m.Interaction("hbond", "good", ("a",), ("b",), {"d_a": 2.8}, "virtual H", *ends),
+        m.Interaction("hbond", "good", ("a",), ("b",), {"d_a": 2.8}, "graded from heavy atoms", *ends),
+        m.Interaction(
+            "hbond", "medium", ("a",), ("b",), {"d_a": 2.9}, "graded from heavy atoms; tautomer unknown", *ends
+        ),
+    ]
+    drawn = {0: "t_hbond", 1: "t_hbond", 2: "t_hbond"}
+    text = m.format_table(rows, drawn, ["Backbone overrides: none"], _structure())
+    assert "hydrogens: auto; 2 rows graded from heavy atoms; 1 rows with a virtual H" in text
+    assert text.splitlines()[-1] == "Backbone overrides: none"
