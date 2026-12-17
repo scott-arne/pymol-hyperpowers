@@ -315,6 +315,11 @@ emit({"first": first, "second": own_helper(BACKBONE), "names": cmd.get_names("al
     assert kept <= {k for k in first if first[k] == 0}
     assert set(second.values()) == {0, None}
     assert not [n for n in out["names"] if n.startswith("_hp_")]
+    assert sorted(n for n in out["names"] if n.startswith("interactions")) == [
+        "interactions",
+        "interactions_hbond",
+        "interactions_hbond_poor",
+    ]
 
 
 def test_1hsg_two_names_share_an_atom(tmp_path: Path) -> None:
