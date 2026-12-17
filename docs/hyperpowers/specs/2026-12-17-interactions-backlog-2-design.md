@@ -236,6 +236,7 @@ Add the correction to the interactions spec's virtual hydrogen list and to the *
 
 - `test_stage_failure_keeps_old_output` gains a `{"distance": 2}` case, which fails on the second `distance` call, so the staged-delete path runs with one staged object.
 - `test_distance_keeps_geometry_after_pseudoatom_rename` also moves the renamed pseudoatom with `cmd.translate([1, 0, 0], <object>, camera=0)`. It then asserts that the distance object's coordinates moved by the same vector at that end. Assumption: with PyMOL's default `dynamic_measures` on, a distance object follows a moved endpoint after `cmd.translate`. Validate it with a probe at the start of that task. If it fails, the task stops and reports to the controller.
+  - Correction (2026-12-17): the probe failed. In headless PyMOL 3.2.0 a distance object does not follow a moved endpoint (`translate`, `alter_state` or `load_coords`; `rebuild`, `refresh` and `draw` do not update it), renamed or not. The translate assertion is dropped and the item closes as not testable headless.
 - A live pin test in `tests/live/test_live_pymol_api.py` asserts `cmd.get_legal_name("b") == "b_"`, and that a 256-character name of letters comes back 255 characters long.
 - `pyproject.toml` `[tool.mypy]` gains `mypy_path = "tests"`, and the `# type: ignore[import-not-found]` on the `support.pymol_script` import in `tests/live/test_live_interactions.py` goes. `uv run mypy tests/live/test_live_interactions.py` is clean.
 - `tests/unit/test_interactions_aromatic.py` uses the `m = load_script()` style throughout.

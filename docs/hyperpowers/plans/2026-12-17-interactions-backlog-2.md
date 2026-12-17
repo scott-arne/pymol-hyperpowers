@@ -549,6 +549,8 @@ def test_alkyne_ch_gives_a_ch_pi_row():
 
 **Mirror:** `tests/unit/test_interactions_core.py:104-126` (the `UNREACHABLE_ANGLES` tests) and `tests/live/test_live_pymol_api.py:22-40`.
 
+Correction (2026-12-17): the Step 1 probe failed. In headless PyMOL 3.2.0 a distance object's extent stays put after its endpoint moves, renamed or not, through `cmd.translate`, `alter_state` or `load_coords`, even after `rebuild`, `refresh` or `draw`; `get_distance` sees the new position. A headless test therefore cannot show that the distance follows the renamed pseudoatom. Drop the translate extension of `test_distance_keeps_geometry_after_pseudoatom_rename` and do the rest of the task; the report records the probe output, and the backlog item closes as not testable headless.
+
 - [ ] **Step 1: Probe the assumption.** Assumption: with PyMOL's default `dynamic_measures` on, a distance object follows an endpoint moved by `cmd.translate(..., camera=0)`. Validate it via a probe in a headless PyMOL before Step 3; this task does the probe. Write a throwaway script under `$TMPDIR`:
   1. `cmd.fab("AG", "pep")` and `cmd.pseudoatom("p", pos=[10, 10, 10])`;
   2. `cmd.distance("d", "p", "pep and name CA and resi 1")`, then `cmd.set_name("p", "pq")`;
