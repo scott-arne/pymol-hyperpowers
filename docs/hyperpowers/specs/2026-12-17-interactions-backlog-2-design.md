@@ -239,6 +239,7 @@ Add the correction to the interactions spec's virtual hydrogen list and to the *
   - Correction (2026-12-17): the probe failed. In headless PyMOL 3.2.0 a distance object does not follow a moved endpoint (`translate`, `alter_state` or `load_coords`; `rebuild`, `refresh` and `draw` do not update it), renamed or not. The translate assertion is dropped and the item closes as not testable headless.
 - A live pin test in `tests/live/test_live_pymol_api.py` asserts `cmd.get_legal_name("b") == "b_"`, and that a 256-character name of letters comes back 255 characters long.
 - `pyproject.toml` `[tool.mypy]` gains `mypy_path = "tests"`, and the `# type: ignore[import-not-found]` on the `support.pymol_script` import in `tests/live/test_live_interactions.py` goes. `uv run mypy tests/live/test_live_interactions.py` is clean.
+  - Correction (2026-12-17): the setting is `mypy_path = "src:tests"`; `"tests"` alone left the live-test mypy run unable to resolve `pymol_hyperpowers`.
 - `tests/unit/test_interactions_aromatic.py` uses the `m = load_script()` style throughout.
 
 ### 4.2 Band edges that detection cannot reach
