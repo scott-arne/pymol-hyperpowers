@@ -899,12 +899,16 @@ hydrogen = "chain B and resi 29 and hydro and nbr. name N"
 marks = []
 cmd.iterate(hydrogen, "marks.append(p.hp_ix_mark)", space={"marks": marks})
 before_clear = own_helper(hydrogen)
+# Give the new atom an own value so a wrong restore has something visible to clobber or keep.
+cmd.set("cartoon_side_chain_helper", 1, hydrogen)
 cmd.do("interactions_clear")
+hydrogen_after = own_helper(hydrogen)
 after_marks = []
 cmd.iterate(hydrogen, "after_marks.append(p.hp_ix_mark)", space={"after_marks": after_marks})
 emit({
     "marks": marks,
     "before_clear": before_clear,
+    "hydrogen_after": hydrogen_after,
     "after": own_helper(path),
     "after_marks": after_marks,
 })
@@ -915,8 +919,10 @@ emit({
     assert out["after_marks"] == [None]
     # The new hydrogen's name is whatever h_add chose, so match it by what it is.
     assert list(out["before_clear"].values()) == [None]
+    assert list(out["hydrogen_after"].values()) == [1]
     assert len(out["after"]) == 6
-    assert list(out["after"].values()) == [None] * 6
+    # The path selection includes the re-created hydrogen, which keeps the 1 set above; the rest inherit.
+    assert sorted(out["after"].values(), key=lambda v: (v is not None, v)) == [None] * 5 + [1]
 
 
 def test_1hsg_user_halogen_measurement_survives_clear(tmp_path: Path) -> None:
@@ -976,13 +982,57 @@ claim = [
 ]
 total = cmd.count_atoms("big")
 g["apply_overrides"](cmd, "big_run", claim)
+touched = []
+originals = {{name: getattr(cmd, name) for name in ("iterate", "alter", "set", "unset")}}
+selection_position = {{"iterate": 0, "alter": 0, "unset": 1, "set": 2}}
+
+
+def counting(name):
+    original = originals[name]
+
+    def wrapper(*args, **kwargs):
+        if "selection" in kwargs:
+            sel = kwargs["selection"]
+        else:
+            sel = args[selection_position[name]]
+        touched.append(cmd.count_atoms(sel))
+        return original(*args, **kwargs)
+
+    return wrapper
+
+
+for name in originals:
+    setattr(cmd, name, counting(name))
 start = time.perf_counter()
-restored = g["restore_overrides"](cmd, "big_run")
-elapsed = time.perf_counter() - start
-emit({{"total": total, "claimed": len(claim), "restored": restored, "elapsed": elapsed}})
+try:
+    restored = g["restore_overrides"](cmd, "big_run")
+finally:
+    elapsed = time.perf_counter() - start
+    for name, original in originals.items():
+        setattr(cmd, name, original)
+emit({{"total": total, "claimed": len(claim), "restored": restored, "elapsed": elapsed, "touched": sum(touched)}})
 """
     out = probe(tmp_path, body, timeout=300)
     assert out["total"] >= 100_000
     assert out["claimed"] == 10
     assert out["restored"] == 10
+    assert out["touched"] <= 5 * out["claimed"]
     assert out["elapsed"] < 2.0
+
+
+def test_atom_setting_names_a_missing_atom_live(tmp_path: Path) -> None:
+    body = f"""
+cmd.load({str(DATA / "1hsg.cif")!r}, "hsg")
+g = interactions.__globals__
+try:
+    g["atom_setting"](cmd, "cartoon_side_chain_helper", "hsg", 999999)
+    raised = ""
+except Exception as error:
+    raised = f"{{type(error).__name__}}: {{error}}"
+emit({{"raised": raised, "left": [n for n in cmd.get_names("all") if n.startswith("_atom_setting")]}})
+"""
+    out = probe(tmp_path, body)
+    # PyMOL's CmdException prints as " Error: <message>".
+    assert out["raised"].startswith("CmdException:")
+    assert out["raised"].endswith("no atom with index 999999 in hsg")
+    assert out["left"] == []
