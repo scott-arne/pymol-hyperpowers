@@ -1908,6 +1908,38 @@ def test_list_after_a_run_equals_the_drawn_objects():
     assert _drawn_list(stub) == {"interactions": drawn}
 
 
+def test_run_that_draws_nothing_removes_the_list_entry():
+    m = load_script()
+    stub = _previous_run()
+    _set_list(stub, {"interactions": ["interactions_hbond"]})
+    m.draw(stub, "interactions", [], _structure())
+    assert "interactions" not in m._drawn_lists(stub)
+
+
+def test_run_after_an_empty_run_records_its_list():
+    m = load_script()
+    stub = StubCmd()
+    m.draw(stub, "interactions", [], _structure())
+    m.draw(stub, "interactions", _rerun_rows(), _structure())
+    drawn = ["interactions_centroids", "interactions_hbond", "interactions_hbond_poor", "interactions_pi_pi"]
+    assert _drawn_list(stub) == {"interactions": drawn}
+
+
+@pytest.mark.parametrize("name", ["sele", "Sele", "ALL"])
+def test_reserved_word_wins_over_an_existing_object(name):
+    m = load_script()
+    stub = StubCmd(objects={name: "selection"})
+    stub.get_legal_name = lambda n: n
+    with pytest.raises(m.CmdException, match=f"^name '{name}' is reserved by PyMOL; choose another name$"):
+        m.validate_name(stub, name)
+
+
+def test_non_group_object_still_reports_not_a_group():
+    m = load_script()
+    with pytest.raises(m.CmdException, match=r"^name 'm' is an existing object that is not a group$"):
+        m.validate_name(StubCmd(objects={"m": "object:molecule"}), "m")
+
+
 def _previous_run_with_user_halogen():
     """PREVIOUS_RUN with a user measurement named like a halogen-bond object moved into its group."""
     groups = {**PREVIOUS_GROUPS, "interactions_halogen": "interactions"}

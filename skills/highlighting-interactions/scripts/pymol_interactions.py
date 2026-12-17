@@ -2821,15 +2821,33 @@ def _foreign_member_message(obj: str, name: str) -> str:
     return f"object {obj!r} in group {name!r} was not created by this command; choose another name"
 
 
-def _check_name(cmd: Any, name: str) -> None:  # noqa: ANN401
-    """Refuse a ``name`` that is not a plain identifier or that names an object that is not a group.
+def _check_identifier(name: str) -> None:
+    """Refuse a ``name`` that is not letters, digits and underscores, not starting with a digit.
 
-    :raises CmdException: As :func:`validate_name` does for these two cases.
+    :raises CmdException: When ``name`` is not a string or does not match that pattern.
     """
     if not isinstance(name, str) or _NAME_PATTERN.fullmatch(name) is None:
         raise CmdException("name must be letters, digits and underscores, not starting with a digit")
+
+
+def _check_is_group_or_free(cmd: Any, name: str) -> None:  # noqa: ANN401
+    """Refuse a ``name`` that names an existing object that is not a group.
+
+    :raises CmdException: When such an object exists.
+    """
     if name in cmd.get_names("all") and cmd.get_type(name) != "object:group":
         raise CmdException(f"name {name!r} is an existing object that is not a group")
+
+
+def _check_name(cmd: Any, name: str) -> None:  # noqa: ANN401
+    """Refuse a ``name`` that is not a plain identifier or that names an object that is not a group.
+
+    ``interactions_clear`` uses this and never checks reserved words, unlike :func:`validate_name`.
+
+    :raises CmdException: As :func:`validate_name` does for these two cases.
+    """
+    _check_identifier(name)
+    _check_is_group_or_free(cmd, name)
 
 
 def validate_name(cmd: Any, name: str) -> list[str]:  # noqa: ANN401  # PyMOL's cmd module has no stubs
@@ -2841,18 +2859,21 @@ def validate_name(cmd: Any, name: str) -> list[str]:  # noqa: ANN401  # PyMOL's 
     drew, is on that list (:func:`owned_members`); any other object is never deleted.
 
     :returns: The existing member objects of the ``name`` group that a rerun replaces.
-    :raises CmdException: When ``name`` is not letters, digits and underscores starting with a
-        non-digit, when it is a reserved word in any case (``all``, ``none``, ``sele``,
-        ``enabled``, ``visible``, ``center``, ``origin``), when PyMOL would rename the group or an
-        object the run would create, when ``name`` names an existing object that is not a group,
-        or when an object the run would create already exists outside the ``name`` group or inside
-        it with another type.
+    :raises CmdException: Checked in this order: when ``name`` is not letters, digits and
+        underscores starting with a non-digit; when it is a reserved word in any case (``all``,
+        ``none``, ``sele``, ``enabled``, ``visible``, ``center``, ``origin``), even if an object
+        of that name exists; when ``name`` names an existing object that is not a group; when
+        PyMOL would rename the group or an object the run would create; or when an object the run
+        would create already exists outside the ``name`` group or inside it with another type.
     """
-    _check_name(cmd, name)
+    _check_identifier(name)
+    # Checked before the existing-object rule so ``sele`` reports the reserved word even when a
+    # selection of that name exists.
     if name.lower() in _RESERVED_WORDS:
         raise CmdException(f"name {name!r} is reserved by PyMOL; choose another name")
+    _check_is_group_or_free(cmd, name)
     _check_names_kept(cmd, name)
-    # ``_check_name`` has refused any existing object that is not a group.
+    # ``_check_is_group_or_free`` has refused any existing object that is not a group.
     is_group = name in cmd.get_names("all")
     groups = _group_of(cmd, _reserved_names(name))
     for obj, group in groups.items():
@@ -3219,7 +3240,7 @@ def draw(
         )
         raise
     # The new output is published from here on, so a failure leaves it in place and propagates.
-    _set_drawn_list(cmd, name, sorted(staged_of))
+    _set_drawn_list(cmd, name, sorted(staged_of) or None)
     for backup in backups.values():
         cmd.delete(backup)
     if had_group:

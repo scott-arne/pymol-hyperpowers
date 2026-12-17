@@ -108,6 +108,8 @@ Deciding which group members are the command's own, for a re-run and for `intera
 - `interactions_clear` removes the name's entry after it deletes the group.
 - Each `interactions` and `interactions_clear` call first drops the list entries whose group no longer exists.
 
+**Correction (2026-12-17, backlog 3):** a run that draws nothing removes the name's list entry instead of recording an empty list. `interactions` also checks the reserved words before the existing-object-not-a-group rule, so `name=sele` reports the reserved message even when a selection `sele` exists; `interactions_clear` still does not check reserved words.
+
 The skill text records two remaining limits:
 
 - If you delete one of the command's measurement objects and make your own with the same name in the group, the command cannot tell them apart, because measurement objects carry no properties.
