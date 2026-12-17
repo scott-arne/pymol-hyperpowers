@@ -29,7 +29,7 @@ Settle every `BACKLOG.md` entry: three behaviour changes (Stage 1), seven test c
 
 Backlog entry "Empty run leaves an empty drawn list". Today a run of `interactions` that draws nothing publishes `{name: []}` into `cmd._pymol.session.hp_interactions`, and the entry stays until a later call prunes it.
 
-After this change, a run that publishes with no drawn objects removes the name's entry (the call that records the list passes `None` when the sorted list is empty), so the session never holds an empty list. A run that draws something records its sorted list as before. Unit test: after a run whose selections give no interactions, `_drawn_lists(cmd)` has no key for the name, including when an earlier run of the same name had recorded a list.
+After this change, a run that publishes with no drawn objects removes the name's entry (the call that records the list passes `None` when the sorted list is empty), so no run leaves an empty list for its own name. An empty list already in a loaded session is read and pruned as today. A run that draws something records its sorted list as before. Unit test: after a run whose selections give no interactions, `_drawn_lists(cmd)` has no key for the name, including when an earlier run of the same name had recorded a list.
 
 This amends the second backlog spec, section 1.2 ("after each run that publishes, ... maps the name to the sorted list of objects the run drew"), and the matching correction in the interactions spec's `name` parameter.
 
@@ -45,16 +45,19 @@ Backlog entry "Narrow the out destination race". Today `_destination_mode` stats
 
 After this change:
 
-- `_write_table` reads the destination's `os.stat` once (`None` when it does not exist) and passes it to `_destination_mode(target, info)` and, for the in-place mode, to `_write_in_place(table, target, info)`. `_destination_mode` makes its decision from `info` and no longer stats the path itself; its result is still `(mode, reason)`. The stat runs inside `_write_table`'s existing `try`, so an `OSError` or a `ValueError` from it (a path holding a NUL character) is still reported as `could not write <path>: ...`.
+- `out` keeps its current resolution: `_write_table` resolves the path with `os.path.realpath`, so a symlink that is already there when the command starts is followed and its target receives the table. What follows concerns the resolved target changing after that.
+- `_write_table` reads the resolved target's `os.stat` once (`None` when it does not exist) and passes it to `_destination_mode(target, info)` and, for the in-place mode, to `_write_in_place(table, target, info)`. `_destination_mode` makes its decision from `info` and no longer stats the path itself; its result is still `(mode, reason)`. The stat runs inside `_write_table`'s existing `try`, so an `OSError` or a `ValueError` from it (a path holding a NUL character) is still reported as `could not write <path>: ...`.
 - `_write_in_place(table: str, target: Path, expected: os.stat_result) -> None` opens the path with `os.O_WRONLY | O_NOFOLLOW` and without `O_CREAT` (`O_NOFOLLOW` is `getattr(os, "O_NOFOLLOW", 0)`, so Windows gets 0). It then compares `os.fstat` of the open descriptor with `expected` by `st_dev` and `st_ino`. On a mismatch it closes the descriptor, writes nothing, and raises `OSError("destination changed before writing")`, which `_write_table` reports as `could not write <path>: destination changed before writing`. On a match it truncates the file only when `fstat` says it is a regular file (a FIFO or device is never truncated), then writes the table through the descriptor.
-- The fallback in `_replace_file` that writes in place when the directory refuses the staging file passes the stat it already read (`existing`) as `expected`.
-- A symlink at the path makes the open fail with `ELOOP`, reported as `could not write <path>: <strerror>`. A destination deleted after classification makes it fail with `FileNotFoundError`, reported the same way; nothing is created.
+- `_replace_file(table: str, target: Path, existing: os.stat_result | None) -> None` takes the stat `_write_table` read instead of reading its own, and uses it both for the mode it keeps and, when the directory refuses the staging file and `existing` is not `None`, as `expected` for its in-place fallback. So the fallback is bound to the same file the classification saw.
+- A symlink swapped in at the resolved target after classification makes the open fail with `ELOOP` where `os.O_NOFOLLOW` exists (macOS, Linux), reported as `could not write <path>: <strerror>`. Where it does not exist (Windows), the open follows the link and the identity check refuses it, since the link's target is a different file. A destination deleted after classification makes it fail with `FileNotFoundError`, reported the same way; nothing is created.
 - The atomic replacement path does not change. `rename` replaces the directory entry and never follows a symlink, so an entry swapped in there is replaced, and only an entry the other process just created is lost.
 
 Unit tests, each on a real temporary directory:
 
 - a symlink put at the path after classification is refused, and the symlink's target is unchanged;
 - a different file put at the path after classification (a new inode) is refused, and that file is unchanged;
+- a `replace` decision followed by a new file swapped in at the path and a staging `PermissionError` (patched on `_create_exclusive`) is refused by the fallback's identity check, and the swapped-in file is unchanged;
+- the symlink test runs where `os.O_NOFOLLOW` exists; a second test patches `O_NOFOLLOW` to 0 and checks that the identity check refuses the swapped symlink as well;
 - a FIFO destination is opened without truncation: the test checks that `os.ftruncate` is not called for it, by patching `os.ftruncate` (the test first opens a reader with `O_RDONLY | O_NONBLOCK`, so the writer does not block);
 - a destination deleted after classification is reported as `could not write` and not re-created;
 - the existing in-place tests (a hard-linked file, `/dev/null`, another owner's file where the platform allows) still pass, now through the descriptor.
@@ -81,7 +84,7 @@ Backlog entry "Untested NUL path in out". A unit test runs `interactions` with `
 
 Backlog entry "Missing-atom atom_setting test gaps".
 
-- The unit test's stub `create` records the name it is given and creates an empty object under it; `test_atom_setting_names_a_missing_atom` asserts the one `delete` call names that same object.
+- The unit test's stub returns a concrete name from `get_unused_name("_atom_setting")` (`_atom_setting01`), and its `create` records the name and creates an empty object under it. `test_atom_setting_names_a_missing_atom` asserts that `create` and the one `delete` both name `_atom_setting01`.
 - A new live test calls `atom_setting(cmd, "cartoon_side_chain_helper", "hsg", 999999)` on the 1hsg fixture and asserts `CmdException` with the message `no atom with index 999999 in hsg`, and that no object whose name starts with `_atom_setting` remains.
 
 ### 2.5 Cationic thiazolium rows are pinned
@@ -91,7 +94,7 @@ Backlog entry "Pin the cationic thiazolium chalcogen and anion-pi rows". Two uni
 - An N-protonated thiazolium ring with a carboxylate O over its centroid inside the anion-pi distance gives no `anion_pi` row; the same geometry with a neutral thiazole (pyridine-type N, no H) gives one. Criteria: only rings with a pyridine-type N (in the ring, two ring neighbours and no H) or at least two F substituents are electron-poor (criteria.md, Anion-pi).
 - An N-protonated thiazolium S with an acceptor on its sigma-hole axis inside the chalcogen distance gives no `chalcogen` row; the same geometry with a neutral thiazole gives one (criteria.md requires a pyridine-type N with no H in the ring).
 
-Assumption: the anion-pi detector accepts five-membered rings, validate via the neutral-thiazole control row in the test, before the task that adds the tests finishes. If the control gives no row, the anion-pi pair uses a pyridinium/pyridine six-ring instead, which pins the same rule.
+Ring perception takes five- and six-membered rings (`_RING_SIZES = (5, 6)`), so the five-membered pair is the test. If a neutral control gives no row, the fixture or the detector is diagnosed; the pair is never swapped for another ring.
 
 ### 2.6 Style leftovers in the aromatic tests
 
@@ -99,10 +102,12 @@ Backlog entry "Test style leftovers in the aromatic tests". The inline `load_scr
 
 ### 2.7 The probe's re-raise branches
 
-Backlog entry "Untested probe re-raise branches". Two tests in `tests/live/test_live_interactions.py`, where `probe` lives, monkeypatch that module's `run_pymol`. Neither starts PyMOL, and they are not marked live beyond what the module already applies.
+Backlog entry "Untested probe re-raise branches". These tests must not carry the `live` marker: a mocked test that passes under `-m live` would count toward `LIVE_PASSED` in `tests/conftest.py` and hide a run where PyMOL was never found.
 
-- `run_pymol` raises `subprocess.TimeoutExpired` after the test writes `probe.out` with known text: `probe` raises `AssertionError` whose message contains `timed out` and that text.
-- `run_pymol` returns output whose result line is not valid JSON: `probe` raises `AssertionError` whose message contains `is not valid JSON` and the output.
+- The body of `probe` and `_printed` moves from `tests/live/test_live_interactions.py` to `tests/support/pymol_script.py` as `probe_script(script: str, tmp_path: Path, timeout: float = 120) -> Any` (it runs the whole script it is given) and a private `_printed(tmp_path)`. The live module keeps `probe(tmp_path, body, timeout=120)` as a one-line call, `probe_script(PRELUDE + body, tmp_path, timeout)`, so its tests do not change.
+- A new unit module `tests/unit/test_pymol_script_probe.py` (no `live` marker) monkeypatches `support.pymol_script.run_pymol`:
+  - it raises `subprocess.TimeoutExpired` after the test writes `probe.out` in `tmp_path` with known text: `probe_script` raises `AssertionError` whose message contains `timed out` and that text;
+  - it returns output whose result line is not valid JSON: `probe_script` raises `AssertionError` whose message contains `is not valid JSON` and the output.
 
 ## Stage 3: Backlog
 
