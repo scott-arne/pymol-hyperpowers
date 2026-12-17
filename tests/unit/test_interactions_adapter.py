@@ -2563,7 +2563,7 @@ def test_out_write_never_touches_the_umask(monkeypatch, capsys, temp_dir):
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
-def test_out_staging_file_is_private_while_written(monkeypatch, capsys, temp_dir, umask, existing):
+def test_out_staging_file_mode_while_written(monkeypatch, capsys, temp_dir, umask, existing):
     path = Path.cwd() / "table.txt"
     if existing:
         path.write_text("old", encoding="utf-8")
