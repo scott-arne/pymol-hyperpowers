@@ -3544,7 +3544,8 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
     :param quiet: 1 to print nothing; ``out`` is still written, and no automatic file is.
     :param hydrogens: ``auto``, ``explicit`` or ``heavy``; ``heavy`` reads the structure without
         hydrogens, so every class works from heavy atoms.
-    :param out: A file to write the table to, relative to the working directory; empty for none.
+    :param out: A file to write the table to, relative to the working directory, with ``~``
+        expanded to the home directory; empty for none.
         A long table goes here in place of an automatic file in the temporary directory.
     :returns: One dict per interaction, with the keys ``class``, ``grade``, ``atoms1``,
         ``atoms2``, ``via``, ``measures``, ``note``, ``drawn`` and ``object``.
@@ -3568,7 +3569,9 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
     changed: list[str] = []
     drawn = draw(cmd, name, rows, s, lambda: changed.extend(apply_backbone_overrides(cmd, name, rows, s)))
     table = format_table(rows, drawn, [_overrides_line(changed)], s)
-    target = Path(out.strip()).absolute() if out.strip() else None
+    # os.path.expanduser leaves an unknown ~user as written, where Path.expanduser would raise
+    # after the output is drawn.
+    target = Path(os.path.expanduser(out.strip())).absolute() if out.strip() else None  # noqa: PTH111
     # A quiet run prints nothing, so its table never needs an automatic file.
     spill = not be_quiet and len(table) > output_budget()
     path, failure = target, None

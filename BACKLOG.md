@@ -2,7 +2,6 @@
 
 Items in `skills/highlighting-interactions/scripts/pymol_interactions.py`:
 - `out` is normalised (`out.strip()` in `interactions`) after `draw` has published, so a non-string `out` from a Python caller raises `AttributeError` after the output exists; validate it before drawing.
-- `out` does not expand `~`, where PyMOL's own file commands do; the spec says relative to the working directory.
 - `out='/'` raises an uncaught `ValueError` from `with_name` in `_replace_file` instead of `could not write`.
 - `_replace_file` changes semantics for special destinations: `/dev/null` now fails, a FIFO is replaced, and a read-only file in a writable directory is replaced; an unwritable directory, hard links and ownership are also untested.
 - `atom_setting` raises a bare `IndexError` when no atom matches `obj` and `index`; guard it with a message if a stale registry index can reach it.

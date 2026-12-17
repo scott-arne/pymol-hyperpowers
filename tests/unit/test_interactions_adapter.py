@@ -1917,6 +1917,16 @@ def test_out_receives_a_long_table_and_is_printed_absolute(monkeypatch, capsys, 
     path = Path.cwd() / "long.txt"
     assert path.read_text(encoding="utf-8") == _table(m, rows, result, s)
     assert capsys.readouterr().out.splitlines()[0].endswith(f"full table written to {path}")
+
+
+def test_out_expands_the_home_directory(monkeypatch, capsys, temp_dir, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    rows = _table_rows(load_script(), 1)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, out="~/x.txt")
+    assert (home / "x.txt").read_text(encoding="utf-8") == _table(m, rows, result, s)
+    assert list(Path.cwd().iterdir()) == []
     assert list(temp_dir.iterdir()) == []
 
 
