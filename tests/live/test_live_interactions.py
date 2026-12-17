@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -77,8 +79,25 @@ def emit(value):
 
 
 def probe(tmp_path: Path, body: str, timeout: float = 120) -> Any:
-    """Run ``body`` after the prelude and return the JSON it passed to ``emit``."""
-    return result_json(run_pymol(PRELUDE + body, tmp_path, timeout))
+    """Run ``body`` after the prelude and return the JSON it passed to ``emit``.
+
+    A nonzero exit and a missing result line already carry the output in their message. A timeout
+    and a result line that is not valid JSON do not, so they are re-raised with the output attached.
+    """
+    try:
+        output = run_pymol(PRELUDE + body, tmp_path, timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(f"PyMOL timed out after {timeout} s:\n{_printed(tmp_path)}") from exc
+    try:
+        return result_json(output)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"the {RESULT_MARK} line is not valid JSON ({exc}):\n{output}") from exc
+
+
+def _printed(tmp_path: Path) -> str:
+    """What the probe process wrote so far; ``run_pymol`` keeps it in ``probe.out``."""
+    log = tmp_path / "probe.out"
+    return log.read_text(errors="replace") if log.exists() else "(no output file)"
 
 
 # --- 1HSG ---------------------------------------------------------------------------------------
