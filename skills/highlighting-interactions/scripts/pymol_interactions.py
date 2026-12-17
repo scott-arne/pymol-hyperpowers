@@ -2700,6 +2700,67 @@ def _is_own_output(cmd: Any, name: str, obj: str) -> bool:  # noqa: ANN401
     return bool(cmd.count_atoms(f"({obj}) and not ({_CENTROID_ATOMS})") == 0)
 
 
+# The attribute of ``cmd._pymol.session`` mapping each output name to the objects its last run drew.
+# PyMOL pickles the session storage into a .pse, so it holds plain data only.
+_LIST_ATTR = "hp_interactions"
+
+
+def _drawn_lists(cmd: Any) -> dict[str, list[str]]:  # noqa: ANN401
+    """Return the drawn-object list of each output name, as the session storage holds it.
+
+    A missing or malformed value reads as no list and malformed entries are dropped, since a
+    session loaded from a file can hold anything there. Reading never raises.
+    """
+    try:
+        value = getattr(cmd._pymol.session, _LIST_ATTR, None)  # noqa: SLF001  # PyMOL's session storage
+        if not isinstance(value, dict):
+            return {}
+        return {
+            key: list(objects)
+            for key, objects in value.items()
+            if isinstance(key, str) and isinstance(objects, list) and all(isinstance(o, str) for o in objects)
+        }
+    except Exception:  # noqa: BLE001  # a broken record reads as none rather than failing the command
+        return {}
+
+
+def _set_drawn_list(cmd: Any, name: str, objects: Sequence[str] | None) -> None:  # noqa: ANN401
+    """Record ``objects`` as what the run ``name`` drew, or remove its entry when ``objects`` is ``None``.
+
+    The new value is built first and assigned in one statement, so a failure leaves the previous
+    value in place. Removing an entry that does not exist writes nothing.
+    """
+    lists = _drawn_lists(cmd)
+    if objects is not None:
+        lists[name] = list(objects)
+    elif name in lists:
+        del lists[name]
+    else:
+        return
+    setattr(cmd._pymol.session, _LIST_ATTR, lists)  # noqa: SLF001
+
+
+def _prune_drawn_lists(cmd: Any) -> None:  # noqa: ANN401
+    """Drop the entries whose group no longer exists, writing only when one is dropped."""
+    lists = _drawn_lists(cmd)
+    present = set(cmd.get_names("all"))
+    kept = {name: objects for name, objects in lists.items() if name in present}
+    if kept != lists:
+        setattr(cmd._pymol.session, _LIST_ATTR, kept)  # noqa: SLF001
+
+
+def owned_members(cmd: Any, name: str) -> list[str]:  # noqa: ANN401
+    """List the members of the group ``name`` that this command drew, which a re-run or clear deletes.
+
+    With a list entry for ``name``, a member is owned when it is on the list and has the type
+    ``draw`` gives it. Without one (a group drawn by an earlier build, or whose list a merge load
+    replaced), a member is owned when it has a reserved name and that type.
+    """
+    lists = _drawn_lists(cmd)
+    allowed = set(lists[name]) if name in lists else set(_reserved_names(name))
+    return [obj for obj in group_members(cmd, name) if obj in allowed and _is_own_output(cmd, name, obj)]
+
+
 def _check_names_kept(cmd: Any, name: str) -> None:  # noqa: ANN401
     """Refuse ``name`` when PyMOL would give the group or an object built from it another name.
 
@@ -2721,13 +2782,17 @@ def _check_names_kept(cmd: Any, name: str) -> None:  # noqa: ANN401
             )
 
 
+def _foreign_member_message(obj: str, name: str) -> str:
+    return f"object {obj!r} in group {name!r} was not created by this command; choose another name"
+
+
 def validate_name(cmd: Any, name: str) -> list[str]:  # noqa: ANN401  # PyMOL's cmd module has no stubs
     """Check that ``name`` is safe and that a run would only replace objects it owns.
 
     The name is the root of everything a rerun deletes, so wildcards and selection operators
     must never reach ``cmd.delete``. An object is owned only when it is a member of the existing
-    ``name`` group and has the type ``draw`` gives it; any other object with a reserved name is
-    never deleted.
+    ``name`` group, has the type ``draw`` gives it and, when the session lists what the last run
+    drew, is on that list (:func:`owned_members`); any other object is never deleted.
 
     :returns: The existing member objects of the ``name`` group that a rerun replaces.
     :raises CmdException: When ``name`` is not letters, digits and underscores starting with a
@@ -2752,8 +2817,8 @@ def validate_name(cmd: Any, name: str) -> list[str]:  # noqa: ANN401  # PyMOL's 
         if not is_group or group != name:
             raise CmdException(f"object {obj!r} already exists and is not part of group {name!r}; choose another name")
         if not _is_own_output(cmd, name, obj):
-            raise CmdException(f"object {obj!r} in group {name!r} was not created by this command; choose another name")
-    return list(groups)
+            raise CmdException(_foreign_member_message(obj, name))
+    return owned_members(cmd, name)
 
 
 def _index_set(cmd: Any, sel: str) -> set[AtomKey]:  # noqa: ANN401
@@ -2996,6 +3061,21 @@ def _stage(
     return drawn, {member: staged_name(member) for member in members}
 
 
+def _refuse_name_collisions(cmd: Any, name: str, finals: Iterable[str], owned: Sequence[str]) -> None:  # noqa: ANN401
+    """Refuse a run that would draw an object under the name of a group member it does not own.
+
+    Moving that member out of the group would leave two objects competing for one name.
+    :func:`validate_name` has refused every existing object with a reserved name outside the
+    group, so an existing one here is a member.
+
+    :raises CmdException: Naming the first such member.
+    """
+    present = set(cmd.get_names("all"))
+    for obj in finals:
+        if obj in present and obj not in owned:
+            raise CmdException(_foreign_member_message(obj, name))
+
+
 def draw(
     cmd: Any,  # noqa: ANN401
     name: str,
@@ -3006,16 +3086,18 @@ def draw(
     """Replace the group ``name`` with one distance object per class and visible grade group.
 
     The new objects are staged under a fresh prefix, then published by renaming: the previous
-    output is renamed aside, the staged objects take their final names and are grouped, and only
-    then is the previous output deleted. A failure before the previous output is deleted is undone,
-    so the previous output stays under its own names and the ``hp_*`` colours it uses keep their
-    previous RGB.
+    output is renamed aside, the staged objects take their final names and are grouped, the
+    session list records them as this run's objects, and only then is the previous output
+    deleted. A failure before the list is written is undone, so the previous output stays under
+    its own names, the list keeps its previous value and the ``hp_*`` colours the previous output
+    uses keep their previous RGB.
 
     :param publish: Called once the new output is published and the previous output deleted. A
         failure there leaves the new output in place.
     :returns: The object name of each row by position, or ``None`` for a row that is not drawn.
-    :raises CmdException: As :func:`validate_name` does, or when a PyMOL call fails; when undoing
-        that failure fails too, the message lists the objects left under the run's prefix.
+    :raises CmdException: As :func:`validate_name` does; when a group member this command does
+        not own has the name of an object the run would draw; or when a PyMOL call fails. When
+        undoing that failure fails too, the message lists the objects left under the run's prefix.
     """
     owned = validate_name(cmd, name)
     prefix = _fresh_prefix(cmd)
@@ -3024,6 +3106,7 @@ def draw(
     restore_colours = partial(_restore_colours, cmd, saved_colours)
     try:
         drawn, staged_of = _stage(cmd, name, rows, prefix, staged, saved_colours=saved_colours)
+        _refuse_name_collisions(cmd, name, staged_of, owned)
     except Exception as error:
         _roll_back(cmd, prefix, error, [partial(_delete_staged, cmd, staged), restore_colours])
         raise
@@ -3064,6 +3147,8 @@ def draw(
             [drop_new_group, *reversed(undo), partial(_delete_staged, cmd, staged), restore_colours],
         )
         raise
+    # The new output is published from here on, so a failure leaves it in place and propagates.
+    _set_drawn_list(cmd, name, sorted(staged_of))
     for backup in backups.values():
         cmd.delete(backup)
     if had_group:
@@ -3565,6 +3650,7 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
     be_quiet = parse_flag(quiet, "quiet")
     mode = parse_hydrogens(hydrogens)
     chosen = parse_classes(classes)
+    _prune_drawn_lists(cmd)
     validate_name(cmd, name)
     validate(cmd, sel1, sel2)
     s = read_structure(cmd, sel1, sel2, chosen, cmd.get_state(), mode)
@@ -3602,10 +3688,12 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
 def interactions_clear(name: str = "interactions", quiet: object = 0) -> None:
     """Remove what ``interactions`` drew under ``name`` and restore the backbone helper it changed.
 
-    Objects with reserved names outside the group, and objects a user put into the group, are
-    never deleted; the latter are moved to the top level. The record of backbone changes is kept
-    on the changed atoms, so it survives a .pse save and load, and copies made with ``create``
-    carry it too. An atom removed and re-created has no record, and its value is left as it is.
+    Only the group members :func:`owned_members` names are deleted. Objects outside the group are
+    never deleted, and the other members are moved to the top level. The session lists what each
+    run drew, and the record of backbone changes is kept on the changed atoms, so both survive a
+    .pse save and load, and copies made with ``create`` carry the latter too. An atom removed and
+    re-created has no record, and its value is left as it is. The name counts as having a record
+    when the list has an entry for it or a claimed atom names it.
 
     :param name: The ``name`` the output was drawn with.
     :param quiet: 1 to suppress the summary line.
@@ -3617,19 +3705,20 @@ def interactions_clear(name: str = "interactions", quiet: object = 0) -> None:
     be_quiet = parse_flag(quiet, "quiet")
     if not isinstance(name, str) or _NAME_PATTERN.fullmatch(name) is None:
         raise CmdException("name must be letters, digits and underscores, not starting with a digit")
+    _prune_drawn_lists(cmd)
     grouped = name in cmd.get_names("all")
     if grouped and cmd.get_type(name) != "object:group":
         raise CmdException(f"name {name!r} is an existing object that is not a group")
-    recorded = name_has_claims(cmd, name)
+    recorded = name in _drawn_lists(cmd) or name_has_claims(cmd, name)
     restored = restore_overrides(cmd, name)
     owned: list[str] = []
     if grouped:
-        reserved = set(_reserved_names(name))
-        owned = [obj for obj in group_members(cmd, name) if obj in reserved and _is_own_output(cmd, name, obj)]
+        owned = owned_members(cmd, name)
         _release_foreign_members(cmd, name, owned)
         for obj in owned:
             cmd.delete(obj)
         cmd.delete(name)
+    _set_drawn_list(cmd, name, None)
     if be_quiet:
         return
     if not grouped and not recorded:

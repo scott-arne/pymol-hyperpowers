@@ -1833,6 +1833,193 @@ def test_clear_refuses_an_unsafe_name(monkeypatch, name):
     assert stub.calls == []
 
 
+LIST_ATTR = "hp_interactions"
+# The list entry an earlier run that drew PREVIOUS_RUN would have left.
+PREVIOUS_LIST = {"interactions": ["interactions_centroids", "interactions_hbond"]}
+USER_HALOGEN = {"interactions_halogen": "object:measurement"}
+
+
+def _set_list(stub, value):
+    setattr(stub._pymol.session, LIST_ATTR, value)
+
+
+def _drawn_list(stub):
+    return getattr(stub._pymol.session, LIST_ATTR)
+
+
+def test_list_after_a_run_equals_the_drawn_objects():
+    m = load_script()
+    stub = StubCmd()
+    m.draw(stub, "interactions", _rerun_rows(), _structure())
+    drawn = ["interactions_centroids", "interactions_hbond", "interactions_hbond_poor", "interactions_pi_pi"]
+    assert _drawn_list(stub) == {"interactions": drawn}
+
+
+def _previous_run_with_user_halogen():
+    """PREVIOUS_RUN with a user measurement named like a halogen-bond object moved into its group."""
+    groups = {**PREVIOUS_GROUPS, "interactions_halogen": "interactions"}
+    return _session(objects={**PREVIOUS_RUN, **USER_HALOGEN}, groups=groups)
+
+
+def test_user_reserved_name_object_not_on_the_list_is_moved_out(monkeypatch):
+    m = load_script()
+    rerun = _previous_run_with_user_halogen()
+    _set_list(rerun, {k: list(v) for k, v in PREVIOUS_LIST.items()})
+    m.draw(rerun, "interactions", _rerun_rows(), _structure())
+    assert "interactions_halogen" in rerun.objects
+    assert rerun.groups.get("interactions_halogen", "") == ""
+    clear = _previous_run_with_user_halogen()
+    _set_list(clear, {k: list(v) for k, v in PREVIOUS_LIST.items()})
+    _clear(monkeypatch, clear, quiet=1)
+    assert set(clear.objects) == {"m", "interactions_halogen"}
+    assert clear.groups.get("interactions_halogen", "") == ""
+
+
+def test_without_a_list_entry_the_older_rule_deletes_it(monkeypatch):
+    stub = _previous_run_with_user_halogen()
+    _clear(monkeypatch, stub, quiet=1)
+    assert set(stub.objects) == {"m"}
+
+
+def test_rerun_refuses_a_foreign_object_with_a_name_it_would_draw():
+    m = load_script()
+    stub = _previous_run()
+    previous = {"interactions": ["interactions_centroids"]}
+    _set_list(stub, previous)
+    message = "object 'interactions_hbond' in group 'interactions' was not created by this command; choose another name"
+    with pytest.raises(m.CmdException, match=message):
+        m.draw(stub, "interactions", _rerun_rows(), _structure())
+    _assert_old_output_intact(stub)
+    assert _drawn_list(stub) is previous
+    assert previous == {"interactions": ["interactions_centroids"]}
+
+
+def test_rerun_refusal_restores_the_colours():
+    m = load_script()
+    stub = _previous_run(colors={"hp_hbond": CUSTOM_HBOND})
+    _set_list(stub, {"interactions": ["interactions_centroids"]})
+    with pytest.raises(m.CmdException, match="was not created by this command"):
+        m.draw(stub, "interactions", _rerun_rows(), _structure())
+    assert stub.colors["hp_hbond"] == CUSTOM_HBOND
+
+
+def test_clear_removes_the_entry(monkeypatch):
+    stub = _session(objects=dict(OUTPUT), groups=dict(OUTPUT_GROUPS))
+    _set_list(stub, {"interactions": ["interactions_hbond", "interactions_pi_pi"], "other": ["other_hbond"]})
+    stub.objects["other"] = "object:group"
+    _clear(monkeypatch, stub, quiet=1)
+    assert _drawn_list(stub) == {"other": ["other_hbond"]}
+
+
+@pytest.mark.parametrize("call", ["interactions", "interactions_clear"])
+def test_entry_whose_group_is_gone_is_dropped(monkeypatch, call):
+    m = load_script()
+    stub = StubCmd({"(lig)": 3, "(site)": 4, "has:elem H": 2}, model=SimpleNamespace(atom=[], bond=[]))
+    _set_list(stub, {"gone": ["gone_hbond"]})
+    monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
+    if call == "interactions":
+        m.interactions("lig", "site", quiet="1")
+    else:
+        m.interactions_clear(quiet=1)
+    assert "gone" not in _drawn_list(stub)
+
+
+def test_prune_writes_only_when_something_changed():
+    m = load_script()
+    stub = StubCmd(objects={"kept": "object:group"})
+    value = {"kept": ["kept_hbond"]}
+    _set_list(stub, value)
+    m._prune_drawn_lists(stub)
+    assert _drawn_list(stub) is value
+
+
+@pytest.mark.parametrize("value", [None, "junk", {"interactions": "x"}, {1: ["a"]}, {"interactions": [1]}])
+def test_malformed_list_reads_as_no_entry(value):
+    m = load_script()
+    stub = StubCmd()
+    if value is not None:
+        _set_list(stub, value)
+    assert "interactions" not in m._drawn_lists(stub)
+
+
+def test_list_read_never_raises_without_a_session():
+    m = load_script()
+    assert m._drawn_lists(SimpleNamespace()) == {}
+
+
+class _ListWriteFails(SimpleNamespace):
+    """A session whose drawn-object list cannot be assigned."""
+
+    def __setattr__(self, key, value):
+        if key == LIST_ATTR:
+            raise RuntimeError("injected list write failure")
+        super().__setattr__(key, value)
+
+
+def test_failed_list_write_keeps_the_new_output():
+    m = load_script()
+    stub = _previous_run()
+    previous = {k: list(v) for k, v in PREVIOUS_LIST.items()}
+    stub._pymol.session = _ListWriteFails(hp_interactions=previous)
+    with pytest.raises(RuntimeError, match="injected list write failure"):
+        m.draw(stub, "interactions", _rerun_rows(), _structure())
+    _assert_new_output_published(stub)
+    assert _drawn_list(stub) is previous
+    assert previous == PREVIOUS_LIST
+
+
+@pytest.mark.parametrize("fail", [{"distance": 1}, {"set_name": 1}, {"set_name": 4}])
+def test_failed_run_keeps_the_previous_list(fail):
+    m = load_script()
+    stub = _previous_run(fail=fail)
+    previous = {k: list(v) for k, v in PREVIOUS_LIST.items()}
+    _set_list(stub, previous)
+    with pytest.raises(m.CmdException, match="injected"):
+        m.draw(stub, "interactions", _rerun_rows(), _structure())
+    _assert_old_output_intact(stub)
+    assert _drawn_list(stub) is previous
+    assert previous == PREVIOUS_LIST
+
+
+def test_list_entry_naming_a_deleted_object_is_harmless(monkeypatch):
+    m = load_script()
+    listed = {"interactions": ["interactions_centroids", "interactions_hbond", "interactions_pi_pi"]}
+    rerun = _previous_run()
+    _set_list(rerun, {k: list(v) for k, v in listed.items()})
+    m.draw(rerun, "interactions", _rerun_rows(), _structure())
+    _assert_new_output_published(rerun)
+    clear = _session(objects=dict(PREVIOUS_RUN), groups=dict(PREVIOUS_GROUPS))
+    _set_list(clear, {k: list(v) for k, v in listed.items()})
+    _clear(monkeypatch, clear, quiet=1)
+    assert set(clear.objects) == {"m"}
+
+
+def test_clear_with_claims_but_no_list_entry(monkeypatch, capsys):
+    stub = _session(objects=dict(OUTPUT), groups=dict(OUTPUT_GROUPS))
+    _seed(stub, (1, -1, "interactions"), (2, -1, "interactions"))
+    _clear(monkeypatch, stub)
+    assert _helper_calls(stub) == [("unset", (HELPER, _sel(1))), ("unset", (HELPER, _sel(2)))]
+    assert set(stub.objects) == {"m"}
+    expected = "interactions_clear: restored 2 backbone atoms; deleted 2 objects and group interactions\n"
+    assert capsys.readouterr().out == expected
+
+
+@pytest.mark.parametrize(
+    ("listed", "claimed", "has_tail"),
+    [(True, False, False), (False, True, False), (True, True, False), (False, False, True)],
+)
+def test_clear_record_condition(monkeypatch, capsys, listed, claimed, has_tail):
+    stub = _session(objects=dict(OUTPUT), groups=dict(OUTPUT_GROUPS))
+    if listed:
+        _set_list(stub, {"interactions": ["interactions_hbond", "interactions_pi_pi"]})
+    if claimed:
+        _seed(stub, (1, -1, "interactions"))
+    _clear(monkeypatch, stub)
+    line = capsys.readouterr().out.rstrip("\n")
+    assert line.endswith(NO_RECORD) == has_tail
+    assert "deleted 2 objects and group interactions" in line
+
+
 def _ring(first, center, side, resn, resi):
     cx, cy, cz = center
     atoms = []
