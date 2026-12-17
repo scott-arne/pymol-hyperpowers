@@ -41,3 +41,9 @@ Source: [docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md](docs/
 - One unreproduced live failure was seen once in the `hsg` module fixture probe (`AssertionError`, four errors); three reruns passed. Watch for it in full live runs.
 
 Source: [docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md](docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md)
+
+# 2026-12-16: Interaction classifier deletes a user's reserved-name object inside its group
+
+`interactions_clear`, and a re-run with the same `name`, delete every member of the `<name>` group that has a reserved name and the type `draw` gives it (`_is_own_output` in `skills/highlighting-interactions/scripts/pymol_interactions.py`). A measurement the user made and named `<name>_hbond` (or any `<name>_<kind>`), or a `<name>_centroids` molecule made only of PSD/PS `c*` pseudoatoms, is deleted if the user also moved it into the group. Name, type and content are all the command checks; it records no proof that it created the object. Other objects in the group are released to the top level, and reserved names outside the group are never touched. A fix needs an ownership record that survives a session save and load.
+
+Source: [docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md](docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md), final Codex gate on branch interactions-backlog
