@@ -1051,6 +1051,27 @@ def test_commit_failure_rolls_back(fail, fail_after):
 CUSTOM_HBOND = (0.1, 0.2, 0.3)
 
 
+def test_failed_undo_step_still_restores_colours():
+    # set_name 1-7 commit, group 1 fails, and set_name 8 is the first undo step.
+    m = load_script()
+    stub = _previous_run(colors={"hp_hbond": CUSTOM_HBOND}, fail={"group": 1, "set_name": 8})
+    with pytest.raises(m.CmdException, match=r"undoing the run failed .*leaving: .*_hp_") as caught:
+        m.draw(stub, "interactions", _rerun_rows(), _structure())
+    assert "restoring colours failed" not in str(caught.value)
+    assert stub.colors["hp_hbond"] == CUSTOM_HBOND
+
+
+def test_failed_colour_restore_is_reported():
+    # The object steps all succeed; set_color 4 is the restore, after three staging calls.
+    m = load_script()
+    stub = _previous_run(colors={"hp_hbond": CUSTOM_HBOND}, fail={"group": 1, "set_color": 4})
+    with pytest.raises(m.CmdException, match=r"injected group failure; restoring colours failed \(") as caught:
+        m.draw(stub, "interactions", _rerun_rows(), _structure())
+    assert "injected set_color failure" in str(caught.value)
+    assert "leaving:" in str(caught.value)
+    _assert_old_output_intact(stub)
+
+
 # Stage colours hp_hbond twice (hbond, hbond_poor), then hp_pi_pi (set_color 3), then disables.
 @pytest.mark.parametrize(
     ("fail", "fail_after"),
@@ -1726,6 +1747,35 @@ def test_rerun_sets_an_atom_at_the_index_of_a_removed_one():
     # The removed atoms took their claims with them, and the C now at index 3 gets a claim of its own.
     assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(3))), ("set", (HELPER, 0, _sel(7)))]
     assert _claimed(stub) == {3: (-1, "t", 1), 7: (-1, "t", 1)}
+
+
+def test_atom_setting_names_a_missing_atom():
+    m = load_script()
+    stub = StubCmd()
+    with pytest.raises(m.CmdException, match=r"^no atom with index 7 in m$"):
+        m.atom_setting(stub, "x", "m", 7)
+    assert [c[0] for c in stub.calls if c[0] == "delete"] == ["delete"]
+
+
+@pytest.mark.parametrize("name", ["1bad", "a-b"])
+def test_name_messages_match_between_commands(monkeypatch, name):
+    m = load_script()
+    messages = []
+    for call in (lambda stub: m.validate_name(stub, name), lambda stub: _clear(monkeypatch, stub, name=name)):
+        with pytest.raises(m.CmdException) as caught:
+            call(StubCmd())
+        messages.append(str(caught.value))
+    assert messages[0] == messages[1]
+
+
+def test_non_group_name_messages_match_between_commands(monkeypatch):
+    m = load_script()
+    messages = []
+    for call in (lambda stub: m.validate_name(stub, "m"), lambda stub: _clear(monkeypatch, stub, name="m")):
+        with pytest.raises(m.CmdException) as caught:
+            call(StubCmd(objects={"m": "object:molecule"}))
+        messages.append(str(caught.value))
+    assert messages[0] == messages[1] == "name 'm' is an existing object that is not a group"
 
 
 def _clear(monkeypatch, stub, **kwargs):

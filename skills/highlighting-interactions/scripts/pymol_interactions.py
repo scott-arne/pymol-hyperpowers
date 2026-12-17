@@ -2668,6 +2668,7 @@ def atom_setting(cmd: Any, setting: str, obj: str, index: int) -> int | None:  #
     :param obj: The object holding the atom.
     :param index: The atom's index, as ``cmd.index`` reports it.
     :returns: The atom's own value, or ``None`` when it has none of its own.
+    :raises CmdException: When the object has no atom with that index.
     """
     probe = cmd.get_unused_name("_atom_setting")
     cmd.create(probe, f"({obj}) and index {index}", zoom=0, quiet=1)
@@ -2677,6 +2678,8 @@ def atom_setting(cmd: Any, setting: str, obj: str, index: int) -> int | None:  #
             cmd.set(setting, value, probe, quiet=1)
             seen: list[int] = []
             cmd.iterate(probe, f"seen.append(int(s.{setting}))", space={"seen": seen})
+            if not seen:
+                raise CmdException(f"no atom with index {index} in {obj}")
             readings.append(seen[0])
     finally:
         cmd.delete(probe)
@@ -2792,6 +2795,17 @@ def _foreign_member_message(obj: str, name: str) -> str:
     return f"object {obj!r} in group {name!r} was not created by this command; choose another name"
 
 
+def _check_name(cmd: Any, name: str) -> None:  # noqa: ANN401
+    """Refuse a ``name`` that is not a plain identifier or that names an object that is not a group.
+
+    :raises CmdException: As :func:`validate_name` does for these two cases.
+    """
+    if not isinstance(name, str) or _NAME_PATTERN.fullmatch(name) is None:
+        raise CmdException("name must be letters, digits and underscores, not starting with a digit")
+    if name in cmd.get_names("all") and cmd.get_type(name) != "object:group":
+        raise CmdException(f"name {name!r} is an existing object that is not a group")
+
+
 def validate_name(cmd: Any, name: str) -> list[str]:  # noqa: ANN401  # PyMOL's cmd module has no stubs
     """Check that ``name`` is safe and that a run would only replace objects it owns.
 
@@ -2808,16 +2822,12 @@ def validate_name(cmd: Any, name: str) -> list[str]:  # noqa: ANN401  # PyMOL's 
         or when an object the run would create already exists outside the ``name`` group or inside
         it with another type.
     """
-    if not isinstance(name, str) or _NAME_PATTERN.fullmatch(name) is None:
-        raise CmdException("name must be letters, digits and underscores, not starting with a digit")
+    _check_name(cmd, name)
     if name.lower() in _RESERVED_WORDS:
         raise CmdException(f"name {name!r} is reserved by PyMOL; choose another name")
     _check_names_kept(cmd, name)
-    is_group = False
-    if name in cmd.get_names("all"):
-        if cmd.get_type(name) != "object:group":
-            raise CmdException(f"name {name!r} is an existing object that is not a group")
-        is_group = True
+    # ``_check_name`` has refused any existing object that is not a group.
+    is_group = name in cmd.get_names("all")
     groups = _group_of(cmd, _reserved_names(name))
     for obj, group in groups.items():
         if not is_group or group != name:
@@ -2964,20 +2974,48 @@ def _fresh_prefix(cmd: Any) -> str:  # noqa: ANN401
             return prefix
 
 
-def _roll_back(cmd: Any, prefix: str, error: Exception, steps: Sequence[Callable[[], None]]) -> None:  # noqa: ANN401
-    """Run the undo ``steps`` of a run that failed with ``error``, in order.
+def _roll_back(
+    cmd: Any,  # noqa: ANN401
+    prefix: str,
+    error: Exception,
+    steps: Sequence[Callable[[], None]],
+    *,
+    colours: Callable[[], None],
+) -> None:
+    """Run the undo ``steps`` of a run that failed with ``error``, in order, then restore the colours.
 
-    :raises CmdException: When a step raises. Undoing stops there, since a later step could
-        delete what an earlier one failed to move aside, and the message lists every object
-        still named with ``prefix`` so that the user can recover them.
+    The colours are restored whether or not a step raised, so a step that cannot be undone does
+    not also leave the shared ``hp_*`` colours redefined.
+
+    :param colours: Restores the ``hp_*`` colours the run redefined.
+    :raises CmdException: When a step or the colour restore raises. Undoing the steps stops at
+        the first failure, since a later step could delete what an earlier one failed to move
+        aside, and the message lists every object still named with ``prefix`` so that the user
+        can recover them.
     """
+    undo_error: Exception | None = None
+    colour_error: Exception | None = None
     try:
         for step in steps:
             step()
-    except Exception as undo_error:
-        left = [n for n in cmd.get_names("all") if n.startswith(prefix)]
-        msg = f"{error}; undoing the run failed ({undo_error}), leaving: {', '.join(left)}"
-        raise CmdException(msg) from undo_error
+    except Exception as step_error:  # noqa: BLE001 - reported in the message below
+        undo_error = step_error
+    finally:
+        try:
+            colours()
+        except Exception as restore_error:  # noqa: BLE001 - reported in the message below
+            colour_error = restore_error
+    if undo_error is None and colour_error is None:
+        return
+    left = ", ".join(n for n in cmd.get_names("all") if n.startswith(prefix))
+    msg = str(error)
+    if undo_error is not None:
+        msg += f"; undoing the run failed ({undo_error}), leaving: {left}"
+    if colour_error is not None:
+        msg += f"; restoring colours failed ({colour_error})"
+        if undo_error is None:
+            msg += f", leaving: {left or 'nothing'}"
+    raise CmdException(msg) from (undo_error or colour_error)
 
 
 def _delete_staged(cmd: Any, staged: Sequence[str]) -> None:  # noqa: ANN401
@@ -3114,7 +3152,7 @@ def draw(
         drawn, staged_of = _stage(cmd, name, rows, prefix, staged, saved_colours=saved_colours)
         _refuse_name_collisions(cmd, name, staged_of, owned)
     except Exception as error:
-        _roll_back(cmd, prefix, error, [partial(_delete_staged, cmd, staged), restore_colours])
+        _roll_back(cmd, prefix, error, [partial(_delete_staged, cmd, staged)], colours=restore_colours)
         raise
     backups = {obj: f"{prefix}old_{obj.removeprefix(name + '_')}" for obj in owned}
     old_group = f"{prefix}old_group"
@@ -3150,7 +3188,8 @@ def draw(
             cmd,
             prefix,
             error,
-            [drop_new_group, *reversed(undo), partial(_delete_staged, cmd, staged), restore_colours],
+            [drop_new_group, *reversed(undo), partial(_delete_staged, cmd, staged)],
+            colours=restore_colours,
         )
         raise
     # The new output is published from here on, so a failure leaves it in place and propagates.
@@ -3782,12 +3821,9 @@ def interactions_clear(name: str = "interactions", quiet: object = 0) -> None:
     from pymol import cmd
 
     be_quiet = parse_flag(quiet, "quiet")
-    if not isinstance(name, str) or _NAME_PATTERN.fullmatch(name) is None:
-        raise CmdException("name must be letters, digits and underscores, not starting with a digit")
     _prune_drawn_lists(cmd)
+    _check_name(cmd, name)
     grouped = name in cmd.get_names("all")
-    if grouped and cmd.get_type(name) != "object:group":
-        raise CmdException(f"name {name!r} is an existing object that is not a group")
     recorded = name in _drawn_lists(cmd) or name_has_claims(cmd, name)
     restored = restore_overrides(cmd, name)
     owned: list[str] = []
