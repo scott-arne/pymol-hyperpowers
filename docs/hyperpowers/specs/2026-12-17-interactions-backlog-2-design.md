@@ -49,15 +49,20 @@ The in-process registry goes, along with everything that served it: `_STATE_MODU
 
 The key names are module constants. The helper setting is boolean, so `-1` cannot be a real prior.
 
+**Reading a claim.** An atom is claimed when `p.hp_ix_mark == 1`. Its prior is `p.hp_ix_prior` when that is an int, and `-1` otherwise. Its holders are `p.hp_ix_holders.split()` when that is a str, and empty otherwise. A claimed atom with no holders is released, and its prior restored, by the next restore of any name. Properties on an atom that is not marked are ignored and are overwritten when the atom is next claimed.
+
+**Writing a claim.** Every change to an atom's claim is one `cmd.alter` call on that one atom, setting all three keys together (setting them to `None` to remove the claim). A failure in that call therefore leaves the claim either as it was or as intended, never half-written.
+
 - **Applying a name's overrides** (to the atoms the run read, through their current object and index):
-  - An atom that is already marked gains the name in `holders`. Its value is already 0, so `cmd.set` is not called.
-  - For an unmarked atom, the command reads its prior with `atom_setting`, writes all three properties, and only then calls `cmd.set` to 0.
-  - So every atom whose value the command may have changed carries a claim. If `cmd.set` raises, the claim restores the value the atom already had, which leaves it unchanged.
+  - An unmarked atom has its prior read with `atom_setting`. Then one `cmd.alter` writes the claim (prior, holders = the name, mark = 1), and after that call returns, `cmd.set` sets the atom to 0.
+  - An atom that is already marked gets one `cmd.alter` adding the name to `holders` (when it is not there yet). Then `cmd.set` sets it to 0 as well. Setting an atom that is already 0 changes nothing, and it means a claim left over from an earlier failure can never leave a needed atom unset.
+  - Every atom whose value the command may have changed therefore carries a claim. If `cmd.set` raises, the claim restores the value the atom already had, which leaves it unchanged.
 - **Restoring a name's overrides:**
   - One `iterate` over `p.hp_ix_mark = 1` reads `model`, `index`, `holders` and `prior` for the marked atoms only.
-  - An atom held by other names too loses this name from `holders`.
-  - For the last holder, the command calls `cmd.unset` when the prior is `-1` and `cmd.set` to the prior otherwise. Only after that call returns does it set the three properties to `None`.
-  - A call that raises leaves that atom's claim as it was. Atoms already processed keep their changes, and the error propagates.
+  - An atom held by other names too gets one `cmd.alter` removing this name from `holders`.
+  - For the last holder, the command calls `cmd.unset` when the prior is `-1` and `cmd.set` to the prior otherwise. Only after that call returns does one `cmd.alter` remove the claim.
+  - If the removing `cmd.alter` raises, the atom keeps its claim with its prior value already restored. The next run that needs the atom sets it to 0 again (see above), and the next restore puts the prior back again. Both are correct.
+  - Any call that raises leaves that atom's claim as it was before the call. Atoms already processed keep their changes, and the error propagates.
   - `keep` (in `reconcile_overrides`) becomes a collection of `(object, index)` pairs from the atoms the run read.
 - `reconcile_overrides` and `apply_backbone_overrides` keep their order of operations and their failure behaviour (first backlog spec 3.1 commit step 4 and 3.2).
 
@@ -75,7 +80,11 @@ Tests (unit, stub `cmd` extended with an atom-property store that honours `p.` i
 - a `cmd.set` that raises while applying leaves a claim whose restore writes back the original value;
 - a `cmd.set` or `cmd.unset` that raises while restoring leaves that atom's claim unchanged, with earlier atoms committed;
 - an atom removed and re-created with the same identity is unclaimed and gets a new claim with its own prior;
-- two atoms with the same identity in one object are each claimed and restored on their own.
+- two atoms with the same identity in one object are each claimed and restored on their own;
+- a `cmd.alter` that raises while writing a new claim leaves the atom unmarked, and `cmd.set` is not called for it;
+- a `cmd.alter` that raises while adding a holder leaves `holders` unchanged;
+- a `cmd.alter` that raises while removing a claim after its restore leaves the claim in place: a following run calls `cmd.set` 0 on that atom, and a following restore sets the prior again;
+- an atom marked with a non-int prior and non-str holders is released by the next restore and gets `cmd.unset`.
 
 Tests (live, 1HSG):
 
@@ -85,7 +94,11 @@ Tests (live, 1HSG):
 
 ### 1.2 Drawn objects are listed in the session
 
-After each run that publishes, the session attribute `cmd._pymol.session.hp_interactions` maps the run's name to the sorted list of object names that run drew: `{name: [str, ...]}`, plain data only, because PyMOL pickles the session. The list is written once commit step 2 (first backlog spec 3.1) has put the new objects under their final names, before step 3. A run that fails before then leaves the previous list.
+After each run that publishes, the session attribute `cmd._pymol.session.hp_interactions` maps the run's name to the sorted list of object names that run drew: `{name: [str, ...]}`. It holds plain data only, because PyMOL pickles the session.
+
+**Reading the list.** A missing attribute, or a value that is not a dict, reads as `{}`. An entry whose key is not a str, or whose value is not a list of str, is dropped. Reading never raises.
+
+**Writing the list.** The command builds the new dict in Python and assigns the whole attribute once. That happens after commit step 2 (first backlog spec 3.1) has put the new objects under their final names, and before step 3. A run that fails before then leaves the previous list. The assignment makes no PyMOL call. If it raises anyway, it counts as a failure after publication, like steps 3 and 4: the new output stays published, the old list stays as it was, and the error propagates.
 
 Deciding which group members are the command's own, for a re-run and for `interactions_clear`:
 
@@ -102,14 +115,16 @@ The skill text records two remaining limits:
 
 Tests (unit):
 
-- a user measurement named `<name>_xbond` moved into a group whose run drew no halogen bonds is moved out by both a re-run and `interactions_clear`, and is not deleted;
-- with no list entry, a member with a reserved name and the drawn type is deleted (the older rule);
+- a user measurement named `<name>_halogen` (a reserved name) moved into a group whose run drew no halogen bonds is moved out by both a re-run and `interactions_clear`, and is not deleted;
+- with no list entry, the same `<name>_halogen` user measurement is deleted (the older rule);
+- a missing attribute, a non-dict value and a malformed entry each read as no entry, without raising;
+- a session object whose attribute assignment raises leaves the new output published and the error propagating;
 - the list after a run equals the drawn objects;
 - `interactions_clear` removes the entry;
 - an entry whose group is gone is dropped at the next call;
 - a failure in stage or commit step 1 or 2 leaves the previous list.
 
-Test (live, 1HSG): after a run, a `.pse` save and load, a user measurement named `interactions_xbond` is grouped into `interactions`, then `interactions_clear` runs. The user measurement remains at the top level, and the drawn objects are gone.
+Test (live, 1HSG): after a run, a `.pse` save and load, a user measurement named `interactions_halogen` is grouped into `interactions`, then `interactions_clear` runs. The user measurement remains at the top level, and the drawn objects are gone.
 
 ### 1.3 The clear command's report
 
@@ -119,7 +134,7 @@ Test (live, 1HSG): after a run, a `.pse` save and load, a user measurement named
 
 ### 2.1 `out` is checked before anything is drawn
 
-In `interactions`, `out` must be `None` or a `str`. Anything else raises `CmdException("out must be a file path")` before `draw` or any other PyMOL call that changes the session. Test (unit): `out=5` raises, and the stub `cmd` records no `distance`, `pseudoatom` or `set_name` call.
+In `interactions`, `out` must be a `str` or `None`. `None` means the same as `""`, the default: no file is requested. Anything else raises `CmdException("out must be a file path")` before `draw` or any other PyMOL call that changes the session. Tests (unit): `out=5` raises, and the stub `cmd` records no `distance`, `pseudoatom` or `set_name` call; `out=None` behaves as `out=""`.
 
 ### 2.2 How the table reaches an existing destination
 
@@ -173,26 +188,46 @@ Tests (unit): a `set_name` undo step that raises still leaves the colours restor
 
 ### 3.1 A cationic chalcogen five-ring N counts one hydrogen
 
-In `_ring_h_overrides`, the chalcogen branch of a five-membered ring returns `(1 if positive else 0, False)`. `positive` is the existing test: the ring's formal charges sum above 0. An N-protonated thiazolium N then counts one H and is a donor. A neutral thiazole N stays at 0. This changes the interactions spec's ring rule; add the correction there, and in `criteria.md` if it states the ring rule.
+In `_ring_h_overrides`, the chalcogen branch of a five-membered ring returns `(1 if positive else 0, False)`. `positive` is the existing test: the ring's formal charges sum above 0. An N-protonated thiazolium N then counts one H and is a donor. A neutral thiazole N stays at 0. This changes the interactions spec's ring rule; add the correction there, and a sentence on it to the hydrogen-count paragraph of `criteria.md` (Hydrogen handling).
 
 Tests: a thiazole with ring N formal charge +1 gives that N a count of 1 and `is_donor` true. The same ring with charge 0 gives 0. An N-methylthiazolium, whose N has three heavy neighbours, is unchanged.
 
 ### 3.2 Nitro and nitrate O without bond orders
 
-`_on_saturated_n` is also true when the terminal O's N has exactly three covalent heavy neighbours, at least two of which are terminal O (one covalent heavy neighbour each). That covers nitro and nitrate groups in residues without bond orders, where the N's bond-order sum is 3. The existing sum-4 rule stays. An N with one terminal O (N,N-dialkylhydroxylamine) keeps its O-H. An N with two heavy neighbours (nitrite, nitroso) is unchanged. Add the correction to the interactions spec.
+`_on_saturated_n` is also true when the terminal O's N has exactly three covalent heavy neighbours, at least two of which are terminal O (one covalent heavy neighbour each). That covers nitro and nitrate groups in residues without bond orders, where the N's bond-order sum is 3. The existing sum-4 rule stays. An N with one terminal O (N,N-dialkylhydroxylamine) keeps its O-H. An N with two heavy neighbours (nitrite, nitroso) is unchanged.
 
-Tests: nitrobenzene with all single bonds gives both O a count of 0, and neither is a donor. Nitrate with all single bonds gives 0 for each O. N,N-dimethylhydroxylamine O gives 1. Methyl nitrite O with one heavy neighbour is unchanged.
+`_on_saturated_n` also feeds metal typing (`donor_type`, its `anionic` test), so these O atoms now get the `ASPGLU_O` metal type with the note `anionic O target used`. That is the type a nitro O in a residue with bond orders already gets, so the two forms of the same group now agree.
+
+Add the correction to the interactions spec, and to both places in `criteria.md` that state only the sum-4 trigger: the hydrogen-count paragraph under Hydrogen handling and the Asp/Glu O bullet of the metal donor types.
+
+Tests:
+
+- nitrobenzene with all single bonds gives both O a count of 0, and neither is a donor;
+- nitrate with all single bonds gives 0 for each O;
+- N,N-dimethylhydroxylamine O gives 1;
+- methyl nitrite O with one heavy neighbour is unchanged;
+- a nitro O with all single bonds next to a Zn gets metal type `ASPGLU_O` with note `anionic O target used`, the same as the bond-order form.
 
 ### 3.3 Terminal alkyne C-H gets a virtual hydrogen
+
+`_is_sp_terminal_carbon` covers both kinds of residue. A carbon with one covalent heavy neighbour, which is a C, is a terminal sp carbon when:
+
+- its residue has bond orders, and the bond to that neighbour has order 3; or
+- its residue has none, and the bond is at most `_SP_BOND_MAX` long (as now).
+
+The hydrogen count of the bond-order case is already 1 from the valence, so counts do not change. Update the function's docstring.
 
 `virtual_hydrogens` returns one position for a carbon where `_is_sp_terminal_carbon(s, a)` holds and the hydrogen count is 1. The position is on the line from the neighbour through the carbon, 1.06 Å beyond the carbon, using a new constant `_SP_CH_LENGTH = 1.06`. `donor_kind` then reports `virtual`, and the C-H can give `ch_pi` rows. Add the correction to the interactions spec's virtual hydrogen list.
 
 Tests:
 
-- in a terminal alkyne without bond orders (C-C 1.20 Å), the virtual H is 1.06 Å from C and the neighbour-C-H angle is within 0.1° of 180°;
-- `donor_kind` is `virtual`;
+- in a terminal alkyne without bond orders (C-C 1.20 Å), and in one with an order-3 bond, the virtual H is 1.06 Å from C and the neighbour-C-H angle is within 0.1° of 180°;
+- `donor_kind` is `virtual` in both;
 - a benzene ring 3.5 Å along the C-H axis gives one `ch_pi` row;
-- a nitrile C, which has no H, gives `[]`.
+- a nitrile C, which has no H, gives `[]`;
+- an ethyl CH2 bonded to a C by an order-1 bond in a residue with bond orders is not sp.
+
+Add the correction to the interactions spec's virtual hydrogen list and to the **Virtual** bullet under Hydrogen handling in `criteria.md`.
 
 ## Stage 4: Test gaps
 
@@ -206,16 +241,24 @@ Tests:
 
 ### 4.2 Band edges that detection cannot reach
 
-The pi-pi `t_dcc` 6.0 edge (the `_PI_MAX_DCC` check rejects 6.0 before the bands are read) and each angle band edge whose value is in `tests/support/interactions.py` `UNREACHABLE_ANGLES` get a grading-seam test. The test calls the script's `grade_value(bands, value)` with that measure's bands exactly at the edge, and once 1e-6 past it, and asserts the inclusive bound the criteria table states. Each test names the measure and the edge, so mutating that one bound fails exactly one test.
+Some band edges are never tested by detection. The cases are:
+
+- the pi-pi `t_dcc` 6.0 edge, which the `_PI_MAX_DCC` check rejects before the bands are read;
+- every `(class, measure, edge)` that a detector test places with `exact=False`, because `acos` cannot produce that angle exactly. The call sites are `tests/unit/test_interactions_polar.py` (`dha` 120), `tests/unit/test_interactions_sigma_pi.py` (`csa` 120), `tests/unit/test_interactions_weak.py` (aromatic H-bond `cha` 120, `ch_pi` `ch_cen` 120, `cf_carbonyl` `f_c_o` 60), and `tests/unit/test_interactions_aromatic.py` (the `_PI_OFF_FLOAT` edges, and the cation-pi `angle` 60 edge in `test_cation_pi_just_past_the_outermost_edges`).
+
+A new parametrized test in `tests/unit/test_interactions_core.py` holds one row per case: class, measure, edge, the grade at the edge, and the grade 1e-6 below it. The grades are literal values copied from `criteria.md`, not read from `CRITERIA`, so the test fails when the bound in `CRITERIA` moves. Each row calls `grade_value(m.CRITERIA[cls][measure], value)` and is named after its class, measure and edge. Moving one bound fails exactly that row. The task lists the rows it found in its report.
 
 ### 4.3 The `hsg` fixture failure seen once
 
 Run `uv run pytest -m live tests/live/test_live_interactions.py -q` 30 times as a tracked job, checking each run's exit status.
 
-- **If a run fails,** debug it under hyperpowers:systematic-debugging, fix the cause, and add a test that fails without the fix.
-- **If all 30 pass,** change the `hsg` fixture's probe assertion so that its message carries the probe's full output, so any recurrence explains itself.
+In every outcome, the `hsg` fixture's probe assertion is changed so that its message carries the probe's full output, so any later failure explains itself. Then:
 
-The backlog entry closes either way.
+- **All 30 pass:** the instrumented fixture is the resolution, and the backlog entry closes.
+- **A run fails, and the cause is in the live test or fixture code:** debug it under hyperpowers:systematic-debugging, fix it there, and add a test that fails without the fix. The entry closes.
+- **A run fails, and the cause is in the classifier script:** fix it in the script under the same rules, with a unit test. The entry closes.
+- **A run fails, and the cause lies outside this repository (PyMOL itself, machine load), or cannot be found within the task:** record the failing output and what was ruled out in the task report, keep the instrumented fixture, and close the entry. The skill text gains no note.
+- **A fix would need a design decision this spec does not make, or a change in `src/pymol_hyperpowers/`:** the task stops and reports BLOCKED, and the backlog entry stays.
 
 ## Stage 5: Text and backlog
 
@@ -225,6 +268,7 @@ The backlog entry closes either way.
   - copies made with `cmd.create` carry claims;
   - new `out` files follow the umask;
   - the `in_place` and `refuse` destination cases.
+- `skills/highlighting-interactions/criteria.md` gets the chemistry corrections from 3.1, 3.2 and 3.3.
 - The interactions spec and the first backlog spec get the corrections named in each section above. In the first backlog spec these cover:
   - 3.2: the registry replaced by atom claims;
   - 3.3: the list-based ownership and the record condition;
@@ -242,7 +286,7 @@ The backlog entry closes either way.
 
    Codex proposed the ledger and the witness designs independently, and it converged on atom provenance tags. The list lives in private session storage (`cmd._pymol.session`) because measurement objects and groups accept no properties.
 2. **A group whose name has no list entry uses the older name-and-type rule.** Rejected: moving every member of such a group out, which would leave the objects of sessions drawn by an earlier build, or merge-loaded, behind as loose top-level objects.
-3. **A claim is written before `cmd.set`.** Rejected: writing it after, which leaves an atom at 0 with no claim when the write fails. A claim whose `cmd.set` failed restores the value the atom already had.
+3. **A claim is written, in one `cmd.alter` per atom, before `cmd.set`, and every needed atom is set to 0 on every run.** Rejected: writing the claim after `cmd.set`, which leaves an atom at 0 with no claim when the write fails; skipping `cmd.set` for an atom that is already claimed, which a leftover claim would turn into a needed atom left unset. A claim whose `cmd.set` failed restores the value the atom already had.
 4. **Special, linked and other-owned destinations are written in place, and read-only ones are refused.** Rejected:
    - always replacing (it breaks `/dev/null`, replaces FIFOs, splits hard links and changes owners);
    - always writing in place (it loses the all-or-nothing write for ordinary files).
