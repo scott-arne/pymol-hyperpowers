@@ -43,7 +43,11 @@ def prep(lig_resn, extra=()):
 
 
 def group_of(name):
-    # get_session reports the group of any object type, distance objects included; it is the last field.
+    # The one place the live tests read group membership. get_session(name, partial=1)["names"]
+    # starts with the entry of name itself, a 7-item list as PyMOL 3 writes it: [name, 0 for an
+    # object or 1 for a selection, enabled, None, object type code, object state, group name].
+    # The group name is "" at the top level. Unlike cmd.get_names with a group, this also reports
+    # distance objects.
     return cmd.get_session(name, partial=1)["names"][0][-1]
 
 
@@ -813,11 +817,18 @@ emit({"rows": rows, "before": before, "after": cmd.count_atoms("m"), "hydrogens"
 def test_all_classes_registered(tmp_path: Path) -> None:
     body = (
         _load("hbond_pair.pdb")
+        + f"""
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("pymol_interactions_by_path", {str(SCRIPT)!r})
+module = importlib.util.module_from_spec(spec)
+# The dataclasses look their module up in sys.modules while the script runs.
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+"""
         + """
-module = cmd.keyword["interactions"][0].__globals__
-names = module["parse_classes"]("all")
+names = module.parse_classes("all")
 rows = interactions("lig", "site", classes="all", quiet=1)
-emit({"names": names, "order": list(module["CLASS_ORDER"]), "rows": len(rows)})
+emit({"names": names, "order": list(module.CLASS_ORDER), "rows": len(rows)})
 """
     )
     out = probe(tmp_path, body)

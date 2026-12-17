@@ -2610,6 +2610,10 @@ def validate(cmd: Any, sel1: str, sel2: str) -> None:  # noqa: ANN401  # PyMOL's
 
 
 _NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Names PyMOL itself gives meaning to, compared lowercased. ``cmd.get_legal_name`` renames most of
+# them, but not ``sele``, the selection PyMOL replaces on every click; a fixed list keeps the refusal
+# from depending on that function's keyword table.
+_RESERVED_WORDS = frozenset({"all", "none", "sele", "enabled", "visible", "center", "origin"})
 
 
 def _reserved_names(name: str) -> list[str]:
@@ -2729,12 +2733,16 @@ def validate_name(cmd: Any, name: str) -> list[str]:  # noqa: ANN401  # PyMOL's 
 
     :returns: The existing member objects of the ``name`` group that a rerun replaces.
     :raises CmdException: When ``name`` is not letters, digits and underscores starting with a
-        non-digit, when PyMOL would rename the group or an object the run would create, when
-        ``name`` names an existing object that is not a group, or when an object the run would
-        create already exists outside the ``name`` group or inside it with another type.
+        non-digit, when it is a reserved word in any case (``all``, ``none``, ``sele``,
+        ``enabled``, ``visible``, ``center``, ``origin``), when PyMOL would rename the group or an
+        object the run would create, when ``name`` names an existing object that is not a group,
+        or when an object the run would create already exists outside the ``name`` group or inside
+        it with another type.
     """
     if not isinstance(name, str) or _NAME_PATTERN.fullmatch(name) is None:
         raise CmdException("name must be letters, digits and underscores, not starting with a digit")
+    if name.lower() in _RESERVED_WORDS:
+        raise CmdException(f"name {name!r} is reserved by PyMOL; choose another name")
     _check_names_kept(cmd, name)
     is_group = False
     if name in cmd.get_names("all"):
@@ -2863,9 +2871,8 @@ def _release_foreign_members(cmd: Any, name: str, owned: Sequence[str]) -> None:
     PyMOL deletes a group's members along with the group, so anything a user put into the
     group must leave it before the group is deleted. A nested group keeps its own members.
     """
-    present = [n for n in cmd.get_names("all") if n != name]
-    for member, group in _group_of(cmd, present).items():
-        if group != name or member in owned:
+    for member in group_members(cmd, name):
+        if member in owned:
             continue
         # ``ungroup`` on a group name acts on that group's members, so a nested group is
         # raised instead, which keeps its members inside it.

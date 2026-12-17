@@ -827,6 +827,33 @@ def test_validate_name_accepts_name_pymol_keeps():
     assert m.validate_name(StubCmd(), "a") == []
 
 
+@pytest.mark.parametrize("name", ["all", "NONE", "sele", "enabled", "visible", "center", "origin"])
+def test_validate_name_rejects_reserved_words(name):
+    m = load_script()
+    # A stub that keeps every name, so the fixed list alone must refuse these.
+    stub = StubCmd()
+    stub.get_legal_name = lambda n: n
+    with pytest.raises(m.CmdException, match=f"name '{name}' is reserved by PyMOL"):
+        m.validate_name(stub, name)
+    assert stub.calls == []
+
+
+def test_reserved_names_match_what_draw_creates():
+    m = load_script()
+    created = set()
+    for kind in m.CLASS_ORDER:
+        grades = ("bad", "ugly") if kind == "clash" else m._INTERACTION_GRADES
+        for grade in grades:
+            row = m.Interaction(kind, grade, (), (), {}, "", ("m", 1), ("m", 2))
+            created.add(m._object_name("x", row))
+    created.add("x_centroids")
+    reserved = m._reserved_names("x")
+    assert set(reserved) == created
+    assert len(reserved) == len(created)
+    assert "x_clash" not in reserved
+    assert "x_clash_poor" not in reserved
+
+
 def test_interactions_rejects_non_group_name_before_mutation(monkeypatch):
     m = load_script()
     stub = StubCmd(
@@ -1077,6 +1104,22 @@ def test_backbone_overrides_paths():
         "B/ALA 30/C",
         "B/ALA 30/CA",
     ]
+
+
+@pytest.mark.parametrize(
+    ("anchor", "path"),
+    [
+        (1, [1, 7, 2]),  # N: N, CA and the H on N
+        (3, [3, 8, 9]),  # O: O, C and CA
+        (4, [4, 10]),  # C: C and CA
+        (7, [7]),  # CA: CA alone
+    ],
+)
+def test_override_selection_follows_path(anchor, path):
+    m = load_script()
+    s = _backbone_structure()
+    atoms = m._override_atoms(s, s.get(("m", anchor)))
+    assert [a.key for a in atoms] == [("m", i) for i in path]
 
 
 @pytest.mark.usefixtures("inherited_settings")
@@ -1634,6 +1677,18 @@ def test_group_members_does_not_serialise_non_members():
     queried = [q.removeprefix("get_session:") for q in stub.queries if q.startswith("get_session:")]
     assert queried == ["g"]
     assert m.group_members(stub, "missing") == []
+
+
+def test_release_foreign_members_uses_group_members():
+    m = load_script()
+    objects = {"g": "object:group", "g_hbond": "object:measurement", "mine": "object:molecule"}
+    objects |= {"ng": "object:group", "deep": "object:molecule", "other": "object:molecule"}
+    stub = StubCmd(objects=objects, groups={"g_hbond": "g", "mine": "g", "ng": "g", "deep": "ng"})
+    m._release_foreign_members(stub, "g", ["g_hbond"])
+    queried = [q.removeprefix("get_session:") for q in stub.queries if q.startswith("get_session:")]
+    # Only the group is serialised, never "other", which is not a member.
+    assert queried == ["g"]
+    assert stub.groups == {"g_hbond": "g", "ng": "", "deep": "ng"}
 
 
 LIMIT = "PYMOL_HP_MAX_OUTPUT_CHARS"
