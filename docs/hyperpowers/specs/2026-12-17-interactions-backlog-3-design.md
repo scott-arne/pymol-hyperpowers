@@ -117,6 +117,8 @@ Backlog entry "Untested probe re-raise branches". These tests must not carry the
 
 The last task deletes `BACKLOG.md` with `git rm`, since every entry is settled.
 
+Correction (2026-12-17, backlog 3, final review): the 11 entries are settled and that file was deleted; a new `BACKLOG.md` holds only the four Minor items this round's reviews deferred.
+
 ## Decisions
 
 - **The earlier build's in-memory registry is not migrated or documented.** Backlog entry "Mid-session upgrade from the earlier build": a PyMOL process that ran the earlier override-registry build and then loads the current script records prior 0 for the atoms the old build changed. That build lived only on `main` between 2026-12-16 and 2026-12-17 and is in no tagged release (v0.3.0 has no interactions skill; v0.4.0 has atom claims), so only a PyMOL session left open since then can reach it, and restarting PyMOL clears it. Rejected: a SKILL.md note (every reader would see advice about a build they never had) and migrating the old registry into claims (code and tests for a case no release can reach).
