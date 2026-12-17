@@ -203,6 +203,25 @@ def test_in_place_does_not_recreate_a_deleted_destination(tmp_path):
     assert not target.exists()
 
 
+def test_write_table_reports_a_destination_deleted_after_classification(monkeypatch, tmp_path):
+    m = load_script()
+    target, other = tmp_path / "a", tmp_path / "b"
+    target.write_text("old", encoding="utf-8")
+    os.link(target, other)  # two links, so the destination is classified in_place
+    real_mode = m._destination_mode
+
+    def classify_then_delete(path, info):
+        result = real_mode(path, info)
+        target.unlink()
+        return result
+
+    monkeypatch.setattr(m, "_destination_mode", classify_then_delete)
+    message = m._write_table("table", target)
+    assert message == f"could not write {target}: No such file or directory"
+    assert not target.exists()
+    assert other.read_text(encoding="utf-8") == "old"
+
+
 def test_replace_fallback_refuses_a_file_swapped_in_after_classification(monkeypatch, tmp_path):
     m = load_script()
     target = tmp_path / "out.txt"
@@ -267,7 +286,7 @@ def test_out_with_a_nul_character_is_reported(monkeypatch, capsys, temp_dir):
 
 - [ ] **Step 2: Run them to verify they fail**
 
-Run: `uv run pytest tests/unit/test_interactions_adapter.py -q -k "destination_mode or in_place or replace_fallback or nul_character"`
+Run: `uv run pytest tests/unit/test_interactions_adapter.py -q -k "destination_mode or in_place or replace_fallback or nul_character or deleted_after_classification"`
 Expected: FAIL (`_write_in_place` takes two arguments; `_destination_mode` takes one).
 
 - [ ] **Step 3: Implement**
@@ -382,7 +401,7 @@ git commit -m "Close the unit test gaps and test the probe's error branches"
 
 ### Task 4: Live test gaps and the backlog
 
-**Risk tier:** low — live-test-only changes and deleting `BACKLOG.md`; no code under `skills/` or `src/` changes unless Step 3's check finds a defect, which raises the tier.
+**Risk tier:** high — it deletes `BACKLOG.md` with `git rm` (the rubric's git-operation row); otherwise live-test-only.
 
 **Depends on:** Task 3
 
@@ -403,7 +422,7 @@ In `test_restore_on_a_large_object_is_fast`, just before `start = time.perf_coun
 
 - [ ] **Step 3: Live missing-atom path (spec 2.4, second bullet)**
 
-Unknown: whether PyMOL 3.2.0's `cmd.create` with a selection that matches no atom, followed by `cmd.set(..., probe)`, lets `atom_setting` reach its `no atom with index` raise, validate via this step's test, before Task 4 is committed. If PyMOL raises its own error first, the test has found a defect: fix `atom_setting` so the message is `no atom with index 999999 in hsg` and the scratch object is always deleted, add a unit test for that PyMOL behaviour in `tests/unit/test_interactions_adapter.py`, and report the tier change.
+A headless PyMOL 3.2.0 probe on 2026-12-17 confirmed the path: `atom_setting(cmd, "cartoon_side_chain_helper", "hsg", 999999)` raises `pymol.CmdException`, which prints as ` Error: no atom with index 999999 in hsg`, and leaves no `_atom_setting*` object. No classifier change is expected; if the test disagrees, stop and report it.
 
 ```python
 def test_atom_setting_names_a_missing_atom_live(tmp_path: Path) -> None:
@@ -412,13 +431,15 @@ cmd.load({str(DATA / "1hsg.cif")!r}, "hsg")
 g = interactions.__globals__
 try:
     g["atom_setting"](cmd, "cartoon_side_chain_helper", "hsg", 999999)
-    message = None
-except Exception as exc:
-    message = str(exc)
-emit({{"message": message, "left": [n for n in cmd.get_names("all") if n.startswith("_atom_setting")]}})
+    raised = ""
+except Exception as error:
+    raised = f"{{type(error).__name__}}: {{error}}"
+emit({{"raised": raised, "left": [n for n in cmd.get_names("all") if n.startswith("_atom_setting")]}})
 """
     out = probe(tmp_path, body)
-    assert out["message"] == "no atom with index 999999 in hsg"
+    # PyMOL's CmdException prints as " Error: <message>".
+    assert out["raised"].startswith("CmdException:")
+    assert out["raised"].endswith("no atom with index 999999 in hsg")
     assert out["left"] == []
 ```
 
