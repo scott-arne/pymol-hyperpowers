@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from support.interactions import atom, bond, load_script
+from support.interactions import atom, bond, load_script, rows_at_edge
 
 # The tables of the spec, transcribed band by band (a band is [low, high)).
 CHALCOGEN_TABLE = {
@@ -32,17 +32,6 @@ def _cs(deg):
         return exact[deg]
     r = math.radians(deg)
     return math.cos(r), math.sin(r)
-
-
-def _nudged(build, measure, edge):
-    """Build with the parameter on ``edge``, nudged by tiny steps until the measured value is not below it."""
-    target = edge
-    for step in range(1, 200):
-        built = build(target)
-        if measure(built) >= edge:
-            return built
-        target += step * 1e-13
-    raise AssertionError(f"could not place a value on {edge}")
 
 
 def _ring(elems, *, side, resn, kekule=True, center=(0.0, 0.0, 0.0), radius=1.39, first=100):
@@ -223,17 +212,6 @@ def _chal_build(key, value):
     return chalcogen_contact(d=value, csa=160.0) if key == "s_a" else chalcogen_contact(d=3.1, csa=value)
 
 
-def _chal_measure(key):
-    def measure(built):
-        m, _s, _grid, atoms = built
-        s_atom, acc = atoms[0], atoms[5]
-        if key == "s_a":
-            return m.dist(s_atom.coord, acc.coord)
-        return max(m.angle(atoms[i].coord, s_atom.coord, acc.coord) for i in (1, 4))
-
-    return measure
-
-
 @pytest.mark.parametrize(
     ("key", "grade", "low"),
     [(key, grade, low) for key, bands in CHALCOGEN_TABLE.items() for grade, low, _h in bands],
@@ -241,11 +219,14 @@ def _chal_measure(key):
 def test_chalcogen_band_edges(key, grade, low):
     if low == 0.0:
         m, s, grid, _atoms = _chal_build(key, 2.5)
+        rows = m.detect_chalcogen(s, grid)
         expected = "good"
     else:
-        m, s, grid, _atoms = _nudged(lambda v: _chal_build(key, v), _chal_measure(key), low)
+        # No float angle is exactly 120 degrees, so that edge takes the nearest angle above it.
+        detect = load_script().detect_chalcogen
+        _built, rows = rows_at_edge(lambda v: _chal_build(key, v), detect, key, low, exact=low != 120.0)
         expected = grade
-    assert [r.grade for r in m.detect_chalcogen(s, grid)] == [expected]
+    assert [r.grade for r in rows] == [expected]
 
 
 def test_chalcogen_just_past_the_outer_edges_and_the_180_inclusion():
@@ -345,32 +326,18 @@ def _amide_build(key, value):
     return amide_contact(offset=value)
 
 
-def _amide_measure(key):
-    def measure(built):
-        m, _s, _grid, atoms = built
-        ring = m.Structure(atoms)
-        (r,) = m.aromatic_rings(ring, atoms[0].side)
-        amide_atoms = [atoms[7], atoms[6], atoms[8], atoms[9]]
-        center = m.centroid([a.coord for a in amide_atoms[:3]])
-        v = m.sub(center, r.center)
-        if key == "perp":
-            return abs(m.dot(v, r.normal))
-        if key == "offset":
-            return m.norm(m.sub(v, m.scale(r.normal, m.dot(v, r.normal))))
-        n = m.newell_normal([a.coord for a in amide_atoms])
-        a = m.vector_angle(n, r.normal)
-        return min(a, 180.0 - a)
-
-    return measure
-
-
 @pytest.mark.parametrize(
     ("key", "grade", "low"),
     [(key, grade, low) for key, bands in AMIDE_PI_TABLE.items() for grade, low, _h in bands],
 )
 def test_amide_pi_band_edges(key, grade, low):
-    m, s, grid, _atoms = _nudged(lambda v: _amide_build(key, v), _amide_measure(key), low)
-    assert [r.grade for r in m.detect_amide_pi(s, grid)] == [grade]
+    if low == 0.0:
+        m, s, grid, _atoms = _amide_build(key, low)
+        rows = m.detect_amide_pi(s, grid)
+    else:
+        detect = load_script().detect_amide_pi
+        _built, rows = rows_at_edge(lambda v: _amide_build(key, v), detect, key, low)
+    assert [r.grade for r in rows] == [grade]
 
 
 def test_amide_pi_just_past_the_outer_edges():
@@ -454,24 +421,19 @@ def _sulfur_build(key, value):
     return sulfur_contact(d=value, angle=10.0) if key == "s_cen" else sulfur_contact(d=3.8, angle=value)
 
 
-def _sulfur_measure(key):
-    def measure(built):
-        m, _s, _grid, atoms = built
-        if key == "s_cen":
-            return m.norm(atoms[6].coord)
-        return m.vector_angle(atoms[6].coord, (0.0, 0.0, 1.0))
-
-    return measure
-
-
 @pytest.mark.parametrize(
     ("key", "grade", "low"),
     [(key, grade, low) for key, bands in SULFUR_PI_TABLE.items() for grade, low, _h in bands],
 )
 def test_sulfur_pi_band_edges(key, grade, low):
-    m, s, grid, _atoms = _nudged(lambda v: _sulfur_build(key, v), _sulfur_measure(key), low)
+    if low == 0.0:
+        m, s, grid, _atoms = _sulfur_build(key, low)
+        rows = m.detect_sulfur_pi(s, grid)
+    else:
+        detect = load_script().detect_sulfur_pi
+        _built, rows = rows_at_edge(lambda v: _sulfur_build(key, v), detect, key, low)
     # _sulfur_build holds the other criterion at Good, so only the measured one sets the grade.
-    assert [r.grade for r in m.detect_sulfur_pi(s, grid)] == [grade]
+    assert [r.grade for r in rows] == [grade]
 
 
 def test_sulfur_pi_just_past_the_outer_edges_and_the_90_inclusion():
@@ -574,17 +536,6 @@ def _anion_build(key, value):
     return anion_contact(d=value, angle=10.0) if key == "d" else anion_contact(d=3.0, angle=value)
 
 
-def _anion_measure(key):
-    def measure(built):
-        m, _s, _grid, atoms = built
-        center = m.centroid([atoms[i].coord for i in (6, 7, 8)])
-        if key == "d":
-            return m.norm(center)
-        return m.vector_angle(center, (0.0, 0.0, 1.0))
-
-    return measure
-
-
 @pytest.mark.parametrize(
     ("key", "grade", "low"),
     [(key, grade, low) for key, bands in ANION_PI_TABLE.items() for grade, low, _h in bands],
@@ -592,11 +543,16 @@ def _anion_measure(key):
 def test_anion_pi_band_edges(key, grade, low):
     if low == 0.0 and key == "d":
         m, s, grid, _atoms = _anion_build(key, 2.0)
+        rows = m.detect_anion_pi(s, grid)
         expected = "good"
-    else:
-        m, s, grid, _atoms = _nudged(lambda v: _anion_build(key, v), _anion_measure(key), low)
+    elif low == 0.0:
+        m, s, grid, _atoms = _anion_build(key, low)
+        rows = m.detect_anion_pi(s, grid)
         expected = grade
-    assert [r.grade for r in m.detect_anion_pi(s, grid)] == [expected]
+    else:
+        _built, rows = rows_at_edge(lambda v: _anion_build(key, v), load_script().detect_anion_pi, key, low)
+        expected = grade
+    assert [r.grade for r in rows] == [expected]
 
 
 def test_anion_pi_just_past_the_outer_edges():

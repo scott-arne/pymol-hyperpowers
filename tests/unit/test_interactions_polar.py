@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from support.interactions import atom, bond, load_script
+from support.interactions import atom, bond, load_script, on_edge, rows_at_edge
 
 # The hydrogen-bond table of the spec, transcribed band by band.
 HBOND_TABLE = {
@@ -330,21 +330,12 @@ def _measured(m, s, atoms, key):
     return abs(90.0 - m.vector_angle(m.sub(hydrogen.coord, acceptor.coord), normal))
 
 
-def _pair_at_edge(key, edge, *, above=True):
-    """Build the pair with ``key`` on ``edge`` to floating precision.
+def _edge_build(key):
+    return lambda value: hbond_pair(**_edge_kwargs(key, value))
 
-    Floating error can land the measured value a hair on the wrong side of the edge, which
-    would grade the neighbouring band; the target is then nudged by tiny steps until the
-    measured value is on the intended side. Returns the module, structure, grid and atoms.
-    """
-    target = edge
-    for step in range(1, 200):
-        m, s, grid, atoms = hbond_pair(**_edge_kwargs(key, target))
-        measured = _measured(m, s, atoms, key)
-        if (measured >= edge) == above:
-            return m, s, grid, atoms
-        target += (1 if above else -1) * step * 1e-13
-    raise AssertionError(f"could not place {key} on {edge}")
+
+def _placed_hbonds(s, grid):
+    return _placed(load_script().detect_hbond(s, grid))
 
 
 # The two floors that cannot be placed exactly with every other criterion Good: H...A of 0 puts
@@ -357,16 +348,16 @@ _FLOOR_STAND_INS = {("h_a", 0.0): 1e-6, ("d_a", 0.0): 2.0}
     ("key", "grade", "low"),
     [(key, grade, low) for key, bands in HBOND_TABLE.items() for grade, low, _high in bands],
 )
-def test_hbond_band_edges(key, grade, low):
+def test_detect_hbond_band_edges(key, grade, low):
+    # Each edge is placed exactly, so the row shows that a band includes its lower edge. No float
+    # angle is exactly 120 degrees, so that D-H...A edge takes the nearest angle above it.
     stand_in = _FLOOR_STAND_INS.get((key, low))
-    if stand_in is None:
-        m, s, grid, _atoms = _pair_at_edge(key, low)
-    else:
+    if stand_in is not None:
         m, s, grid, _atoms = hbond_pair(**_edge_kwargs(key, stand_in))
-    rows = _placed(m.detect_hbond(s, grid))
+        rows = _placed(m.detect_hbond(s, grid))
+    else:
+        _built, rows = rows_at_edge(_edge_build(key), _placed_hbonds, key, low, exact=(key, low) != ("dha", 120.0))
     assert [r.grade for r in rows] == [grade]
-    if stand_in is None:
-        assert rows[0].measures[key] == pytest.approx(low, abs=1e-9)
 
 
 @pytest.mark.parametrize(
@@ -374,10 +365,10 @@ def test_hbond_band_edges(key, grade, low):
     [("h_a", 2.8, True), ("d_a", 3.6, True), ("dha", 120.0, False), ("hax", 90.0, False)],
 )
 def test_hbond_just_past_the_outermost_edges(key, edge, above):
-    # The upper edges are exclusive, so the edge value itself is already past; the lower edges
-    # are inclusive, so those cases sit a hair below. The out-of-plane angle cannot pass 90.
+    # The upper edges are exclusive, so the edge value itself, placed exactly, is already past; the
+    # lower edges are inclusive, so those cases sit a hair below. The out-of-plane angle cannot pass 90.
     if above:
-        m, s, grid, _atoms = _pair_at_edge(key, edge)
+        m, s, grid, _atoms = on_edge(_edge_build(key), lambda built: _measured(built[0], built[1], built[3], key), edge)
     else:
         m, s, grid, _atoms = hbond_pair(**_edge_kwargs(key, edge - 1e-6))
     assert _placed(m.detect_hbond(s, grid)) == []
@@ -544,6 +535,15 @@ def test_salt_bridge_band_edges(min_dist, cen_dist, grade):
     assert [r.grade for r in rows] == ([grade] if grade else [])
     if rows:
         assert rows[0].measures["min"] == min_dist
+
+
+def test_salt_bridge_poor_detector_case():
+    # min 4.4 is past the Medium limit of 4.0 and the centroids are within 5.5, so the bridge is Poor.
+    m, s, grid = _salt_edge_structure(4.4, 5.0)
+    (row,) = m.detect_salt_bridge(s, grid)
+    assert row.grade == "poor"
+    assert row.measures["min"] == 4.4
+    assert row.measures["cen"] == pytest.approx(5.0)
 
 
 def test_salt_bridge_and_hbond_both_reported():

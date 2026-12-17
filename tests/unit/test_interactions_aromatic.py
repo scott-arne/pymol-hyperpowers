@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from support.interactions import atom, bond, load_script
+from support.interactions import atom, bond, load_script, place_edge, rows_at_edge
 
 # The tables of the spec, transcribed band by band (a band is [low, high)).
 INF = math.inf
@@ -44,22 +44,6 @@ def _cs(deg):
 
 def _unit(m, v):
     return m.scale(v, 1.0 / m.norm(v))
-
-
-def _nudged(build, measure, edge, *, above=True):
-    """Build with the parameter on ``edge`` to floating precision.
-
-    Rounding can land the measured value a hair on the wrong side of the edge, which would grade
-    the neighbouring band; the parameter is then nudged by tiny steps until the independently
-    measured value is on the intended side. Returns whatever ``build`` returns.
-    """
-    target = edge
-    for step in range(1, 200):
-        built = build(target)
-        if (measure(built) >= edge) == above:
-            return built
-        target += (1 if above else -1) * step * 1e-13
-    raise AssertionError(f"could not place a value on {edge}")
 
 
 # ---------------------------------------------------------------- halogen
@@ -187,6 +171,17 @@ def test_halogen_side_zero_neighbours_are_geometry_only():
     assert row.atoms2 == (atoms[2].label(),)
 
 
+def test_halogen_theta1_side_zero_carbon():
+    # The halogen's carbon is reached only through the one-bond extension; theta1 is still measured
+    # from it, so a Medium C-X...A angle grades the row Medium.
+    m, _s, _grid, atoms = halogen_pair(theta1=150.0)
+    atoms[1].side = 0
+    s = m.Structure(atoms)
+    (row,) = m.detect_halogen(s, m.Grid(s.side(1) + s.side(2)))
+    assert row.grade == "medium"
+    assert row.measures["theta1"] == pytest.approx(150.0)
+
+
 _HALOGEN_GOOD = {"r": 0.88, "theta1": 170.0, "theta2": 120.0}
 # R_XB 0 would put the acceptor on the halogen, so the floor uses a Poor stand-in inside the band.
 _HALOGEN_FLOORS = {("r_xb", 0.0): 0.5}
@@ -197,36 +192,22 @@ def _halogen_build(key, value):
     return halogen_pair(**{**_HALOGEN_GOOD, arg: value})
 
 
-def _halogen_measure(key):
-    def measure(built):
-        m, _s, _grid, atoms = built
-        x, c, a, b = atoms[0], atoms[1], atoms[2], atoms[3]
-        if key == "r_xb":
-            return m.dist(x.coord, a.coord) / (BONDI["CL"] + BONDI["O"])
-        if key == "theta1":
-            return m.angle(c.coord, x.coord, a.coord)
-        return m.angle(x.coord, a.coord, b.coord)
-
-    return measure
-
-
 @pytest.mark.parametrize(
     ("key", "grade", "low"),
     [(key, grade, low) for key, bands in HALOGEN_TABLE.items() for grade, low, _high in bands],
 )
 def test_halogen_band_edges(key, grade, low):
     stand_in = _HALOGEN_FLOORS.get((key, low))
-    if stand_in is not None:
-        m, s, grid, _atoms = _halogen_build(key, stand_in)
-    elif low == 0.0:
+    if stand_in is not None or low == 0.0:
         # theta2 of 0 is placeable exactly: B lies on the A-X line.
-        m, s, grid, _atoms = _halogen_build(key, low)
+        m, s, grid, _atoms = _halogen_build(key, low if stand_in is None else stand_in)
+        rows = m.detect_halogen(s, grid)
     else:
-        m, s, grid, _atoms = _nudged(lambda v: _halogen_build(key, v), _halogen_measure(key), low)
-    rows = m.detect_halogen(s, grid)
+        detect = load_script().detect_halogen
+        _built, rows = rows_at_edge(lambda v: _halogen_build(key, v), detect, key, low)
     assert [r.grade for r in rows] == [grade]
     if stand_in is None:
-        assert rows[0].measures[key] == pytest.approx(low, abs=1e-9)
+        assert rows[0].measures[key] == low
 
 
 def test_halogen_just_past_the_outermost_edges():
@@ -410,6 +391,9 @@ _PI_KEYS = {
 # A centroid distance of 0 would put the rings on top of each other, so the two dcc floors use
 # an in-band stand-in (still Poor and short); the offsets and angles at 0 place exactly.
 _PI_FLOORS = {("parallel_dcc", 0.0): 3.0, ("t_dcc", 0.0): 4.0}
+# The folded angle between the normals is the measured angle itself here, and no float angle is
+# exactly 20, 30 or 60 degrees (nor 120, its supplement), so these edges take the nearest angle above.
+_PI_OFF_FLOAT = {("parallel_angle", 20.0), ("parallel_angle", 30.0), ("t_angle", 60.0)}
 
 
 def _pi_build(key, value):
@@ -440,14 +424,18 @@ def _pi_measure(arg):
 def test_pi_pi_band_edges(key, grade, low):
     arg, _good = _PI_KEYS[key]
     stand_in = _PI_FLOORS.get((key, low))
+    measure_key = {"plane": "plane_angle"}.get(arg, arg)
     if stand_in is not None or low == 0.0:
         m, s, grid, _atoms = _pi_build(key, low if stand_in is None else stand_in)
+        rows = m.detect_pi_pi(s, grid)
     else:
-        m, s, grid, _atoms = _nudged(lambda v: _pi_build(key, v), _pi_measure(arg), low)
-    rows = m.detect_pi_pi(s, grid)
+        detect = load_script().detect_pi_pi
+        _built, rows = rows_at_edge(
+            lambda v: _pi_build(key, v), detect, measure_key, low, exact=(key, low) not in _PI_OFF_FLOAT
+        )
     assert [r.grade for r in rows] == [grade]
     if stand_in is None:
-        assert rows[0].measures[{"plane": "plane_angle"}.get(arg, arg)] == pytest.approx(low, abs=1e-9)
+        assert rows[0].measures[measure_key] == pytest.approx(low, abs=1e-9)
 
 
 @pytest.mark.parametrize(
@@ -461,15 +449,15 @@ def test_pi_pi_band_edges(key, grade, low):
     ],
 )
 def test_pi_pi_just_past_the_outermost_edges(key, edge):
-    # Upper edges are exclusive, so the edge value itself is already past.
+    # Upper edges are exclusive, so the edge value itself is already past. No float angle is
+    # exactly 30 degrees, so the angle case takes the nearest angle above it.
     arg, _good = _PI_KEYS[key]
-    built = _nudged(lambda v: _pi_build(key, v), _pi_measure(arg), edge)
+    built = place_edge(lambda v: _pi_build(key, v), _pi_measure(arg), edge, exact=(key, edge) not in _PI_OFF_FLOAT)
     assert built[0].detect_pi_pi(built[1], built[2]) == []
 
 
 def test_pi_pi_t_angle_below_50_is_in_the_gap():
-    built = _nudged(lambda v: _pi_build("t_angle", v), _pi_measure("plane"), 50.0, above=False)
-    assert built[0].detect_pi_pi(built[1], built[2]) == []
+    assert _pi_rows(**{**_T_GOOD, "plane": 50.0 - 1e-6}) == []
 
 
 def test_pi_pi_perpendicular_includes_90():
@@ -614,17 +602,22 @@ def test_cation_pi_band_edges(key, grade, low):
     # A cation at distance 0 sits in the ring, so only that floor needs a stand-in; angle 0 is exact.
     if stand_in is not None or low == 0.0:
         m, s, grid, _atoms = cation_pair(**{**_CATION_GOOD, key: low if stand_in is None else stand_in})
+        rows = m.detect_cation_pi(s, grid)
     else:
-        m, s, grid, _atoms = _nudged(lambda v: cation_pair(**{**_CATION_GOOD, key: v}), _cation_measure(key), low)
-    rows = m.detect_cation_pi(s, grid)
+        detect = load_script().detect_cation_pi
+        _built, rows = rows_at_edge(lambda v: cation_pair(**{**_CATION_GOOD, key: v}), detect, key, low)
     assert [r.grade for r in rows] == [grade]
     if stand_in is None:
-        assert rows[0].measures[key] == pytest.approx(low, abs=1e-6)
+        # The ring normal points away from the cation here, so the folded angle is 180 minus the
+        # measured one, which reaches 25 and 40 exactly where a plain angle could not.
+        assert rows[0].measures[key] == low
 
 
 @pytest.mark.parametrize(("key", "edge"), [("d", 6.0), ("angle", 60.0)])
 def test_cation_pi_just_past_the_outermost_edges(key, edge):
-    built = _nudged(lambda v: cation_pair(**{**_CATION_GOOD, key: v}), _cation_measure(key), edge)
+    built = place_edge(
+        lambda v: cation_pair(**{**_CATION_GOOD, key: v}), _cation_measure(key), edge, exact=key != "angle"
+    )
     assert built[0].detect_cation_pi(built[1], built[2]) == []
 
 

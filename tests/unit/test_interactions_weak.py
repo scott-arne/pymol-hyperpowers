@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from support.interactions import atom, bond, load_script
+from support.interactions import atom, bond, load_script, rows_at_edge
 
 # The tables of the spec, transcribed band by band (a band is [low, high)).
 AROMATIC_HBOND_TABLE = {
@@ -50,17 +50,6 @@ def _cs(deg):
         return exact[deg]
     r = math.radians(deg)
     return math.cos(r), math.sin(r)
-
-
-def _nudged(build, measure, edge):
-    """Build with the parameter on ``edge``, nudged by tiny steps until the measured value is not below it."""
-    target = edge
-    for step in range(1, 200):
-        built = build(target)
-        if measure(built) >= edge:
-            return built
-        target += step * 1e-13
-    raise AssertionError(f"could not place a value on {edge}")
 
 
 def _benzene(first, center, normal, *, side, resn="PHE", kekule=True):
@@ -206,20 +195,19 @@ def test_aromatic_hbond_heavy_mode_uses_virtual_h():
     assert [r.note for r in m.detect_aromatic_hbond(s, grid)] == ["virtual H"]
 
 
+def test_aromatic_hbond_heavy_mode_placed_h():
+    # hydrogens=heavy trusts no placed H, so the row comes from the virtual H and is drawn from the C.
+    m, s, grid, atoms = ch_acceptor(placed=True, mode="heavy")
+    (row,) = m.detect_aromatic_hbond(s, grid)
+    assert row.note == "virtual H"
+    assert row.end1 == atoms[0].key
+    assert row.atoms1 == (atoms[0].label(),)
+
+
 def _arom_build(key, value):
     if key == "h_a":
         return ch_acceptor(h_a=value, cha=150.0)
     return ch_acceptor(h_a=2.4, cha=value)
-
-
-def _arom_measure(key):
-    def measure(built):
-        m, _s, _grid, atoms = built
-        h = (CH, 0.0, 0.0)
-        o = atoms[6]
-        return m.dist(h, o.coord) if key == "h_a" else m.angle(atoms[0].coord, h, o.coord)
-
-    return measure
 
 
 @pytest.mark.parametrize(
@@ -230,9 +218,14 @@ def test_aromatic_hbond_band_edges(key, grade, low):
     if low == 0.0:
         # An H...A of 0 would put the acceptor on the H, so the floor uses a stand-in inside the band.
         m, s, grid, _atoms = _arom_build(key, 1.5)
+        rows = m.detect_aromatic_hbond(s, grid)
     else:
-        m, s, grid, _atoms = _nudged(lambda v: _arom_build(key, v), _arom_measure(key), low)
-    assert [r.grade for r in m.detect_aromatic_hbond(s, grid)] == [grade]
+        # No float angle is exactly 120 degrees, so that edge takes the nearest angle above it.
+        m = load_script()
+        _built, rows = rows_at_edge(
+            lambda v: _arom_build(key, v), m.detect_aromatic_hbond, key, low, exact=low != 120.0
+        )
+    assert [r.grade for r in rows] == [grade]
 
 
 def test_aromatic_hbond_c_a_gate_and_outer_edges():
@@ -424,25 +417,45 @@ def test_ch_pi_methyl_without_h_graded_from_heavy_atoms_under_explicit():
     assert row.note == "graded from heavy atoms"
 
 
+def test_ch_pi_heavy_mode_placed_h_non_methyl():
+    # hydrogens=heavy trusts no placed H, even on a carbon other than a methyl: the virtual H grades it.
+    m, s, grid, atoms = ch_pi_case(kind="placed", mode="heavy")
+    (row,) = m.detect_ch_pi(s, grid)
+    assert row.note == "virtual H"
+    assert row.end1 == atoms[6].key
+    assert row.atoms1 == (atoms[6].label(),)
+
+
+def test_ch_pi_ch2_best_h():
+    # Both H of a CH2 face the ring: the first bonded grades Medium, the second Good. The row is the Good one.
+    m = load_script()
+    ring = _benzene(0, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), side=2)
+    c = atom(6, "C", (0.0, 0.0, 3.8), side=1, name="CM", resn="LIG")
+    tilt = math.radians(30.0)
+    tilted = atom(7, "H", (CH * math.sin(tilt), 0.0, 3.8 - CH * math.cos(tilt)), side=1, name="H1", resn="LIG")
+    straight = atom(8, "H", (0.0, 0.0, 3.8 - CH), side=1, name="H2", resn="LIG")
+    neighbours = [
+        atom(9 + k, "C", (-0.9, sign * 0.9, 3.8 + 0.8), side=0, name=f"N{k}", resn="LIG")
+        for k, sign in enumerate((1.0, -1.0))
+    ]
+    atoms = [*ring, c, tilted, straight, *neighbours]
+    for i in (7, 8, 9, 10):
+        bond(atoms, 6, i)
+    s = m.Structure(atoms)
+    assert 135.0 < m.angle(c.coord, tilted.coord, (0.0, 0.0, 0.0)) < 150.0
+    (row,) = m.detect_ch_pi(s, m.Grid(s.side(1) + s.side(2)))
+    assert row.grade == "good"
+    assert row.end1 == straight.key
+    assert row.atoms1 == (c.label(), straight.label())
+    assert row.measures["ch_cen"] == pytest.approx(180.0)
+
+
 def _pi_edge_build(key, value):
     if key == "c_cen":
         return ch_pi_case(c_cen=value)
     if key == "ch_cen":
         return ch_pi_case(theta=value)
     return ch_pi_case(proj=value)
-
-
-def _pi_edge_measure(key):
-    def measure(built):
-        m, _s, _grid, atoms = built
-        c, h, ring_center = atoms[6], atoms[10], (0.0, 0.0, 0.0)
-        if key == "c_cen":
-            return m.dist(c.coord, ring_center)
-        if key == "ch_cen":
-            return m.angle(c.coord, h.coord, ring_center)
-        return math.hypot(h.coord[0], h.coord[1])
-
-    return measure
 
 
 @pytest.mark.parametrize(
@@ -452,11 +465,13 @@ def _pi_edge_measure(key):
 def test_ch_pi_band_edges(key, grade, low):
     if low == 0.0:
         # A zero distance or projection is placed directly where the construction allows it.
-        built = ch_pi_case(proj=0.0) if key == "proj" else ch_pi_case(c_cen=2.0)
+        m, s, grid, _atoms = ch_pi_case(proj=0.0) if key == "proj" else ch_pi_case(c_cen=2.0)
+        rows = m.detect_ch_pi(s, grid)
     else:
-        built = _nudged(lambda v: _pi_edge_build(key, v), _pi_edge_measure(key), low)
-    m, s, grid, _atoms = built
-    assert [r.grade for r in m.detect_ch_pi(s, grid)] == [grade]
+        # No float angle is exactly 120 degrees, so that edge takes the nearest angle above it.
+        m = load_script()
+        _built, rows = rows_at_edge(lambda v: _pi_edge_build(key, v), m.detect_ch_pi, key, low, exact=low != 120.0)
+    assert [r.grade for r in rows] == [grade]
 
 
 def test_ch_pi_just_past_the_outer_edges():
@@ -476,14 +491,12 @@ def test_ch_pi_heavy_band_edges(key, grade, low):
     def build(v):
         return ch_pi_case(kind="methyl", c_cen=v, c_proj=1.0) if key == "c_cen" else ch_pi_case(kind="methyl", c_proj=v)
 
-    def measure(built):
-        m, _s, _grid, atoms = built
-        c = atoms[6]
-        return m.norm(c.coord) if key == "c_cen" else math.hypot(c.coord[0], c.coord[1])
-
-    built = build(1.2 if low == 0.0 and key == "c_cen" else low) if low == 0.0 else _nudged(build, measure, low)
-    m, s, grid, _atoms = built
-    assert [r.grade for r in m.detect_ch_pi(s, grid)] == [grade]
+    if low == 0.0:
+        m, s, grid, _atoms = build(1.2 if key == "c_cen" else low)
+        rows = m.detect_ch_pi(s, grid)
+    else:
+        _built, rows = rows_at_edge(build, load_script().detect_ch_pi, key, low)
+    assert [r.grade for r in rows] == [grade]
 
 
 # ---------------------------------------------------------------- C-F...C=O
@@ -568,22 +581,15 @@ def _cf_build(key, value):
     return carbonyl_contact(d=value) if key == "f_c" else carbonyl_contact(angle=value)
 
 
-def _cf_measure(key):
-    def measure(built):
-        m, _s, _grid, atoms = built
-        c, o, f = atoms[0], atoms[1], atoms[2]
-        return m.dist(f.coord, c.coord) if key == "f_c" else m.angle(f.coord, c.coord, o.coord)
-
-    return measure
-
-
 @pytest.mark.parametrize(
     ("key", "grade", "low"),
     [(key, grade, low) for key, bands in CF_CARBONYL_TABLE.items() for grade, low, _h in bands],
 )
 def test_cf_carbonyl_band_edges(key, grade, low):
-    m, s, grid, _atoms = _nudged(lambda v: _cf_build(key, v), _cf_measure(key), low)
-    assert [r.grade for r in m.detect_cf_carbonyl(s, grid)] == [grade]
+    # No float angle is exactly 60 degrees, so that edge takes the nearest angle above it.
+    detect = load_script().detect_cf_carbonyl
+    _built, rows = rows_at_edge(lambda v: _cf_build(key, v), detect, key, low, exact=low != 60.0)
+    assert [r.grade for r in rows] == [grade]
 
 
 def test_cf_carbonyl_just_past_the_outer_edges():
@@ -659,15 +665,6 @@ def _npi_build(key, value):
     )
 
 
-def _npi_measure(key):
-    def measure(built):
-        m, _s, _grid, atoms = built
-        c, o, donor = atoms[0], atoms[1], atoms[2]
-        return m.dist(donor.coord, c.coord) if key == "o_c" else m.angle(donor.coord, c.coord, o.coord)
-
-    return measure
-
-
 @pytest.mark.parametrize(
     ("key", "grade", "low"),
     [(key, grade, low) for key, bands in N_PI_STAR_TABLE.items() for grade, low, _h in bands],
@@ -675,11 +672,12 @@ def _npi_measure(key):
 def test_n_pi_star_band_edges(key, grade, low):
     if low == 0.0:
         m, s, grid, _atoms = _npi_build(key, 2.0)
+        rows = m.detect_n_pi_star(s, grid)
         expected = "good"
     else:
-        m, s, grid, _atoms = _nudged(lambda v: _npi_build(key, v), _npi_measure(key), low)
+        _built, rows = rows_at_edge(lambda v: _npi_build(key, v), load_script().detect_n_pi_star, key, low)
         expected = grade
-    assert [r.grade for r in m.detect_n_pi_star(s, grid)] == [expected]
+    assert [r.grade for r in rows] == [expected]
 
 
 def test_n_pi_star_just_past_the_outer_edges():

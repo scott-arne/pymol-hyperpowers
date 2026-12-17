@@ -1,8 +1,10 @@
 """Load the interaction-classifier script by path and build small synthetic structures for its tests."""
 
 import importlib.util
+import math
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -70,3 +72,118 @@ def bond(structure_atoms: list[Atom], i: int, j: int, order: int = 1) -> None:
     a, b = structure_atoms[i], structure_atoms[j]
     a.neighbors.append((b.key, order))
     b.neighbors.append((a.key, order))
+
+
+# A builder returns ``(module, structure, grid, atoms)``; a measure reads one value from that, or
+# ``None`` when there is nothing to read (a detector that gives no row).
+Built = tuple[Any, Any, Any, list[Atom]]
+Measure = Callable[[Built], float | None]
+
+# Whole-structure shifts for :func:`on_edge`, the first one none. Each changes how the
+# coordinates round, so a value that one placement misses by an ulp lands on the edge in another.
+_EDGE_SHIFTS = tuple((0.37 * i, 0.11 * i, 0.23 * i) for i in range(64))
+# Floats tried on each side of the edge for the builder's parameter.
+_EDGE_STEPS = 4
+_ABOVE_STEPS = 64
+
+
+def _shifted(built: Built, shift: tuple[float, float, float]) -> Built:
+    """Move every atom by ``shift`` and rebuild the structure and its side-1 and side-2 grid."""
+    m, s, _grid, atoms = built
+    if shift == (0.0, 0.0, 0.0):
+        return built
+    for a in s.atoms:
+        a.coord = m.add(a.coord, shift)
+    moved = m.Structure(s.atoms, s.hydrogen_mode)
+    return m, moved, m.Grid(moved.side(1) + moved.side(2)), atoms
+
+
+def _floats_around(edge: float, steps: int) -> list[float]:
+    values = [edge]
+    up = down = edge
+    for _ in range(steps):
+        up, down = math.nextafter(up, math.inf), math.nextafter(down, -math.inf)
+        values += [up, down]
+    return values
+
+
+def on_edge(build: Callable[[float], Built], measure: Measure, edge: float) -> Built:
+    """Return a built case whose measured value is exactly ``edge``.
+
+    Only a value exactly on a band edge tells an inclusive edge from an exclusive one, but
+    rounding can leave the measured value an ulp or two off it. The builder's parameter is
+    therefore tried at the floats next to ``edge``, and the whole structure is shifted by small
+    offsets that change how its coordinates round, until the measure reads ``edge`` exactly.
+
+    :param build: Builds the case from the parameter value.
+    :param measure: Reads the value to place; it must not depend on where the structure sits.
+    :param edge: The value to place.
+    :returns: What ``build`` returned, possibly shifted, with a fresh structure and grid.
+    :raises AssertionError: When no placement measures exactly ``edge``.
+    """
+    for shift in _EDGE_SHIFTS:
+        for value in _floats_around(edge, _EDGE_STEPS):
+            built = _shifted(build(value), shift)
+            if measure(built) == edge:
+                return built
+    raise AssertionError(f"could not place a value exactly on {edge}")
+
+
+def _above_edge(build: Callable[[float], Built], measure: Measure, edge: float) -> Built:
+    value = edge
+    for _ in range(_ABOVE_STEPS):
+        built = build(value)
+        measured = measure(built)
+        if measured is not None and measured > edge:
+            return built
+        value = math.nextafter(value, math.inf)
+    raise AssertionError(f"could not place a value just above {edge}")
+
+
+def place_edge(build: Callable[[float], Built], measure: Measure, edge: float, *, exact: bool = True) -> Built:
+    """Return a built case measured exactly on ``edge`` (:func:`on_edge`), or just above it.
+
+    The caller chooses, not the outcome of a search, so that a detector that misgrades the edge
+    value cannot pass by falling back. ``exact=False`` is for an angle the measure can never equal:
+    the case takes the first value above it, the closest a float comes to that edge.
+
+    :param exact: Whether the edge must be placed exactly; ``False`` only for an edge in
+        ``UNREACHABLE_ANGLES``.
+    :raises AssertionError: When the value cannot be placed, or ``exact`` is false for an edge
+        that a float angle can equal.
+    """
+    if exact:
+        return on_edge(build, measure, edge)
+    assert edge in UNREACHABLE_ANGLES, f"{edge} can be placed exactly"
+    return _above_edge(build, measure, edge)
+
+
+def rows_at_edge(
+    build: Callable[[float], Built],
+    detect: Callable[[Any, Any], list[Any]],
+    key: str,
+    edge: float,
+    *,
+    exact: bool = True,
+) -> tuple[Built, list[Any]]:
+    """Place the detector's own ``key`` measure on ``edge`` with :func:`place_edge`; return the case and its rows.
+
+    :param detect: Called as ``detect(structure, grid)``.
+    :param exact: As for :func:`place_edge`; when true, the first row must measure exactly ``edge``.
+    """
+
+    def measure(built: Built) -> float | None:
+        rows = detect(built[1], built[2])
+        return rows[0].measures.get(key) if rows else None
+
+    built = place_edge(build, measure, edge, exact=exact)
+    rows = detect(built[1], built[2])
+    if exact:
+        assert rows[0].measures[key] == edge
+    return built, rows
+
+
+# Angles (degrees) that ``math.degrees(math.acos(c))`` returns for no float ``c``, so no geometry
+# measures them exactly as a plain angle; ``test_unreachable_angles_have_no_float_cosine`` checks it.
+# A measure derived from another angle (90 minus it, or 180 minus it) may still reach them.
+UNREACHABLE_ANGLES = frozenset({20.0, 25.0, 30.0, 40.0, 60.0, 120.0})

@@ -1,8 +1,11 @@
+import math
 import subprocess
 
 import pytest
+from test_interactions_polar import hbond_pair
+from test_interactions_sigma_pi import _ring
 
-from support.interactions import SCRIPT_PATH, atom, bond, load_script
+from support.interactions import SCRIPT_PATH, UNREACHABLE_ANGLES, atom, bond, load_script
 from support.py310 import python310
 
 IMPORT_BY_PATH = (
@@ -83,6 +86,36 @@ def test_structure_lookup_and_neighbours():
     assert len(s.side(1)) == 3
     assert s.side(2) == []
     assert [a.key for a in s.side(3)] == [("m", 4)]
+
+
+def test_non_ring_n_is_not_sp2():
+    # An imine N has an order-2 bond but no aromatic ring, so it has no lone-pair plane to check;
+    # a pyridine N in its ring has one.
+    m, s, _grid, atoms = hbond_pair(acceptor="N", kind="carbonyl")
+    assert not m.is_sp2_acceptor(s, atoms[0])
+    m, s, _grid, atoms = hbond_pair(kind="pyridine")
+    assert m.is_sp2_acceptor(s, atoms[0])
+
+
+def test_ring5_label():
+    m = load_script()
+    s = m.Structure(_ring(["S", "C", "N", "C", "C"], side=1, resn="TZL", radius=1.25))
+    (ring,) = m.perception_rings(s)
+    assert ring.label() == "A/TZL 1/ring5"
+
+
+def test_unreachable_angles_have_no_float_cosine():
+    # The edge helpers place these angles just above their edge, so pin that none can be placed on it:
+    # acos falls as the cosine rises, so cosines that bracket the edge cover every one that could hit it.
+    for edge in sorted(UNREACHABLE_ANGLES):
+        low = high = math.cos(math.radians(edge))
+        for _ in range(64):
+            low, high = math.nextafter(low, -1.0), math.nextafter(high, 1.0)
+        assert math.degrees(math.acos(low)) > edge > math.degrees(math.acos(high))
+        cosine = low
+        while cosine <= high:
+            assert math.degrees(math.acos(cosine)) != edge
+            cosine = math.nextafter(cosine, 1.0)
 
 
 def test_script_compiles_under_python_310():

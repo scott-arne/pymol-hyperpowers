@@ -4,6 +4,7 @@ import pytest
 from test_interactions_aromatic import halogen_pair
 from test_interactions_hydrogens import _two_hydroxyls
 from test_interactions_metal import _site
+from test_interactions_polar import _salt_edge_structure
 from test_interactions_sigma_pi import chalcogen_contact
 from test_interactions_weak import carbonyl_contact, ch_acceptor
 
@@ -35,18 +36,25 @@ def _carbonyl(first, d, side, sign):
 
 
 def _h_for_theta(m, o_pos, theta):
-    """Return an H 1 A from an O at ``o_pos`` whose O-H...Ow angle (Ow at the origin) is ``theta``."""
+    """Return an H 1 A from an O at ``o_pos`` whose O-H...Ow angle (Ow at the origin) is ``theta``.
+
+    The angle falls as the H turns away from the water. The bisection keeps the end of its bracket
+    whose angle is not below ``theta``, so rounding never takes a case on the edge below it.
+    """
     toward = m.scale(o_pos, -1.0 / m.norm(o_pos))
+
+    def turned(phi):
+        r = math.radians(phi)
+        return m.add(o_pos, (toward[0] * math.cos(r), math.sin(r), 0.0))
+
     low, high = 0.0, 180.0
     for _ in range(80):
         phi = (low + high) / 2
-        r = math.radians(phi)
-        h = m.add(o_pos, (toward[0] * math.cos(r), math.sin(r), 0.0))
-        if m.angle(o_pos, h, (0.0, 0.0, 0.0)) > theta:
+        if m.angle(o_pos, turned(phi), (0.0, 0.0, 0.0)) >= theta:
             low = phi
         else:
             high = phi
-    return h
+    return turned(low)
 
 
 def _hydroxyl(m, first, d, theta, *, side, sign):
@@ -105,6 +113,17 @@ def test_water_bridge_donor_leg_needs_theta():
     assert [r.grade for r in rows] == ["good"]
     assert rows[0].measures["theta1"] == pytest.approx(105.0, abs=0.01)
     assert rows[0].end1 == ("m", 12)
+
+
+def test_bridge_heavy_end_of_placed_h_leg():
+    # With heavy=1 a leg graded from a placed H is drawn from the donor heavy atom; the H stays a participant.
+    m = load_script()
+    atoms = [_water(), *_hydroxyl(m, 10, 2.8, 105.0, side=1, sign=1), *_carbonyl(20, 2.8, 2, -1)]
+    s = m.Structure(atoms, "explicit")
+    (row,) = m.detect_water_bridge(s, _grid(m, s), heavy=True)
+    assert row.end1 == ("m", 10)
+    assert row.atoms1 == (atoms[1].label(), atoms[3].label())
+    assert row.measures["theta1"] == pytest.approx(105.0, abs=0.01)
 
 
 def test_water_bridge_picks_best_hydrogen():
@@ -178,6 +197,29 @@ def test_water_bridge_virtual_and_rotatable_legs():
     assert _bridge(m, hydroxyl, "explicit") == []
 
 
+@pytest.mark.parametrize("mode", ["auto", "heavy"])
+@pytest.mark.parametrize(("phi", "rows"), [(0.0, 1), (70.0, 0)])
+def test_bridge_theta_gate_on_virtual_h_leg(mode, phi, rows):
+    # The water sits 2.9 A from the backbone N, phi degrees off its virtual H; at 70 degrees the
+    # N-H...Ow angle is near 90, below the gate, though the distance alone would grade Good.
+    m = load_script()
+    direction = (math.cos(math.radians(phi)), math.sin(math.radians(phi)), 0.0)
+    water = atom(1, "O", m.scale(direction, 2.9), side=3, name="O", resn="HOH", resi="900", water=True)
+    acceptor = [
+        atom(20, "O", m.scale(direction, 5.7), side=2, name="O", resn="AC2", resi="2"),
+        atom(21, "C", m.scale(direction, 6.93), side=2, name="C", resn="AC2", resi="2"),
+    ]
+    bond(acceptor, 0, 1, 2)
+    n_atoms = _backbone_n(m)
+    s = m.Structure([water, *n_atoms, *acceptor], mode)
+    theta = m.angle(n_atoms[0].coord, m.virtual_hydrogens(s, n_atoms[0])[0], water.coord)
+    assert (theta >= 100.0) == (rows == 1)
+    found = m.detect_water_bridge(s, _grid(m, s))
+    assert len(found) == rows
+    if found:
+        assert found[0].note == "virtual H"
+
+
 def test_water_bridge_virtual_note_once():
     m = load_script()
     # Two backbone N legs facing one water, from the two sides: the note carries one "virtual H".
@@ -247,6 +289,21 @@ def test_water_bridge_theta_edges(theta, expected):
     atoms = [_water(), *_hydroxyl(m, 10, 2.8, theta, side=1, sign=1), *_carbonyl(20, 2.8, 2, -1)]
     rows = _bridge(m, atoms, "explicit")
     assert [r.grade for r in rows] == ([expected] if expected else [])
+
+
+@pytest.mark.parametrize("d", [2.8, 2.9])
+def test_h_for_theta_at_exactly_100(d):
+    # At 2.9 A the last bisection midpoint measures a hair under 100; the helper must not return it.
+    m = load_script()
+    o_pos = (d, 0.0, 0.0)
+    h = _h_for_theta(m, o_pos, 100.0)
+    theta = m.angle(o_pos, h, (0.0, 0.0, 0.0))
+    assert theta == pytest.approx(100.0, abs=1e-9)
+    assert theta >= 100.0
+    atoms = [_water(), *_hydroxyl(m, 10, d, 100.0, side=1, sign=1), *_carbonyl(20, 2.8, 2, -1)]
+    rows = _bridge(m, atoms, "explicit")
+    assert [r.grade for r in rows] == ["good"]
+    assert rows[0].measures["theta1"] == theta
 
 
 def _pair(m, ratio, *, hydrogen_mode="auto", vdw=2.0):
@@ -551,3 +608,69 @@ def test_hbond_donors_follow_the_row_when_the_acceptor_is_also_a_rotatable_donor
     donors = m._hbond_donors(s, row, s.get(row.end1), s.get(row.end2))
     assert [d.key for d in donors] == [atoms[0].key]
     assert frozenset((atoms[2].key, atoms[0].key)) in m._contact_pairs(s, grid)
+
+
+def test_hbond_donors_virtual_and_either_branches():
+    m = load_script()
+    # A backbone N donates through its virtual H to a carbonyl O, which cannot donate back.
+    n_atoms = _backbone_n(m)
+    acceptor = [
+        atom(20, "O", (2.9, 0.0, 0.0), side=2, name="O", resn="AC2", resi="2"),
+        atom(21, "C", (4.13, 0.0, 0.0), side=2, name="C", resn="AC2", resi="2"),
+    ]
+    bond(acceptor, 0, 1, 2)
+    s = m.Structure([*n_atoms, *acceptor])
+    (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    assert "virtual H" in row.note
+    donors = m._hbond_donors(s, row, s.get(row.end1), s.get(row.end2))
+    assert [d.key for d in donors] == [n_atoms[0].key]
+    # Two hydroxyls that grade the same both ways: the merged row says either may donate, so both ends are donors.
+    atoms = _two_hydroxyls()
+    s = m.Structure(atoms)
+    (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
+    assert "either may donate" in row.note
+    donors = m._hbond_donors(s, row, s.get(row.end1), s.get(row.end2))
+    assert sorted(d.key for d in donors) == [atoms[0].key, atoms[2].key]
+
+
+def test_clash_excludes_salt_bridge_pair():
+    # The closest N...O of a salt bridge sits inside the clash band; no H-bond covers it, since the
+    # collinear C-N...O angle fails the donor angle.
+    m, s, grid = _salt_edge_structure(2.6, 3.5)
+    ne, anion = s.get(("m", 1)), s.get(("m", 10))
+    (bridge,) = m.detect_salt_bridge(s, grid)
+    assert (bridge.end1, bridge.end2) == (ne.key, anion.key)
+    assert m.detect_hbond(s, grid) == []
+    assert 0.75 < _ratio(m, ne, anion) < 0.89
+    assert m.detect_clash(s, grid) == []
+
+
+def test_clash_filters_untrusted_side2_h():
+    # The rotatable hydroxyl of test_clash_rotatable_h_mode, on side 2: its placed H is left out under auto.
+    m = load_script()
+    o = atom(1, "O", (-0.96, 0.0, 0.0), side=2, name="OG", resn="SER", resi="1", protein=True)
+    c = atom(2, "C", (-2.36, 0.0, 0.0), side=2, name="CB", resn="SER", resi="1")
+    h = atom(3, "H", (0.0, 0.0, 0.0), side=2, name="HG", resn="SER", resi="1")
+    other = atom(4, "C", (2.32, 0.0, 0.0), side=1, name="CX", resn="LG1", resi="2")
+    h.vdw = 1.2
+    atoms = [o, c, h, other]
+    bond(atoms, 0, 1)
+    bond(atoms, 0, 2)
+
+    def rows(mode):
+        s = m.Structure(atoms, mode)
+        return m.detect_clash(s, m.Grid(s.atoms))
+
+    assert rows("auto") == []
+    assert [(r.grade, r.end1, r.end2) for r in rows("explicit")] == [("bad", other.key, h.key)]
+
+
+def test_clash_aromatic_hbond_donor_h_expansion():
+    # The row's ends are the aromatic H and the acceptor; its C is excluded against the acceptor too.
+    m, s, grid, atoms = ch_acceptor(placed=True)
+    c, acc = atoms[0], atoms[6]
+    c.vdw, acc.vdw = 2.4, 1.52  # synthetic: puts the C...O pair of the contact in the clash band
+    (row,) = m.detect_aromatic_hbond(s, grid)
+    assert (row.end1, row.end2) == (atoms[8].key, acc.key)
+    assert 0.75 < _ratio(m, c, acc) < 0.89
+    assert frozenset((c.key, acc.key)) not in _clash_pairs(m, s, grid)
