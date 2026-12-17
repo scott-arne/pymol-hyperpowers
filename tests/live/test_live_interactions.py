@@ -302,6 +302,43 @@ emit({"before": before, "during": during, "after": own_helper(path), "names": cm
     assert not _leftovers(out["names"])
 
 
+def test_1hsg_clear_follows_atoms_after_indices_shift(tmp_path: Path) -> None:
+    # Removing chain A residue 1 renumbers every atom after it, the override path included. The
+    # atoms now at the path's old indices that the run did not touch get their own value 1, which
+    # interactions_clear must leave alone while it restores the moved path atoms.
+    body = (
+        HSG_SETUP
+        + """
+cmd.set("cartoon_side_chain_helper", 1, "hsg and chain B and resi 27 and name CA")
+path = "chain B and ((resi 27 and name O+C+CA) or (resi 29 and (name N+CA or (hydro and nbr. name N))))"
+before = own_helper(path)
+old = [index for _obj, index in cmd.index(f"hsg and ({path})")]
+interactions("lig", "site", quiet=1)
+cmd.remove("hsg and chain A and resi 1")
+moved = {index for _obj, index in cmd.index(f"hsg and ({path})")}
+others = [i for i in old if i not in moved and atom_setting(cmd, "cartoon_side_chain_helper", "hsg", i) is None]
+for i in others:
+    cmd.set("cartoon_side_chain_helper", 1, f"hsg and index {i}")
+during = own_helper(path)
+interactions_clear(quiet=1)
+emit({
+    "before": before,
+    "during": during,
+    "after": own_helper(path),
+    "old": old,
+    "others": [atom_setting(cmd, "cartoon_side_chain_helper", "hsg", i) for i in others],
+})
+"""
+    )
+    out = probe(tmp_path, body)
+    assert len(out["old"]) == 6
+    assert out["during"] == dict.fromkeys(out["during"], 0)
+    assert out["after"] == out["before"]
+    assert out["after"]["B/27/CA"] == 1
+    assert out["others"]
+    assert out["others"] == [1] * len(out["others"])
+
+
 def test_1hsg_rerun_restores_atoms_no_longer_needed(tmp_path: Path) -> None:
     body = (
         HSG_SETUP

@@ -5,7 +5,9 @@ Items in `skills/highlighting-interactions/scripts/pymol_interactions.py`:
 - `out='/'` raises an uncaught `ValueError` from `with_name` in `_replace_file` instead of `could not write`.
 - `_replace_file` changes semantics for special destinations: `/dev/null` now fails, a FIFO is replaced, and a read-only file in a writable directory is replaced; an unwritable directory, hard links and ownership are also untested.
 - `atom_setting` raises a bare `IndexError` when no atom matches `obj` and `index`; guard it with a message if a stale registry index can reach it.
-- The override registry survives `cmd.reinitialize()` and `delete all` (`pymol.session` is kept), so a stale entry can set or unset `cartoon_side_chain_helper` on a same-named object that is loaded afterwards.
+- The override registry survives `cmd.reinitialize()` and `delete all` (`pymol.session` is kept). Entries are matched by atom identity (object, segi, chain, resi, name, alt), so a stale entry reaches only an atom with the same identity in a same-named object loaded afterwards (the same file loaded again, say): `interactions_clear` gives it the recorded prior, and a re-run takes it as already set and skips `cmd.set`.
+- An atom whose identity another atom of its object shares (the same chain, resi and name with no segi or alt to tell them apart) is set by a run, but the restore cannot tell which atom is meant, so it skips the atom and drops its entry, and the override stays.
+- `restore_overrides` reads every atom of each object it restores in with one `iterate` per call; it is untimed on objects of 10^5 atoms or more.
 - A registry dict created by an earlier build of the script in a running PyMOL lacks the `origin` and `generation` keys and raises `KeyError` until PyMOL restarts (development sessions only).
 - `interactions_clear` repeats the name pattern and non-group checks of `validate_name`; a shared `_check_name` helper would stop the messages drifting.
 - A failed re-run restores the shared `hp_*` colours last, so a failing earlier undo step leaves the colours redefined (a double failure; the error still lists the leftovers).

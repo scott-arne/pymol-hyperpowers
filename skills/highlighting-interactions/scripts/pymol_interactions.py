@@ -3108,6 +3108,13 @@ _HELPER = "cartoon_side_chain_helper"
 # The attribute of PyMOL's session storage that carries the registry's generation (see
 # _session_registry); a .pse saves it with the rest of the storage.
 _GENERATION_ATTR = "hp_interactions_overrides"
+# Object name, segi, chain, resi, name and alt. The registry keys an atom by these rather than by
+# its index, because adding or removing atoms (remove, h_add) renumbers the indices of the rest.
+AtomIdentity = tuple[str, str, str, str, str, str]
+
+
+def _atom_identity(a: Atom) -> AtomIdentity:
+    return (a.key[0], a.segi, a.chain, a.resi, a.name, a.alt)
 
 
 @dataclass
@@ -3125,9 +3132,9 @@ class OverrideEntry:
 def _override_registry() -> dict[str, Any]:
     """Return the registry of backbone helper overrides shared by every output name in this process.
 
-    It holds ``entries``, mapping each atom key to its :class:`OverrideEntry`; ``ran``, the
-    output names whose overrides it records; and ``origin`` and ``generation``, which tie it to
-    the loaded session. It is lost when PyMOL restarts. Use :func:`_session_registry` to read or
+    It holds ``entries``, mapping each atom's :data:`AtomIdentity` to its :class:`OverrideEntry`;
+    ``ran``, the output names whose overrides it records; and ``origin`` and ``generation``, which
+    tie it to the loaded session. It is lost when PyMOL restarts. Use :func:`_session_registry` to read or
     write it, which also discards it after a session load.
     """
     state = sys.modules.get(_STATE_MODULE)
@@ -3145,7 +3152,7 @@ def _session_registry(cmd: Any) -> dict[str, Any]:  # noqa: ANN401
     """Return the override registry of the loaded session, ready for the caller to write.
 
     Loading a session (.pse), a merge load included, replaces PyMOL's session storage but not
-    the registry, and the loaded session's atom indices can name other atoms. So the registry's
+    the registry, and the loaded session's atoms need not be the ones recorded. So the registry's
     generation is mirrored into the storage, and a registry whose generation the storage does not
     carry is emptied without a PyMOL call. A .pse saved after the last write carries the current
     generation and keeps the record. Every call moves to a new generation, because every caller
@@ -3166,76 +3173,100 @@ def _atom_selection(key: AtomKey) -> str:
     return f"({key[0]} and index {key[1]})"
 
 
-def apply_overrides(cmd: Any, name: str, atoms: Sequence[AtomKey]) -> int:  # noqa: ANN401
+def _object_indices(cmd: Any, obj: str) -> dict[AtomIdentity, list[int]]:  # noqa: ANN401
+    """Map the identity of every atom of object ``obj`` to the indices that carry it.
+
+    One ``iterate`` over the object reads them all. A selection built from the identity was
+    rejected: PyMOL reads a quoted resi ``"-4"`` as a range and splits a quoted name at ``+``.
+    """
+    found: list[tuple[str, str, str, str, str, str, int]] = []
+    cmd.iterate(f"({obj})", "found.append((model, segi, chain, resi, name, alt, index))", space={"found": found})
+    indices: dict[AtomIdentity, list[int]] = {}
+    for model, segi, chain, resi, name, alt, index in found:
+        indices.setdefault((model, segi, chain, resi, name, alt), []).append(index)
+    return indices
+
+
+def apply_overrides(cmd: Any, name: str, atoms: Sequence[Atom]) -> int:  # noqa: ANN401
     """Set the backbone helper to 0 on ``atoms`` for output ``name`` and record them.
 
-    An atom another name already set is only recorded. A new atom's own value is read first and
-    its entry is written only after ``cmd.set`` returns, so a failure leaves the registry matching
+    The atoms come from the structure this run read, so their indices are current. An atom whose
+    identity already has an entry is only recorded. A new atom's own value is read first and its
+    entry is written only after ``cmd.set`` returns, so a failure leaves the registry matching
     the calls that succeeded.
 
     :returns: The number of atoms whose helper value this call changed.
     """
-    entries: dict[AtomKey, OverrideEntry] = _session_registry(cmd)["entries"]
+    entries: dict[AtomIdentity, OverrideEntry] = _session_registry(cmd)["entries"]
+    unique: dict[AtomIdentity, Atom] = {}
+    for a in atoms:
+        unique.setdefault(_atom_identity(a), a)
     changed = 0
-    for key in dict.fromkeys(atoms):
-        entry = entries.get(key)
+    for identity, a in unique.items():
+        entry = entries.get(identity)
         if entry is not None:
             entry.names.add(name)
             continue
-        prior = atom_setting(cmd, _HELPER, key[0], key[1])
-        cmd.set(_HELPER, 0, _atom_selection(key))
-        entries[key] = OverrideEntry(prior, {name})
+        prior = atom_setting(cmd, _HELPER, a.key[0], a.key[1])
+        cmd.set(_HELPER, 0, _atom_selection(a.key))
+        entries[identity] = OverrideEntry(prior, {name})
         changed += 1
     return changed
 
 
-def restore_overrides(cmd: Any, name: str, *, keep: Collection[AtomKey] = ()) -> int:  # noqa: ANN401
+def restore_overrides(cmd: Any, name: str, *, keep: Collection[AtomIdentity] = ()) -> int:  # noqa: ANN401
     """Release output ``name``'s backbone helper overrides, restoring atoms no other name needs.
 
-    An atom that no longer exists is dropped from the registry without a call. An entry is
-    dropped only after its ``cmd.unset`` or ``cmd.set`` returns, so a failure leaves that atom's
-    entry as it was and the atoms before it restored.
+    Each atom to restore is found again by its identity, since its index may have changed since
+    it was set. An identity that matches no atom, or more than one, is dropped from the registry
+    without a call. An entry is dropped only after its ``cmd.unset`` or ``cmd.set`` returns, so a
+    failure leaves that atom's entry as it was and the atoms before it restored.
 
     :param keep: Atoms ``name`` still holds, which are neither released nor restored.
     :returns: The number of atoms whose helper value this call changed.
     """
-    entries: dict[AtomKey, OverrideEntry] = _session_registry(cmd)["entries"]
+    entries: dict[AtomIdentity, OverrideEntry] = _session_registry(cmd)["entries"]
     present = set(cmd.get_names("objects"))
+    located: dict[str, dict[AtomIdentity, list[int]]] = {}
     changed = 0
-    for key, entry in list(entries.items()):
-        if name not in entry.names or key in keep:
+    for identity, entry in list(entries.items()):
+        if name not in entry.names or identity in keep:
             continue
         if len(entry.names) > 1:
             entry.names.discard(name)
             continue
-        selection = _atom_selection(key)
-        if key[0] in present and cmd.count_atoms(selection) > 0:
+        obj = identity[0]
+        if obj in present and obj not in located:
+            located[obj] = _object_indices(cmd, obj)
+        indices = located.get(obj, {}).get(identity, [])
+        if len(indices) == 1:
+            selection = _atom_selection((obj, indices[0]))
             if entry.prior is None:
                 cmd.unset(_HELPER, selection)
             else:
                 cmd.set(_HELPER, entry.prior, selection)
             changed += 1
-        del entries[key]
+        del entries[identity]
     return changed
 
 
-def reconcile_overrides(cmd: Any, name: str, atoms: Sequence[AtomKey]) -> int:  # noqa: ANN401
+def reconcile_overrides(cmd: Any, name: str, atoms: Sequence[Atom]) -> int:  # noqa: ANN401
     """Make output ``name``'s backbone helper overrides those of ``atoms``.
 
-    Every needed atom that already has an entry gains ``name`` before any PyMOL call, so a
-    failure in a later call cannot leave such an atom held only by another name, which clearing
-    that name would then restore under the published output. Then the atoms ``name`` no longer
-    needs are restored, and last the needed atoms without an entry are set. An atom needed both
-    before and after keeps its value and its recorded prior.
+    Every needed atom whose identity already has an entry gains ``name`` before any PyMOL call,
+    so a failure in a later call cannot leave such an atom held only by another name, which
+    clearing that name would then restore under the published output. Then the atoms ``name`` no
+    longer needs are restored, and last the needed atoms without an entry are set. An atom needed
+    both before and after keeps its value and its recorded prior.
 
     :returns: The number of atoms whose helper value this call changed.
     """
-    entries: dict[AtomKey, OverrideEntry] = _session_registry(cmd)["entries"]
-    needed = list(dict.fromkeys(atoms))
-    for key in needed:
-        if key in entries:
-            entries[key].names.add(name)
-    return restore_overrides(cmd, name, keep=set(needed)) + apply_overrides(cmd, name, needed)
+    entries: dict[AtomIdentity, OverrideEntry] = _session_registry(cmd)["entries"]
+    needed = {_atom_identity(a) for a in atoms}
+    for identity in needed:
+        if identity in entries:
+            entries[identity].names.add(name)
+    return restore_overrides(cmd, name, keep=needed) + apply_overrides(cmd, name, atoms)
 
 
 def apply_backbone_overrides(
@@ -3267,7 +3298,7 @@ def apply_backbone_overrides(
     # The name is recorded before any call, so that interactions_clear knows the registry speaks
     # for it even when a call below fails part way.
     _session_registry(cmd)["ran"].add(name)
-    reconcile_overrides(cmd, name, list(needed))
+    reconcile_overrides(cmd, name, list(needed.values()))
     return [a.label() for a in needed.values()]
 
 
