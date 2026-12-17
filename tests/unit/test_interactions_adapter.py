@@ -128,6 +128,14 @@ class StubCmd:
     def get_names(self, kind="objects"):
         return list(self.objects)
 
+    # A sample of the selection keywords PyMOL 3.2 renames; it matches them in any case.
+    KEYWORDS = frozenset({"b", "q", "x", "first", "all", "none", "and", "chain"})
+
+    def get_legal_name(self, name):
+        # Mirrors PyMOL: a name is cut to 255 characters, and a selection keyword gets "_" appended.
+        legal = name[:255]
+        return f"{legal}_" if legal.lower() in self.KEYWORDS else legal
+
     def get_type(self, name):
         return self.objects[name]
 
@@ -795,6 +803,29 @@ def test_interactions_rejects_unsafe_name_before_mutation(monkeypatch, name):
     with pytest.raises(m.CmdException, match="letters, digits and underscores"):
         m.interactions("lig", "site", name=name, classes="all", quiet="1")
     assert stub.calls == []
+
+
+@pytest.mark.parametrize(("name", "legal"), [("b", "b_"), ("first", "first_"), ("B", "B_")])
+def test_interactions_rejects_name_pymol_would_rename_before_mutation(monkeypatch, name, legal):
+    m = load_script()
+    stub = StubCmd({"(lig)": 3, "(site)": 4, "has:elem H": 2}, model=SimpleNamespace(atom=[], bond=[]))
+    monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
+    with pytest.raises(m.CmdException, match=f"name '{name}' would be renamed '{legal}' by PyMOL"):
+        m.interactions("lig", "site", name=name, classes="all", quiet="1")
+    assert stub.calls == []
+
+
+def test_validate_name_rejects_name_whose_objects_pymol_would_cut():
+    m = load_script()
+    # The group name fits in PyMOL's 255 characters, but the longest object name built from it does not.
+    name = "n" * 236
+    with pytest.raises(m.CmdException, match=f"object '{name}_aromatic_hbond_poor' for name '{name}' would be renamed"):
+        m.validate_name(StubCmd(), name)
+
+
+def test_validate_name_accepts_name_pymol_keeps():
+    m = load_script()
+    assert m.validate_name(StubCmd(), "a") == []
 
 
 def test_interactions_rejects_non_group_name_before_mutation(monkeypatch):

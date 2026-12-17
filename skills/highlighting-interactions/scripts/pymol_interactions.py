@@ -2689,6 +2689,27 @@ def _is_own_output(cmd: Any, name: str, obj: str) -> bool:  # noqa: ANN401
     return bool(cmd.count_atoms(f"({obj}) and not ({_CENTROID_ATOMS})") == 0)
 
 
+def _check_names_kept(cmd: Any, name: str) -> None:  # noqa: ANN401
+    """Refuse ``name`` when PyMOL would give the group or an object built from it another name.
+
+    PyMOL appends ``_`` to a selection keyword (``b`` becomes ``b_``) and cuts a name at 255
+    characters. A renamed object escapes every later lookup by its intended name, so a rerun
+    and ``interactions_clear`` would leave it behind. ``cmd.get_legal_name`` is the rule PyMOL
+    applies when it names an object, so asking it covers every keyword without a list here.
+
+    :raises CmdException: Naming the first object PyMOL would rename and the name it would get.
+    """
+    legal = cmd.get_legal_name(name)
+    if legal != name:
+        raise CmdException(f"name {name!r} would be renamed {legal!r} by PyMOL; choose another name")
+    for obj in _reserved_names(name):
+        legal = cmd.get_legal_name(obj)
+        if legal != obj:
+            raise CmdException(
+                f"object {obj!r} for name {name!r} would be renamed {legal!r} by PyMOL; choose another name"
+            )
+
+
 def validate_name(cmd: Any, name: str) -> list[str]:  # noqa: ANN401  # PyMOL's cmd module has no stubs
     """Check that ``name`` is safe and that a run would only replace objects it owns.
 
@@ -2699,11 +2720,13 @@ def validate_name(cmd: Any, name: str) -> list[str]:  # noqa: ANN401  # PyMOL's 
 
     :returns: The existing member objects of the ``name`` group that a rerun replaces.
     :raises CmdException: When ``name`` is not letters, digits and underscores starting with a
-        non-digit, names an existing object that is not a group, or when an object the run would
+        non-digit, when PyMOL would rename the group or an object the run would create, when
+        ``name`` names an existing object that is not a group, or when an object the run would
         create already exists outside the ``name`` group or inside it with another type.
     """
     if not isinstance(name, str) or _NAME_PATTERN.fullmatch(name) is None:
         raise CmdException("name must be letters, digits and underscores, not starting with a digit")
+    _check_names_kept(cmd, name)
     is_group = False
     if name in cmd.get_names("all"):
         if cmd.get_type(name) != "object:group":

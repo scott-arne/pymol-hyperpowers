@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from support.pymol_script import RESULT_MARK, result_json, run_pymol
+# pytest puts tests/ on sys.path (pythonpath in pyproject.toml); mypy run on this file alone does not.
+from support.pymol_script import RESULT_MARK, result_json, run_pymol  # type: ignore[import-not-found]
 
 pytestmark = pytest.mark.live
 
@@ -110,11 +112,11 @@ emit({{
 
 
 @pytest.fixture(scope="module")
-def hsg(tmp_path_factory):
+def hsg(tmp_path_factory: pytest.TempPathFactory) -> Any:
     return probe(tmp_path_factory.mktemp("hsg"), HSG_BODY)
 
 
-def _hbond(rows, side1, side2):
+def _hbond(rows: list[dict[str, Any]], side1: str, side2: str) -> list[dict[str, Any]]:
     """The hbond rows whose side-1 labels contain ``side1`` and side-2 labels contain ``side2``."""
     return [
         r
@@ -123,7 +125,7 @@ def _hbond(rows, side1, side2):
     ]
 
 
-def test_1hsg_hbonds(hsg):
+def test_1hsg_hbonds(hsg: dict[str, Any]) -> None:
     rows = hsg["rows"]
     # With the prep from using-pymol, h_add orients the ligand's OH and the protein's NH hydrogens,
     # so some contacts fall in the Poor bands or fail H...A-X >= 90.
@@ -164,11 +166,11 @@ emit({{"heavy_ends": heavy_ends, "bare_rows": bare_rows, "helper": helper}})
 
 
 @pytest.fixture(scope="module")
-def hsg_hydrogens(tmp_path_factory):
+def hsg_hydrogens(tmp_path_factory: pytest.TempPathFactory) -> Any:
     return probe(tmp_path_factory.mktemp("hsg_hydrogens"), HSG_HYDROGEN_BODY)
 
 
-def test_1hsg_auto_finds_asp25_from_heavy_atoms(hsg):
+def test_1hsg_auto_finds_asp25_from_heavy_atoms(hsg: dict[str, Any]) -> None:
     rows = [
         r
         for r in hsg["rows"]
@@ -181,7 +183,7 @@ def test_1hsg_auto_finds_asp25_from_heavy_atoms(hsg):
     assert all("graded from heavy atoms" in r["note"] for r in rows)
 
 
-def test_1hsg_without_hydrogens(hsg_hydrogens):
+def test_1hsg_without_hydrogens(hsg_hydrogens: dict[str, Any]) -> None:
     rows = hsg_hydrogens["bare_rows"]
     pair = {"B/ASP 29/N", "B/MK1 902/O4"}
     [asp29] = [r for r in rows if r["class"] == "hbond" and set(r["atoms1"]) | set(r["atoms2"]) == pair]
@@ -190,13 +192,13 @@ def test_1hsg_without_hydrogens(hsg_hydrogens):
     assert hsg_hydrogens["helper"] == [False]
 
 
-def test_1hsg_heavy_mode_draws_no_hydrogen(hsg_hydrogens):
+def test_1hsg_heavy_mode_draws_no_hydrogen(hsg_hydrogens: dict[str, Any]) -> None:
     ends = hsg_hydrogens["heavy_ends"]
     assert ends
     assert "H" not in ends
 
 
-def test_1hsg_backbone_overrides(hsg):
+def test_1hsg_backbone_overrides(hsg: dict[str, Any]) -> None:
     helper = hsg["helper"]
     for key in ("g27_c", "g27_o", "g27_ca"):
         assert helper[key] == [False], key
@@ -207,7 +209,7 @@ def test_1hsg_backbone_overrides(hsg):
         assert helper[key] == [False], key
 
 
-def test_1hsg_session_load_discards_the_override_record(tmp_path):
+def test_1hsg_session_load_discards_the_override_record(tmp_path: Path) -> None:
     # The .pse is saved between two runs, so the loaded session holds an output group and backbone
     # atoms whose own value 0 differs from the recorded prior (none): a stale restore would unset them.
     between = tmp_path / "between_runs.pse"
@@ -322,31 +324,82 @@ emit({"first": first, "second": own_helper(BACKBONE), "names": cmd.get_names("al
     ]
 
 
+def _owned(names: list[str], name: str) -> list[str]:
+    """The objects of output ``name``: its group and every object named ``<name>_...``."""
+    return [n for n in names if n == name or n.startswith(f"{name}_")]
+
+
 def test_1hsg_two_names_share_an_atom(tmp_path: Path) -> None:
-    # Not "a" and "b": PyMOL renames an object called "b", a selection keyword, to "b_".
     body = (
         HSG_SETUP
         + """
 shared = "chain B and resi 27 and name CA"
-interactions("lig", "site", name="pair_a", quiet=1)
-interactions("lig", "site", name="pair_b", quiet=1)
+interactions("lig", "site", name="a", quiet=1)
+interactions("lig", "site", name="c", quiet=1)
 both = own_helper(shared)
-interactions_clear(name="pair_a", quiet=1)
+names_run = cmd.get_names("all")
+interactions_clear(name="a", quiet=1)
 after_a = own_helper(shared)
 names_a = cmd.get_names("all")
-interactions_clear(name="pair_b", quiet=1)
-after_b = own_helper(shared)
-emit({"both": both, "after_a": after_a, "after_b": after_b, "names_a": names_a, "names_b": cmd.get_names("all")})
+interactions_clear(name="c", quiet=1)
+after_c = own_helper(shared)
+emit({
+    "both": both,
+    "after_a": after_a,
+    "after_c": after_c,
+    "names_run": names_run,
+    "names_a": names_a,
+    "names_c": cmd.get_names("all"),
+})
 """
     )
     out = probe(tmp_path, body)
     assert out["both"] == {"B/27/CA": 0}
-    # Output pair_b still needs the atom, so clearing pair_a keeps the override.
+    # Output c still needs the atom, so clearing a keeps the override.
     assert out["after_a"] == {"B/27/CA": 0}
-    assert out["after_b"] == {"B/27/CA": None}
-    assert "pair_b" in out["names_a"]
-    assert not [n for n in out["names_a"] if n.startswith("pair_a")]
-    assert not [n for n in out["names_b"] if n.startswith(("pair_", "_hp_"))]
+    assert out["after_c"] == {"B/27/CA": None}
+    assert {"a", "a_hbond", "c", "c_hbond"} <= set(out["names_run"])
+    assert not _owned(out["names_a"], "a")
+    assert _owned(out["names_a"], "c") == _owned(out["names_run"], "c")
+    assert not _owned(out["names_c"], "c")
+    assert not [n for n in out["names_c"] if n.startswith("_hp_")]
+
+
+def test_1hsg_name_pymol_would_rename_is_rejected(tmp_path: Path) -> None:
+    # PyMOL renames an object called "b", a selection keyword, to "b_"; such a name must draw nothing.
+    body = (
+        HSG_SETUP
+        + """
+before = own_helper(BACKBONE)
+typed = io.StringIO()
+with contextlib.redirect_stdout(typed):
+    cmd.do("interactions lig, site, name=b")
+try:
+    interactions("lig", "site", name="b", quiet=1)
+    raised = ""
+except Exception as error:
+    raised = f"{type(error).__name__}: {error}"
+emit({
+    "typed": typed.getvalue(),
+    "raised": raised,
+    "before": before,
+    "after": own_helper(BACKBONE),
+    "global": cmd.get("cartoon_side_chain_helper"),
+    "names": cmd.get_names("all"),
+})
+"""
+    )
+    out = probe(tmp_path, body)
+    message = "name 'b' would be renamed 'b_' by PyMOL; choose another name"
+    assert message in out["typed"]
+    # PyMOL's CmdException prints as " Error: <message>".
+    assert out["raised"].startswith("CmdException:")
+    assert out["raised"].endswith(message)
+    assert not _owned(out["names"], "b")
+    assert not _owned(out["names"], "b_")
+    assert not [n for n in out["names"] if n.startswith("_hp_")]
+    assert out["after"] == out["before"]
+    assert out["global"] == "on"
 
 
 def test_1hsg_interface_spills_to_file(tmp_path: Path) -> None:
@@ -378,7 +431,7 @@ emit({{"text": buffer.getvalue(), "rows": len(rows)}})
     assert int(head[len(prefix) :].split(" ", 1)[0]) == len(path.read_text(encoding="utf-8"))
 
 
-def test_1hsg_poor_objects_disabled(hsg):
+def test_1hsg_poor_objects_disabled(hsg: dict[str, Any]) -> None:
     poor = [n for n in hsg["objects"] if n.endswith("_poor")]
     assert poor
     for name in poor:
@@ -390,7 +443,7 @@ def test_1hsg_poor_objects_disabled(hsg):
         assert name in hsg["enabled"]
 
 
-def test_1hsg_chain_timing(tmp_path):
+def test_1hsg_chain_timing(tmp_path: Path) -> None:
     body = f"""
 cmd.load({str(DATA / "1hsg.cif")!r}, "hsg")
 prep("MK1")
@@ -415,33 +468,33 @@ emit(rows)
 """
 
 
-def _entry_rows(tmp_path_factory, name, resn, extra=()):
+def _entry_rows(tmp_path_factory: pytest.TempPathFactory, name: str, resn: str, extra: Sequence[str] = ()) -> Any:
     body = SITE_BODY.format(path=str(DATA / f"{name}_site.cif"), resn=resn, extra=tuple(extra))
     return probe(tmp_path_factory.mktemp(name), body)
 
 
 @pytest.fixture(scope="module")
-def eqc_rows(tmp_path_factory):
+def eqc_rows(tmp_path_factory: pytest.TempPathFactory) -> Any:
     return _entry_rows(tmp_path_factory, "3eqc", "3BM")
 
 
 @pytest.fixture(scope="module")
-def ptb_rows(tmp_path_factory):
+def ptb_rows(tmp_path_factory: pytest.TempPathFactory) -> Any:
     # PDB gives benzamidine no formal charge; without one h_add makes an uncharged amidine.
     return _entry_rows(tmp_path_factory, "3ptb", "BEN", extra=["resn BEN and name N1"])
 
 
 @pytest.mark.parametrize("kind", ["halogen", "pi_pi"])
-def test_3eqc_classes(eqc_rows, kind):
+def test_3eqc_classes(eqc_rows: list[dict[str, Any]], kind: str) -> None:
     assert [r for r in eqc_rows if r["class"] == kind and r["grade"] in GOOD_OR_MEDIUM]
 
 
-def test_3eqc_ligand_site_has_no_metal_row(eqc_rows):
+def test_3eqc_ligand_site_has_no_metal_row(eqc_rows: list[dict[str, Any]]) -> None:
     # The Mg is held by Asn195 and Asp208 only, so the ligand does not coordinate it.
     assert not [r for r in eqc_rows if r["class"] == "metal"]
 
 
-def test_3eqc_halogen_bond_is_not_a_clash(tmp_path):
+def test_3eqc_halogen_bond_is_not_a_clash(tmp_path: Path) -> None:
     # The Good I23...Val127 O halogen bond sits inside 0.89 of the vdW sum, so it must not also be a clash.
     body = SITE_BODY.replace("quiet=1)", 'classes="halogen+clash", quiet=1)').format(
         path=str(DATA / "3eqc_site.cif"), resn="3BM", extra=()
@@ -457,11 +510,11 @@ def test_3eqc_halogen_bond_is_not_a_clash(tmp_path):
     ]
 
 
-def test_3ptb_salt_bridge(ptb_rows):
+def test_3ptb_salt_bridge(ptb_rows: list[dict[str, Any]]) -> None:
     assert [r for r in ptb_rows if r["class"] == "salt_bridge" and r["grade"] in GOOD_OR_MEDIUM]
 
 
-def test_3ptb_amidinium_without_hydrogens(tmp_path):
+def test_3ptb_amidinium_without_hydrogens(tmp_path: Path) -> None:
     # PyMOL gives benzamidine C-N1 and C-N2 order 4. The per-atom count made N2 a rotatable donor and
     # acceptor, which drew an "either may donate" row to Ser190 and graded the Asp189 contact Poor.
     body = f"""
@@ -476,7 +529,7 @@ emit(interactions("lig", "site", quiet=1))
 """
     rows = probe(tmp_path, body)
 
-    def on_n2(row):
+    def on_n2(row: dict[str, Any]) -> bool:
         return any("BEN" in a and a.endswith("/N2") for a in row["atoms1"] + row["atoms2"])
 
     assert not [r for r in rows if on_n2(r) and "either may donate" in r["note"]]
@@ -505,7 +558,7 @@ cmd.select("site", "chain A")
 ROW_KEYS = ["atoms1", "atoms2", "class", "drawn", "grade", "measures", "note", "object", "via"]
 
 
-def test_typed_command_and_rerun(tmp_path):
+def test_typed_command_and_rerun(tmp_path: Path) -> None:
     body = (
         _load("hbond_pair.pdb")
         + """
@@ -533,7 +586,7 @@ emit({"names": names, "rows": rows, "quiet": quiet_output, "loud": loud_output})
     assert out["loud"].lstrip().startswith("class")
 
 
-def test_heavy_flag_typed(tmp_path):
+def test_heavy_flag_typed(tmp_path: Path) -> None:
     body = (
         _load("hbond_pair.pdb")
         + """
@@ -551,7 +604,7 @@ emit({"h": hydrogen, "n": heavy})
     assert out["n"].count("N") == 2
 
 
-def test_labels_hidden_and_centroids_hidden(tmp_path):
+def test_labels_hidden_and_centroids_hidden(tmp_path: Path) -> None:
     body = (
         _load("stack.pdb")
         + """
@@ -577,7 +630,7 @@ emit({
     assert not out["labels_shown"]
 
 
-def test_external_zinc_and_ungraded_magnesium(tmp_path):
+def test_external_zinc_and_ungraded_magnesium(tmp_path: Path) -> None:
     body = (
         _load("zinc_site.pdb")
         + """
@@ -597,7 +650,7 @@ emit(interactions("lig", "site", quiet=1))
         assert row["object"] is None
 
 
-def test_current_state_used(tmp_path):
+def test_current_state_used(tmp_path: Path) -> None:
     body = f"""
 cmd.load({str(DATA / "interactions" / "hbond_pair.pdb")!r}, "m")
 cmd.create("pair", "m", 1, 1)
@@ -618,7 +671,7 @@ emit(counts)
     assert counts["2"] == 0
 
 
-def test_unknown_class_error_reported(tmp_path):
+def test_unknown_class_error_reported(tmp_path: Path) -> None:
     body = (
         _load("hbond_pair.pdb")
         + """
@@ -634,7 +687,7 @@ emit({"output": buffer.getvalue(), "names": cmd.get_names("all")})
     assert "interactions" not in out["names"]
 
 
-def test_hydrogens_typed_and_error(tmp_path):
+def test_hydrogens_typed_and_error(tmp_path: Path) -> None:
     body = (
         _load("hbond_pair.pdb")
         + """
@@ -662,7 +715,7 @@ emit({"good": good, "output": buffer.getvalue(), "names": cmd.get_names("all")})
     assert not [n for n in out["names"] if n.startswith("interactions")]
 
 
-def test_atom_limited_selection_same_row(tmp_path):
+def test_atom_limited_selection_same_row(tmp_path: Path) -> None:
     body = (
         _load("hbond_pair.pdb")
         + """
@@ -688,7 +741,7 @@ emit(result)
 # --- the opt-in classes (water bridge, clash, CH-pi, n->pi*) ------------------------------------
 
 
-def test_water_bridge_class_and_object(tmp_path):
+def test_water_bridge_class_and_object(tmp_path: Path) -> None:
     body = (
         _load("water_bridge.pdb")
         + """
@@ -708,7 +761,7 @@ emit({"rows": rows, "with": with_objects, "without": cmd.get_names("objects")})
     assert "interactions_water_bridge" not in out["without"]
 
 
-def test_clash_objects_and_colors(tmp_path):
+def test_clash_objects_and_colors(tmp_path: Path) -> None:
     body = (
         _load("clash.pdb")
         + """
@@ -740,7 +793,7 @@ emit({
     assert out["colors"]["interactions_clash_ugly"][1] == pytest.approx((1.0, 0.0, 0.0), abs=0.01)
 
 
-def test_ch_pi_without_hydrogens(tmp_path):
+def test_ch_pi_without_hydrogens(tmp_path: Path) -> None:
     body = (
         _load("ch_pi.pdb")
         + """
@@ -758,7 +811,7 @@ emit({"rows": rows, "before": before, "after": cmd.count_atoms("m"), "hydrogens"
     assert out["hydrogens"] == 0
 
 
-def test_all_classes_registered(tmp_path):
+def test_all_classes_registered(tmp_path: Path) -> None:
     body = (
         _load("hbond_pair.pdb")
         + """
@@ -774,7 +827,7 @@ emit({"names": names, "order": list(module["CLASS_ORDER"]), "rows": len(rows)})
     assert out["rows"] >= 1
 
 
-def test_n_pi_star_backbone_c_override(tmp_path):
+def test_n_pi_star_backbone_c_override(tmp_path: Path) -> None:
     body = (
         _load("n_pi_star.pdb")
         + """
