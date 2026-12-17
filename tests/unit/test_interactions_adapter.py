@@ -2838,6 +2838,55 @@ def test_replace_fallback_refuses_a_file_swapped_in_after_classification(monkeyp
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes on this platform")
+def test_in_place_refuses_a_readerless_fifo_swapped_in_after_classification(tmp_path):
+    m = load_script()
+    target = tmp_path / "out.txt"
+    target.write_text("old", encoding="utf-8")
+    info = target.stat()
+    target.unlink()
+    os.mkfifo(target)  # nothing reads it, so a blocking open would never return
+    outcome = []
+
+    def attempt():
+        try:
+            m._write_in_place("table", target, info)
+        except OSError as error:
+            outcome.append(error)
+
+    worker = threading.Thread(target=attempt, daemon=True)
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive(), "the open blocked on a pipe with no reader"
+    assert len(outcome) == 1
+    assert outcome[0].errno == errno.ENXIO
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NONBLOCK"), reason="no O_NONBLOCK on this platform")
+def test_in_place_restores_blocking_mode_after_a_non_fifo_open(monkeypatch, tmp_path):
+    m = load_script()
+    target = tmp_path / "out.txt"
+    target.write_text("old", encoding="utf-8")
+    seen = {}
+    real_open = os.open
+    real_set_blocking = os.set_blocking
+
+    def spy_open(path, flags, *args):
+        seen["open_flags"] = flags
+        return real_open(path, flags, *args)
+
+    def spy_set_blocking(fd, blocking):
+        seen["blocking"] = blocking
+        real_set_blocking(fd, blocking)
+
+    monkeypatch.setattr(m.os, "open", spy_open)
+    monkeypatch.setattr(m.os, "set_blocking", spy_set_blocking)
+    m._write_in_place("table", target, target.stat())
+    assert seen["open_flags"] & os.O_NONBLOCK
+    assert seen["blocking"] is True
+    assert target.read_text(encoding="utf-8") == "table"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes on this platform")
 def test_in_place_never_truncates_a_fifo(monkeypatch, tmp_path):
     m = load_script()
     pipe = tmp_path / "pipe"

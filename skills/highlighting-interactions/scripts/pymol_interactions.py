@@ -3661,8 +3661,10 @@ def _write_in_place(table: str, target: Path, expected: os.stat_result) -> None:
     The file opened must be the one ``expected`` describes: the path is opened without following a
     symlink where the platform allows and without creating it, and the open descriptor's device and
     inode are compared with ``expected``, so an entry swapped in since the classification is never
-    written. Only a regular file is truncated; a pipe or device is written as it is. A failure
-    partway through can leave the file truncated, the cost of not replacing it.
+    written; a destination not classified as a pipe is opened without blocking, so a pipe swapped
+    in with no reader is refused rather than waited on. Only a regular file is truncated; a pipe
+    or device is written as it is. A failure partway through can leave the file truncated, the cost
+    of not replacing it.
 
     :param expected: The ``os.stat`` the destination was classified from.
     :raises OSError: When opening or writing fails, or when the destination is no longer the file
@@ -3671,11 +3673,18 @@ def _write_in_place(table: str, target: Path, expected: os.stat_result) -> None:
     # O_NOFOLLOW is absent on Windows, where the identity check below refuses a swapped-in link.
     # O_BINARY is explained in _create_exclusive.
     flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(target, flags)
+    # A destination classified as anything but a pipe is opened without blocking: if it has been
+    # swapped for a pipe with no reader, a blocking open would hang before the identity check could
+    # refuse it. A pipe the user named is opened blocking, as the user meant to write to it.
+    nonblocking = 0 if stat.S_ISFIFO(expected.st_mode) else getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(target, flags | nonblocking)
     try:
         opened = os.fstat(fd)
         if (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino):
             raise OSError("destination changed before writing")  # noqa: TRY301 - inside the guard that closes fd
+        if nonblocking:
+            # The flag only guarded the open; a device write keeps its normal blocking semantics.
+            os.set_blocking(fd, True)
         # O_TRUNC is left out of the flags so that a pipe or device is never truncated.
         if stat.S_ISREG(opened.st_mode):
             os.ftruncate(fd, 0)
