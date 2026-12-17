@@ -4,6 +4,7 @@ Items in `skills/highlighting-interactions/scripts/pymol_interactions.py`:
 - `out` is normalised (`out.strip()` in `interactions`) after `draw` has published, so a non-string `out` from a Python caller raises `AttributeError` after the output exists; validate it before drawing.
 - `out='/'` raises an uncaught `ValueError` from `with_name` in `_replace_file` instead of `could not write`.
 - `_replace_file` changes semantics for special destinations: `/dev/null` now fails, a FIFO is replaced, and a read-only file in a writable directory is replaced; an unwritable directory, hard links and ownership are also untested.
+- A new `out` file is always created 0600 whatever the umask; creating the staging file with mode 0o666 when the destination does not exist would give the umask's mode without reading the process-wide umask.
 - `atom_setting` raises a bare `IndexError` when no atom matches `obj` and `index`; guard it with a message if a stale registry index can reach it.
 - The override registry survives `cmd.reinitialize()` and `delete all` (`pymol.session` is kept). Entries are matched by atom identity (object, segi, chain, resi, name, alt), so a stale entry reaches only an atom with the same identity in a same-named object loaded afterwards (the same file loaded again, say): `interactions_clear` gives it the recorded prior, and a re-run takes it as already set and skips `cmd.set`.
 - An atom whose identity another atom of its object shares (the same chain, resi and name with no segi or alt to tell them apart) is set by a run, but the restore cannot tell which atom is meant, so it skips the atom and drops its entry, and the override stays.
@@ -17,6 +18,13 @@ Source: [docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md](docs/
 # 2026-12-16: Interaction classifier hydrogen count of a cationic five-ring N
 
 The five-ring chalcogen override in `_ring_h_overrides` gives a ring-only N a hydrogen count of 0 even when the ring is positively charged, so an N-protonated thiazolium N is not counted as an H-bond donor. The rule predates the backlog work.
+
+Source: [docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md](docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md)
+
+# 2026-12-16: Interaction classifier hydrogen placement gaps
+
+- A nitro O in a residue without bond orders gets an implicit H: the N's bond-order sum is 3, so the saturated-N rule (sum 4 or more) does not fire, and the O reads as a phantom donor.
+- A terminal alkyne C-H gets no virtual H (`virtual_hydrogens` has no sp pattern), so it gives no `ch_pi` row.
 
 Source: [docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md](docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md)
 
