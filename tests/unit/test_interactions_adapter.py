@@ -1866,12 +1866,9 @@ def test_out_replaces_an_existing_file_and_keeps_its_mode(monkeypatch, capsys, t
 
 @pytest.fixture
 def umask():
-    """Set the process umask to 0o022 for one test, and restore the old one afterwards.
-
-    :returns: A function that sets another umask for the rest of the test.
-    """
+    """Set the process umask to 0o022 for one test, and restore the old one afterwards."""
     original = os.umask(0o022)
-    yield os.umask
+    yield
     os.umask(original)
 
 
@@ -1882,10 +1879,29 @@ def test_spill_file_is_private(monkeypatch, capsys, temp_dir, umask):
     capsys.readouterr()
 
 
-def test_new_out_file_gets_the_ordinary_new_file_mode(monkeypatch, capsys, temp_dir, umask):
-    umask(0o027)
+def test_new_out_file_is_private(monkeypatch, capsys, temp_dir, umask):
     _spill_run(monkeypatch, _table_rows(load_script(), 1), out="table.txt")
-    assert stat.S_IMODE((Path.cwd() / "table.txt").stat().st_mode) == 0o640
+    assert stat.S_IMODE((Path.cwd() / "table.txt").stat().st_mode) == 0o600
+    capsys.readouterr()
+
+
+def test_out_write_never_touches_the_umask(monkeypatch, capsys, temp_dir):
+    # The umask is process-wide, and PyMOL runs other threads whose new files it would affect.
+    existing = Path.cwd() / "old.txt"
+    existing.write_text("old", encoding="utf-8")
+    m = load_script()
+    calls = []
+
+    def recording_umask(*args):
+        calls.append(args)
+        raise AssertionError("os.umask called")
+
+    monkeypatch.setattr(m.os, "umask", recording_umask)
+    rows = _table_rows(m, 1)
+    for name in ["new.txt", "old.txt"]:
+        m, _stub, s, result = _spill_run(monkeypatch, rows, out=name)
+        assert (Path.cwd() / name).read_text(encoding="utf-8") == _table(m, rows, result, s)
+    assert calls == []
     capsys.readouterr()
 
 
@@ -1906,7 +1922,7 @@ def test_out_staging_file_is_private_while_written(monkeypatch, capsys, temp_dir
     monkeypatch.setattr(m.os, "fsync", recording_fsync)
     _spill_run(monkeypatch, _table_rows(m, 1), out="table.txt")
     assert modes == [0o600]
-    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    assert stat.S_IMODE(path.stat().st_mode) == (0o644 if existing else 0o600)
     capsys.readouterr()
 
 

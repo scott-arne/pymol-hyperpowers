@@ -3394,20 +3394,13 @@ def _create_private(path: Path) -> TextIO:
         raise
 
 
-def _new_file_mode() -> int:
-    """Return the mode an ordinary new file gets under the current umask."""
-    # The umask can only be read by setting it, so the old value goes straight back.
-    mask = os.umask(0)
-    os.umask(mask)
-    return 0o666 & ~mask
-
-
 def _replace_file(table: str, path: Path) -> None:
     """Replace the file at ``path`` with ``table`` in one step, so that a failed write leaves it intact.
 
-    The table goes to a private new file beside the destination, is synced, gets its final mode,
-    and is then renamed over it. A symlink at ``path`` is followed, so the link survives and its
-    target receives the table.
+    The table goes to a private new file beside the destination, is synced, and is then renamed
+    over it. An existing destination's mode is kept; a new destination stays owner-only, as the
+    automatic file does. A symlink at ``path`` is followed, so the link survives and its target
+    receives the table.
 
     :raises OSError: When any step fails, after the new file is removed.
     """
@@ -3421,12 +3414,15 @@ def _replace_file(table: str, path: Path) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         # The mode is widened only now that the table is complete. An existing destination keeps
-        # its mode, as writing it in place would have; a new one looks like any file the user makes.
+        # its mode, as writing it in place would have. A new one keeps 0600: matching the umask
+        # would mean reading it, and os.umask can only read it by setting it process-wide, which
+        # would briefly give files other PyMOL threads create a world-writable mode.
         try:
-            mode = stat.S_IMODE(target.stat().st_mode)
+            existing = target.stat()
         except FileNotFoundError:
-            mode = _new_file_mode()
-        temp.chmod(mode)
+            pass
+        else:
+            temp.chmod(stat.S_IMODE(existing.st_mode))
         temp.replace(target)
     except BaseException:
         temp.unlink(missing_ok=True)
