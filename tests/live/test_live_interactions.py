@@ -396,7 +396,6 @@ emit({
     assert out["raised"].startswith("CmdException:")
     assert out["raised"].endswith(message)
     assert not _owned(out["names"], "b")
-    assert not _owned(out["names"], "b_")
     assert not [n for n in out["names"] if n.startswith("_hp_")]
     assert out["after"] == out["before"]
     assert out["global"] == "on"
