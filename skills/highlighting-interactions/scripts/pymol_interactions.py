@@ -180,16 +180,21 @@ class Structure:
         self.ring_cache: dict[int, list[Ring]] = {}
         # Rings over every atom whatever its side, filled on first use.
         self.perception_ring_cache: list[Ring] | None = None
-        # Per residue: heavy atom count, any bond above order 1, any hydrogen. Filled on first use.
-        self.residue_stats: dict[ResidueKey, tuple[int, bool, bool]] = {}
+        # Per residue: heavy atom count, any bond above order 1, any hydrogen. ``None`` until
+        # first use, so a structure with no atoms is not mistaken for one never built.
+        self.residue_stats: dict[ResidueKey, tuple[int, bool, bool]] | None = None
         # Hydrogen count and tautomer flag of each N, O, S and C asked about, plus the ring
         # overrides they share.
         self.count_cache: dict[AtomKey, tuple[int, bool]] = {}
-        self.ring_n_overrides: dict[AtomKey, tuple[int, bool]] | None = None
+        self.ring_h_overrides: dict[AtomKey, tuple[int, bool]] | None = None
 
     def get(self, key: AtomKey) -> Atom:
         """Return the atom with ``key``."""
         return self._by_key[key]
+
+    def find(self, key: AtomKey) -> Atom | None:
+        """Return the atom with ``key``, or ``None`` when it is not in the structure."""
+        return self._by_key.get(key)
 
     def bonded(self, atom: Atom) -> list[Atom]:
         """Return the atoms bonded to ``atom`` that are present in the structure."""
@@ -230,6 +235,9 @@ def worst(grades: Iterable[str | None]) -> str | None:
     for grade in grades:
         if grade is None:
             return None
+        if grade not in _INTERACTION_GRADES:
+            msg = f"unknown interaction grade {grade!r}; expected one of {', '.join(_INTERACTION_GRADES)}"
+            raise ValueError(msg)
         ranks.append(_INTERACTION_GRADES.index(grade))
     if not ranks:
         return None
@@ -300,7 +308,8 @@ def _residue_key(a: Atom) -> ResidueKey:
 def _residue_info(s: Structure, a: Atom) -> tuple[int, bool, bool]:
     """Return the heavy atom count, any bond above order 1 and any hydrogen in the residue of ``a``."""
     stats = s.residue_stats
-    if not stats:
+    if stats is None:
+        stats = s.residue_stats = {}
         for x in s.atoms:
             key = _residue_key(x)
             heavy, orders, hydrogen = stats.get(key, (0, False, False))
@@ -419,7 +428,7 @@ def _ring_only(s: Structure, a: Atom, members: set[AtomKey]) -> bool:
     return len(heavy) == _RING_DEGREE and all(n.key in members for n in heavy)
 
 
-def _ring_n_overrides(s: Structure) -> dict[AtomKey, tuple[int, bool]]:
+def _ring_h_overrides(s: Structure) -> dict[AtomKey, tuple[int, bool]]:
     """Return ``(count, tautomer unknown)`` for each ring N or C that the ring rules decide.
 
     PyMOL's Kekule orders pick a histidine tautomer arbitrarily and aromatic flags give none,
@@ -427,8 +436,8 @@ def _ring_n_overrides(s: Structure) -> dict[AtomKey, tuple[int, bool]]:
     found without bond orders, single-bond counting would also give each ring C a spare H, so
     a ring C counts the one aromatic H that 3 minus its heavy neighbours leaves.
     """
-    if s.ring_n_overrides is not None:
-        return s.ring_n_overrides
+    if s.ring_h_overrides is not None:
+        return s.ring_h_overrides
     found: dict[AtomKey, tuple[int, bool]] = {}
     for ring in perception_rings(s):
         members = {m.key for m in ring.atoms}
@@ -458,7 +467,7 @@ def _ring_n_overrides(s: Structure) -> dict[AtomKey, tuple[int, bool]]:
         elif all(o == 1 for m in ring.atoms for k, o in m.neighbors if k in members):
             for n in ring_n:
                 found.setdefault(n.key, (1 if n.formal_charge == 1 else 0, False))
-    s.ring_n_overrides = found
+    s.ring_h_overrides = found
     return found
 
 
@@ -470,13 +479,13 @@ def _count_and_flag(s: Structure, a: Atom) -> tuple[int, bool]:
     elem = a.elem.upper()
     if elem == "C":
         placed = len(s.hydrogens(a)) if s.hydrogen_mode != "heavy" else 0
-        override = None if placed else _ring_n_overrides(s).get(a.key)
+        override = None if placed else _ring_h_overrides(s).get(a.key)
         result = (placed, False) if placed else override or (_implicit_count(s, a), False)
     elif elem in ("N", "O", "S"):
         if _uses_placed_hydrogens(s, a):
             result = (len(s.hydrogens(a)), False)
         else:
-            override = _ring_n_overrides(s).get(a.key) if elem == "N" else None
+            override = _ring_h_overrides(s).get(a.key) if elem == "N" else None
             result = override if override is not None else (_implicit_count(s, a), False)
     else:
         result = (0, False)
@@ -600,7 +609,7 @@ def is_sp2_acceptor(s: Structure, a: Atom) -> bool:
         # Hydrogens are often absent on carbon, so a carbon with three heavy neighbours is
         # not necessarily sp2; bond orders decide whenever the structure provides them.
         for key, o in centre.neighbors:
-            other = s._by_key.get(key)  # noqa: SLF001
+            other = s.find(key)
             if o == 2 and other is not None and other.key != a.key and _is_terminal(s, other):  # noqa: PLR2004
                 return True
         return not _residue_has_bond_orders(s, a) and len(s.bonded(centre)) == _SP2_NEIGHBOR_COUNT
@@ -993,6 +1002,14 @@ CRITERIA: dict[str, dict[str, Bands]] = {
     "clash": {"ratio": (("ugly", 0.0, 0.75), ("bad", 0.75, 0.89))},
 }
 
+# Scalar limits (angstrom) kept apart from CRITERIA, whose sections hold bands only.
+THRESHOLDS: dict[str, float] = {
+    # A metal-donor pair with no target is listed, but not graded, below this distance.
+    "metal_ungraded_max": 3.0,
+    # An n->pi* O...C below this is noted as in Bartlett's outlier range.
+    "n_pi_short": 2.6,
+}
+
 # Salt-bridge rule edges (angstrom): Good below MIN_GOOD and CEN_GOOD; Medium between
 # MIN_GOOD and MIN_MEDIUM; Poor from MIN_MEDIUM while the centroids are within CEN_POOR.
 _SALT_MIN_GOOD = 3.2
@@ -1081,8 +1098,9 @@ def _plane_normal(s: Structure, acceptor: Atom) -> Vec | None:
     return min(rings, key=lambda r: len(r.atoms)).normal if rings else None
 
 
-def _hax_badness(value: float) -> int:
-    grade = grade_value(CRITERIA["hbond"]["hax"], value)
+def _badness(bands: Bands, value: float) -> int:
+    """Return the rank of the grade of ``value`` (higher is worse); a value outside every band ranks worst."""
+    grade = grade_value(bands, value)
     return _INTERACTION_GRADES.index(grade) if grade else len(_INTERACTION_GRADES)
 
 
@@ -1277,18 +1295,14 @@ def _hbond_from_point(s: Structure, donor: Atom, h_coord: Vec, acc: Atom, *, cha
     measures = {"h_a": h_a, "d_a": d_a, "dha": dha}
     if hax:
         # The worst angle is the one that grades worst, so report that one.
-        measures["hax"] = max(hax, key=_hax_badness)
+        measures["hax"] = max(hax, key=lambda v: _badness(CRITERIA["hbond"]["hax"], v))
     if oop is not None:
         measures["oop"] = oop
     return grade, measures, _hbond_note(charge_assisted=charge_assisted, d_a=d_a, h_a=h_a)
 
 
 def _worst_heavy_angle(angles: Sequence[float], key: str) -> float:
-    def badness(value: float) -> int:
-        grade = grade_value(CRITERIA["hbond_heavy"][key], value)
-        return _INTERACTION_GRADES.index(grade) if grade else len(_INTERACTION_GRADES)
-
-    return max(angles, key=badness)
+    return max(angles, key=lambda v: _badness(CRITERIA["hbond_heavy"][key], v))
 
 
 def _hbond_from_heavy(s: Structure, donor: Atom, acc: Atom, *, charge_assisted: bool) -> Graded | None:
@@ -1455,12 +1469,6 @@ def detect_salt_bridge(s: Structure, grid: Grid) -> list[Interaction]:
     return rows
 
 
-def _badness(bands: Bands, value: float) -> int:
-    """Return the rank of the grade of ``value`` (higher is worse); a value outside every band ranks worst."""
-    grade = grade_value(bands, value)
-    return _INTERACTION_GRADES.index(grade) if grade else len(_INTERACTION_GRADES)
-
-
 def detect_halogen(s: Structure, grid: Grid) -> list[Interaction]:
     """Return one row per Cl, Br or I donor and N, O or S acceptor pair across sides 1 and 2.
 
@@ -1619,8 +1627,6 @@ METAL_TARGETS: dict[str, dict[str, float]] = {
     "NI": {"HIS_N": 2.10},
 }
 _ALKALI = frozenset({"NA", "K"})
-# A metal-donor pair with no target is listed, but not graded, below this distance.
-_METAL_UNGRADED_MAX = 3.0
 # The grid search must reach the largest distance that can still be graded.
 _METAL_SEARCH_RADIUS = max(max(targets.values()) for targets in METAL_TARGETS.values()) + max(
     high for bands in CRITERIA["metal"].values() for _g, _low, high in bands
@@ -1700,7 +1706,7 @@ def _metal_grade(metal: Atom, donor: Atom, dtype: str) -> tuple[str, dict[str, f
     d = dist(metal.coord, donor.coord)
     target = METAL_TARGETS[metal.elem.upper()].get(dtype)
     if target is None:
-        return ("ungraded", {"d": d}) if d < _METAL_UNGRADED_MAX else None
+        return ("ungraded", {"d": d}) if d < THRESHOLDS["metal_ungraded_max"] else None
     delta = d - target
     bands = CRITERIA["metal"]["delta_alkali" if metal.elem.upper() in _ALKALI else "delta"]
     grade = grade_value(bands, delta)
@@ -1769,7 +1775,6 @@ _AROMATIC_HBOND_RADIUS = _outer_edge(CRITERIA["aromatic_hbond"]["c_a"])
 _CH_PI_RADIUS = _outer_edge(CRITERIA["ch_pi"]["c_cen"])
 _CF_RADIUS = _outer_edge(CRITERIA["cf_carbonyl"]["f_c"])
 _N_PI_RADIUS = _outer_edge(CRITERIA["n_pi_star"]["o_c"])
-_N_PI_SHORT = 2.6
 _DOUBLE_BOND = 2
 
 
@@ -1922,6 +1927,25 @@ def detect_ch_pi(s: Structure, grid: Grid) -> list[Interaction]:
     return rows
 
 
+def _best_over_carbonyl_o(
+    s: Structure, probe: Atom, c: Atom, bands: dict[str, Bands], names: tuple[str, str]
+) -> tuple[str, dict[str, float]] | None:
+    """Grade ``probe`` against carbonyl carbon ``c`` through each of its carbonyl O; return the best.
+
+    ``names`` holds the CRITERIA keys of the probe...C distance and the probe...C=O angle, which
+    are also the measure names.
+    """
+    dist_name, angle_name = names
+    d = dist(probe.coord, c.coord)
+    options: list[tuple[str, dict[str, float]]] = []
+    for o in _carbonyl_oxygens(s, c):
+        theta = angle(probe.coord, c.coord, o.coord)
+        grade = worst([grade_value(bands[dist_name], d), grade_value(bands[angle_name], theta)])
+        if grade is not None:
+            options.append((grade, {dist_name: d, angle_name: theta}))
+    return _best(options)
+
+
 def detect_cf_carbonyl(s: Structure, grid: Grid) -> list[Interaction]:
     """Return one row per C-bound fluorine and carbonyl carbon pair across sides 1 and 2."""
     bands = CRITERIA["cf_carbonyl"]
@@ -1933,14 +1957,7 @@ def detect_cf_carbonyl(s: Structure, grid: Grid) -> list[Interaction]:
         for c in sorted(grid.near(f.coord, _CF_RADIUS), key=lambda a: a.key):
             if c.side != 3 - f.side or c.elem.upper() != "C":
                 continue
-            f_c = dist(f.coord, c.coord)
-            options: list[tuple[str, dict[str, float]]] = []
-            for o in _carbonyl_oxygens(s, c):
-                f_c_o = angle(f.coord, c.coord, o.coord)
-                grade = worst([grade_value(bands["f_c"], f_c), grade_value(bands["f_c_o"], f_c_o)])
-                if grade is not None:
-                    options.append((grade, {"f_c": f_c, "f_c_o": f_c_o}))
-            found = _best(options)
+            found = _best_over_carbonyl_o(s, f, c, bands, ("f_c", "f_c_o"))
             if found is not None:
                 grade, measures = found
                 rows.append(
@@ -1961,17 +1978,10 @@ def detect_n_pi_star(s: Structure, grid: Grid) -> list[Interaction]:
         for c in sorted(grid.near(o.coord, _N_PI_RADIUS), key=lambda a: a.key):
             if c.side != 3 - o.side or c.elem.upper() != "C":
                 continue
-            o_c = dist(o.coord, c.coord)
-            options: list[tuple[str, dict[str, float]]] = []
-            for partner in _carbonyl_oxygens(s, c):
-                o_c_o = angle(o.coord, c.coord, partner.coord)
-                grade = worst([grade_value(bands["o_c"], o_c), grade_value(bands["o_c_o"], o_c_o)])
-                if grade is not None:
-                    options.append((grade, {"o_c": o_c, "o_c_o": o_c_o}))
-            found = _best(options)
+            found = _best_over_carbonyl_o(s, o, c, bands, ("o_c", "o_c_o"))
             if found is not None:
                 grade, measures = found
-                note = "short (Bartlett outlier range)" if o_c < _N_PI_SHORT else ""
+                note = "short (Bartlett outlier range)" if measures["o_c"] < THRESHOLDS["n_pi_short"] else ""
                 rows.append(
                     _ordered_row(
                         "n_pi_star", grade, o.side, ((o.label(),), o.key), ((c.label(),), c.key), measures, note
@@ -2467,7 +2477,6 @@ CLASS_ORDER: tuple[str, ...] = (
     "clash",
 )
 DEFAULT_CLASSES: tuple[str, ...] = CLASS_ORDER[:6]
-CH_CLASSES = frozenset({"aromatic_hbond", "ch_pi"})
 # Detectors that draw from the donor heavy atom when ``heavy`` is set.
 _HEAVY_CLASSES = frozenset({"hbond", "water_bridge"})
 

@@ -41,6 +41,19 @@ def test_worst_grade_and_missing_criterion():
     assert m.worst(["good", None]) is None
 
 
+def test_worst_names_an_unknown_grade():
+    m = load_script()
+    with pytest.raises(ValueError, match="'bad'"):
+        m.worst(["good", "bad"])
+
+
+def test_ring_h_overrides_renamed():
+    m = load_script()
+    s = m.Structure([])
+    assert s.ring_h_overrides is None
+    assert not hasattr(s, "ring_n_overrides")
+
+
 def test_vectors():
     m = load_script()
     assert m.angle((1, 0, 0), (0, 0, 0), (0, 1, 0)) == pytest.approx(90.0)

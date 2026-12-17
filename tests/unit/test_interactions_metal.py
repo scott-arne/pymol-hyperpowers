@@ -172,6 +172,17 @@ def test_metal_criteria_table():
     assert m.CRITERIA["metal"] == METAL_TABLE
 
 
+def test_thresholds_hold_moved_constants():
+    m = load_script()
+    assert m.THRESHOLDS == {"metal_ungraded_max": 3.0, "n_pi_short": 2.6}
+    # _METAL_SEARCH_RADIUS unpacks every value of a CRITERIA section as bands.
+    for section in m.CRITERIA.values():
+        for bands in section.values():
+            assert isinstance(bands, tuple)
+            for _grade, _low, _high in bands:
+                pass
+
+
 def test_metal_targets_table():
     m = load_script()
     assert m.METAL_TARGETS == METAL_TARGETS_TABLE

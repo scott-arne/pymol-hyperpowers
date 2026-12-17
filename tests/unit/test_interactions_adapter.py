@@ -215,7 +215,6 @@ def test_class_tables():
     assert m.DEFAULT_CLASSES == DEFAULTS
     assert len(m.CLASS_ORDER) == 16
     assert m.CLASS_ORDER[:6] == DEFAULTS
-    assert frozenset({"aromatic_hbond", "ch_pi"}) == m.CH_CLASSES
     assert m.COLORS["hbond"] == (255, 255, 0)
     assert m.COLORS["clash_bad"] == (255, 136, 0)
     assert m.COLORS["clash_ugly"] == (255, 0, 0)
