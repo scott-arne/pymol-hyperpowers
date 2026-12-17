@@ -1202,6 +1202,63 @@ def test_failed_restore_after_committed_restore(prior_p, prior_q, failing):
         assert entries[("m", 1)] == m.OverrideEntry(prior_p, {"a"})
 
 
+def _rerun_with_backbone_row(monkeypatch, stub):
+    """Run ``interactions`` on ``stub`` with one drawn H-bond from the backbone O of ASP 29 (atom 3).
+
+    The structure and detection are fixed so that the run reaches the real publish hook; the new
+    rows need atoms 3, 8 and 9 (O, C and CA).
+    """
+    m = load_script()
+    s = _backbone_structure()
+    rows = [_ix(m, "hbond", "good", 3, 6)]
+    monkeypatch.setattr(m, "read_structure", lambda *args: s)
+    monkeypatch.setitem(m.DETECTORS, "hbond", lambda s, grid, heavy=False: rows)
+    monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
+    stub.counts.update({"(lig)": 3, "(site)": 4})
+    return m.interactions("lig", "site", classes="hbond", quiet="1")
+
+
+def _assert_rerun_published(stub):
+    assert stub.objects == {
+        "m": "object:molecule",
+        "interactions": "object:group",
+        "interactions_hbond": "object:measurement",
+    }
+    assert stub.groups == {"interactions_hbond": "interactions"}
+
+
+@pytest.mark.usefixtures("inherited_settings")
+def test_failed_override_set_after_publish_keeps_new_output(monkeypatch):
+    m = load_script()
+    # Set call 1 is the staged object's dash_color, so call 3 is the helper set on the second atom.
+    stub = _session(objects=dict(PREVIOUS_RUN), groups=dict(PREVIOUS_GROUPS), fail={"set": 3})
+    # ``ran`` starts empty so that the last assertion shows this run recorded the name.
+    registry = _seed(m, (4, None, {"interactions"}))
+    with pytest.raises(m.CmdException, match="injected set"):
+        _rerun_with_backbone_row(monkeypatch, stub)
+    assert _helper_calls(stub) == [
+        ("unset", (HELPER, _sel(4))),
+        ("set", (HELPER, 0, _sel(3))),
+        ("set", (HELPER, 0, _sel(8))),
+    ]
+    _assert_rerun_published(stub)
+    assert registry["entries"] == {("m", 3): m.OverrideEntry(None, {"interactions"})}
+    assert registry["ran"] == {"interactions"}
+
+
+def test_failed_override_restore_after_publish_keeps_new_output(monkeypatch):
+    m = load_script()
+    # The previous run recorded atoms 4 and 10 (C and CA of ALA 30), which the new rows do not need.
+    stub = _session(objects=dict(PREVIOUS_RUN), groups=dict(PREVIOUS_GROUPS), fail={"unset": 2})
+    registry = _seed(m, (4, None, {"interactions"}), (10, None, {"interactions"}))
+    with pytest.raises(m.CmdException, match="injected unset"):
+        _rerun_with_backbone_row(monkeypatch, stub)
+    assert _helper_calls(stub) == [("unset", (HELPER, _sel(4))), ("unset", (HELPER, _sel(10)))]
+    _assert_rerun_published(stub)
+    assert registry["entries"] == {("m", 10): m.OverrideEntry(None, {"interactions"})}
+    assert registry["ran"] == {"interactions"}
+
+
 def _clear(monkeypatch, stub, **kwargs):
     m = load_script()
     monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
