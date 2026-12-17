@@ -450,6 +450,9 @@ Match the prelude the other live tests use for loading `1hsg` (read the module's
 Run (unsandboxed): `uv run pytest -m live -q tests/live/test_live_interactions.py`
 Expected: all pass.
 
+Then run: `uv run ruff format --check && uv run ruff check && uv run mypy`
+Expected: no issues.
+
 - [ ] **Step 5: Delete the backlog and commit**
 
 ```bash
