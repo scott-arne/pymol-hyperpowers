@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 # pytest puts tests/ on sys.path (pythonpath in pyproject.toml); mypy run on this file alone does not.
-from support.pymol_script import RESULT_MARK, result_json, run_pymol  # type: ignore[import-not-found]
+from support.pymol_script import RESULT_MARK, result_json, run_pymol
 
 pytestmark = pytest.mark.live
 

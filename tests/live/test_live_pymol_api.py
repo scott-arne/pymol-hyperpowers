@@ -39,6 +39,17 @@ emit({"before": before, "after": cmd.get_extent("d"), "objects": cmd.get_names("
     assert "p" not in out["objects"]
 
 
+def test_get_legal_name_rules(tmp_path):
+    out = probe(
+        tmp_path,
+        """
+emit({"single": cmd.get_legal_name("b"), "long": len(cmd.get_legal_name("a" * 256))})
+""",
+    )
+    assert out["single"] == "b_"
+    assert out["long"] == 255
+
+
 def test_atom_setting_tells_own_from_inherited(tmp_path):
     out = probe(
         tmp_path,

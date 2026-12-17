@@ -74,6 +74,7 @@ ignore = [
 [tool.mypy]
 strict = true
 python_version = "3.12"
+mypy_path = "src:tests"
 files = ["src", "skills/highlighting-interactions/scripts/pymol_interactions.py"]
 
 [[tool.mypy.overrides]]

@@ -1010,10 +1010,12 @@ def _assert_new_output_published(stub):
     assert stub.objects["interactions"] == "object:group"
 
 
-@pytest.mark.parametrize("method", ["distance", "pseudoatom", "set_color", "disable"])
-def test_stage_failure_keeps_old_output(method):
+@pytest.mark.parametrize(
+    ("method", "n"), [("distance", 1), ("distance", 2), ("pseudoatom", 1), ("set_color", 1), ("disable", 1)]
+)
+def test_stage_failure_keeps_old_output(method, n):
     m = load_script()
-    stub = _previous_run(fail={method: 1})
+    stub = _previous_run(fail={method: n})
     with pytest.raises(m.CmdException, match=f"injected {method}"):
         m.draw(stub, "interactions", _rerun_rows(), _structure())
     _assert_old_output_intact(stub)

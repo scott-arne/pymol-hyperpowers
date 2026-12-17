@@ -203,7 +203,8 @@ def test_halogen_band_edges(key, grade, low):
         m, s, grid, _atoms = _halogen_build(key, low if stand_in is None else stand_in)
         rows = m.detect_halogen(s, grid)
     else:
-        detect = load_script().detect_halogen
+        m = load_script()
+        detect = m.detect_halogen
         _built, rows = rows_at_edge(lambda v: _halogen_build(key, v), detect, key, low)
     assert [r.grade for r in rows] == [grade]
     if stand_in is None:
@@ -297,8 +298,8 @@ def _pi_rows(**kwargs):
 
 
 def test_pi_pi_criteria_table():
-    load_script()
-    assert load_script().CRITERIA["pi_pi"] == PI_PI_TABLE
+    m = load_script()
+    assert m.CRITERIA["pi_pi"] == PI_PI_TABLE
 
 
 @pytest.mark.parametrize(
@@ -437,7 +438,8 @@ def test_pi_pi_band_edges(key, grade, low):
         m, s, grid, _atoms = _pi_build(key, low if stand_in is None else stand_in)
         rows = m.detect_pi_pi(s, grid)
     else:
-        detect = load_script().detect_pi_pi
+        m = load_script()
+        detect = m.detect_pi_pi
         _built, rows = rows_at_edge(
             _pi_edge_build(key),
             detect,
@@ -529,7 +531,8 @@ def _cation_rows(**kwargs):
 
 
 def test_cation_pi_criteria_table():
-    assert load_script().CRITERIA["cation_pi"] == CATION_PI_TABLE
+    m = load_script()
+    assert m.CRITERIA["cation_pi"] == CATION_PI_TABLE
 
 
 @pytest.mark.parametrize(
@@ -619,7 +622,8 @@ def test_cation_pi_band_edges(key, grade, low):
         m, s, grid, _atoms = cation_pair(**{**_CATION_GOOD, key: low if stand_in is None else stand_in})
         rows = m.detect_cation_pi(s, grid)
     else:
-        detect = load_script().detect_cation_pi
+        m = load_script()
+        detect = m.detect_cation_pi
         _built, rows = rows_at_edge(lambda v: cation_pair(**{**_CATION_GOOD, key: v}), detect, key, low)
     assert [r.grade for r in rows] == [grade]
     if stand_in is None:
