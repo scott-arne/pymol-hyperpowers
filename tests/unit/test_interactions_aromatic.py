@@ -724,3 +724,64 @@ def test_halogen_rows_always_carry_all_four_measures(kwargs):
     assert rows
     for row in rows:
         assert {"d", "r_xb", "theta1", "theta2"} <= set(row.measures)
+
+
+# ---------------------------------------------------------------- alternate locations on group labels
+
+
+def _with_alt(atoms, letter):
+    for a in atoms:
+        a.alt = letter
+    return atoms
+
+
+def test_pi_pi_rows_for_two_ring_conformers():
+    m = load_script()
+    atoms = _with_alt(benzene(0, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), side=1), "A")
+    atoms += _with_alt(benzene(10, (0.0, 0.0, 20.0), (0.0, 0.0, 1.0), side=1), "B")
+    atoms += benzene(20, (1.6, 0.0, 3.8), (0.0, 0.0, 1.0), side=2, resi="2")
+    atoms += benzene(30, (1.6, 0.0, 23.8), (0.0, 0.0, 1.0), side=2, resi="3")
+    s = m.Structure(atoms)
+    rows = m.detect_pi_pi(s, m.Grid(s.side(1) + s.side(2)))
+    assert sorted(r.atoms1[0] for r in rows) == ["A/PHE 1/ring6 (alt A)", "A/PHE 1/ring6 (alt B)"]
+
+
+@pytest.mark.parametrize(
+    ("alts", "suffix"),
+    [
+        (["A"] * 6, " (alt A)"),
+        (["A", "A", "A", "", "", ""], " (alt A)"),
+        (["A", "A", "A", "B", "B", "B"], ""),
+        ([""] * 6, ""),
+    ],
+    ids=["all-A", "some-A-rest-blank", "mixed", "none"],
+)
+def test_ring_label_carries_shared_alternate_location(alts, suffix):
+    """The ``none`` case is a guard: a ring without altlocs was never suffixed."""
+    m = load_script()
+    atoms = benzene(0, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), side=1)
+    for a, letter in zip(atoms, alts, strict=True):
+        a.alt = letter
+    (ring,) = m.aromatic_rings(m.Structure(atoms), 1)
+    assert ring.label() == f"A/PHE 1/ring6{suffix}"
+
+
+@pytest.mark.parametrize(
+    ("alts", "suffix"),
+    [(["B", "B", "B"], " (alt B)"), (["B", "", "B"], " (alt B)"), (["A", "B", "B"], ""), (["", "", ""], "")],
+    ids=["all-B", "some-B-rest-blank", "mixed", "none"],
+)
+def test_charged_group_label_carries_shared_alternate_location(alts, suffix):
+    """The ``none`` case is a guard: a group without altlocs was never suffixed."""
+    m = load_script()
+    atoms = [
+        atom(0, "C", (0, 0, 0), side=1, name="CG", resn="ASP", resi="29", chain="B"),
+        atom(1, "O", (1.2, 0.5, 0), side=1, charge=-1, name="OD1", resn="ASP", resi="29", chain="B"),
+        atom(2, "O", (-1.2, 0.5, 0), side=1, name="OD2", resn="ASP", resi="29", chain="B"),
+    ]
+    bond(atoms, 0, 1)
+    bond(atoms, 0, 2, 2)
+    for a, letter in zip(atoms, alts, strict=True):
+        a.alt = letter
+    (group,) = m.charged_groups(m.Structure(atoms), 1)
+    assert group.label() == f"B/ASP 29/-{suffix}"

@@ -272,7 +272,8 @@ def test_bifurcated_donor_reports_both():
 
 
 def test_heavy_ends_at_donor():
-    m, s, grid, atoms = hbond_pair()
+    # A carbonyl acceptor: a hydroxyl one would also donate and join the merged row of the pair.
+    m, s, grid, atoms = hbond_pair(kind="carbonyl")
     donor, hydrogen, acceptor = atoms[-2], atoms[-1], atoms[0]
     (row,) = _placed(m.detect_hbond(s, grid))
     assert (row.end1, row.end2) == (hydrogen.key, acceptor.key)
@@ -283,7 +284,7 @@ def test_heavy_ends_at_donor():
 
 
 def test_ends_follow_side_order_when_donor_is_on_side_two():
-    m, s, grid, atoms = hbond_pair(donor_side=2)
+    m, s, grid, atoms = hbond_pair(donor_side=2, kind="carbonyl")
     donor, hydrogen, acceptor = atoms[-2], atoms[-1], atoms[0]
     (row,) = _placed(m.detect_hbond(s, grid, heavy=True))
     assert (row.end1, row.end2) == (acceptor.key, donor.key)
@@ -566,3 +567,45 @@ def test_detectors_registry():
     m = load_script()
     assert m.DETECTORS["hbond"] is m.detect_hbond
     assert m.DETECTORS["salt_bridge"] is m.detect_salt_bridge
+
+
+def _nh2_with_two_placed_h():
+    """Return a planar-ish NH2 whose two placed H both sit in range of one carbonyl O on side 2."""
+    atoms = [
+        atom(0, "O", (0.0, 0.0, 0.0), side=2, name="OX", resn="ACC", resi="2"),
+        atom(1, "C", (-0.7, 1.1, 0.0), side=2, name="CX", resn="ACC", resi="2"),
+        atom(2, "C", (-0.7, 2.6, 0.0), side=2, name="CY", resn="ACC", resi="2"),
+        atom(3, "N", (2.9, 0.0, 0.0), side=1, name="ND", resn="DON"),
+        atom(4, "C", (4.3, 0.0, 0.0), side=1, name="CD", resn="DON"),
+        atom(5, "H", (1.95, 0.31, 0.0), side=1, name="H1", resn="DON"),
+        atom(6, "H", (1.95, -0.31, 0.0), side=1, name="H2", resn="DON"),
+    ]
+    bond(atoms, 0, 1, 2)
+    bond(atoms, 1, 2)
+    bond(atoms, 3, 4)
+    bond(atoms, 3, 5)
+    bond(atoms, 3, 6)
+    return atoms
+
+
+def _nh2_rows(mode, *, heavy):
+    m = load_script()
+    s = m.Structure(_nh2_with_two_placed_h(), mode)
+    return m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)), heavy=heavy)
+
+
+def test_heavy_drawing_merges_two_placed_h_of_one_nh2():
+    (row,) = _nh2_rows("explicit", heavy=True)
+    assert "either may donate" not in row.note
+    assert row.end1 == ("m", 3)
+    # The tie in grade goes to the lower H key, H1.
+    assert row.atoms1[1].endswith("/H1")
+    assert len(_nh2_rows("explicit", heavy=False)) == 2
+
+
+def test_hbond_rows_record_their_donor():
+    m, s, grid, atoms = hbond_pair(kind="carbonyl")
+    donor = atoms[-2]
+    for heavy in (False, True):
+        rows = [r for r in m.detect_hbond(s, grid, heavy=heavy) if len(r.atoms1) == 2]
+        assert [r.donor for r in rows] == [donor.key]

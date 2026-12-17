@@ -599,6 +599,16 @@ def is_sp2_acceptor(s: Structure, a: Atom) -> bool:
     return False
 
 
+def _alt_suffix(atoms: Sequence[Atom]) -> str:
+    """Return `` (alt X)`` when every atom with an alternate location shares the letter X, else ``""``.
+
+    A group label names one conformer only when its atoms agree on which; a group mixing letters
+    (or with no letter at all) is not a single conformer, so it gets no suffix.
+    """
+    letters = {a.alt for a in atoms if a.alt}
+    return f" (alt {next(iter(letters))})" if len(letters) == 1 else ""
+
+
 @dataclass
 class Ring:
     """An aromatic ring with its centroid and unit plane normal."""
@@ -608,9 +618,9 @@ class Ring:
     normal: Vec
 
     def label(self) -> str:
-        """Return ``chain/resn resi/ringN``, for example ``B/PHE 82/ring6``."""
+        """Return ``chain/resn resi/ringN``, for example ``B/PHE 82/ring6``, with `` (alt A)`` for one conformer."""
         first = self.atoms[0]
-        return f"{first.chain}/{first.resn} {first.resi}/ring{len(self.atoms)}"
+        return f"{first.chain}/{first.resn} {first.resi}/ring{len(self.atoms)}{_alt_suffix(self.atoms)}"
 
 
 def _cached_rings(s: Structure, side: int) -> list[Ring]:
@@ -730,10 +740,10 @@ class ChargedGroup:
     heteroatoms: tuple[Atom, ...]
 
     def label(self) -> str:
-        """Return ``chain/resn resi/+`` or ``/-`` from the sign of the net charge."""
+        """Return ``chain/resn resi/+`` or ``/-`` by the net charge, with `` (alt A)`` for one conformer."""
         first = self.atoms[0]
         sign = "+" if self.charge > 0 else "-"
-        return f"{first.chain}/{first.resn} {first.resi}/{sign}"
+        return f"{first.chain}/{first.resn} {first.resi}/{sign}{_alt_suffix(self.atoms)}"
 
 
 _CENTRAL_ELEMENTS = frozenset({"C", "P", "S"})
@@ -805,7 +815,8 @@ class Interaction:
     ``atoms1`` and ``atoms2`` label the side-1 and side-2 participants (a donor side
     lists ``(donor, H)``). ``end1`` and ``end2`` are the side-1 and side-2 endpoints that
     are drawn. ``side3`` holds the keys of external participants (a water or metal), as
-    keys so that the adapter can draw to them.
+    keys so that the adapter can draw to them. ``donor`` is the donor heavy atom of an
+    ``hbond`` row, whichever end is drawn, and ``None`` for every other kind.
     """
 
     kind: str
@@ -817,6 +828,7 @@ class Interaction:
     end1: Endpoint
     end2: Endpoint
     side3: tuple[AtomKey, ...] = ()
+    donor: AtomKey | None = None
 
 
 _INF = math.inf
@@ -1300,17 +1312,23 @@ def _hbond_row(  # noqa: PLR0917  # one row from its already computed parts
     acceptor_labels: tuple[str, ...] = (acc.label(),)
     row_note = compose_note([*notes, note])
     if donor.side == 1:
-        return Interaction("hbond", grade, donor_labels, acceptor_labels, measures, row_note, donor_end, acc.key)
-    return Interaction("hbond", grade, acceptor_labels, donor_labels, measures, row_note, acc.key, donor_end)
+        return Interaction(
+            "hbond", grade, donor_labels, acceptor_labels, measures, row_note, donor_end, acc.key, donor=donor.key
+        )
+    return Interaction(
+        "hbond", grade, acceptor_labels, donor_labels, measures, row_note, acc.key, donor_end, donor=donor.key
+    )
 
 
-def _merge_directions(candidates: list[tuple[Interaction, AtomKey]]) -> Interaction:
-    """Keep the better direction of one heavy-atom-drawn pair; on a tie, the one whose donor has the lower key.
+def _merge_directions(candidates: list[tuple[Interaction, AtomKey, AtomKey]]) -> Interaction:
+    """Keep the best row of one heavy-atom-drawn pair; ``either may donate`` only when the donors differ.
 
-    The key is independent of which selection is side 1, so swapping the selections keeps the same donor.
+    Candidates are ``(row, donor key, hydrogen key)``, the hydrogen key being the donor's own for a row
+    not tied to a placed H. The best grade wins; on a tie the lower donor key, then the lower hydrogen key. Neither
+    depends on which selection is side 1, so swapping the selections keeps the same row.
     """
-    best, _donor_key = min(candidates, key=lambda c: (_INTERACTION_GRADES.index(c[0].grade), c[1]))
-    if len(candidates) > 1:
+    best, _donor_key, _h_key = min(candidates, key=lambda c: (_INTERACTION_GRADES.index(c[0].grade), c[1], c[2]))
+    if len({donor_key for _row, donor_key, _h in candidates}) > 1:
         best.note = compose_note([best.note, "either may donate"])
     return best
 
@@ -1330,7 +1348,7 @@ def detect_hbond(s: Structure, grid: Grid, heavy: bool = False) -> list[Interact
     rows: list[Interaction] = []
     # Virtual and rotatable donors are drawn from the heavy atom, so both directions of a pair
     # would be the same dash; they are merged into one row per pair.
-    heavy_drawn: dict[frozenset[AtomKey], list[tuple[Interaction, AtomKey]]] = {}
+    heavy_drawn: dict[frozenset[AtomKey], list[tuple[Interaction, AtomKey, AtomKey]]] = {}
     for donor in donors:
         kind = donor_kind(s, donor)
         radius = _HBOND_HEAVY_SEARCH_RADIUS if kind == "rotatable" else _HBOND_DONOR_SEARCH_RADIUS
@@ -1344,7 +1362,12 @@ def detect_hbond(s: Structure, grid: Grid, heavy: bool = False) -> list[Interact
                     graded = _hbond_from_point(s, donor, h.coord, acc, charge_assisted=assisted)
                     if graded is not None:
                         end = donor.key if draw_heavy else h.key
-                        rows.append(_hbond_row(donor, acc, (donor.label(), h.label()), end, graded, perception))
+                        row = _hbond_row(donor, acc, (donor.label(), h.label()), end, graded, perception)
+                        if draw_heavy:
+                            # Drawn from the heavy atom, two H of one donor would give the same dash.
+                            heavy_drawn.setdefault(frozenset((donor.key, acc.key)), []).append((row, donor.key, h.key))
+                        else:
+                            rows.append(row)
             elif kind == "virtual":
                 options = (
                     _hbond_from_point(s, donor, p, acc, charge_assisted=assisted) for p in virtual_hydrogens(s, donor)
@@ -1355,13 +1378,13 @@ def detect_hbond(s: Structure, grid: Grid, heavy: bool = False) -> list[Interact
                 )
                 if best is not None:
                     row = _hbond_row(donor, acc, (donor.label(),), donor.key, best, ["virtual H", *perception])
-                    heavy_drawn.setdefault(frozenset((donor.key, acc.key)), []).append((row, donor.key))
+                    heavy_drawn.setdefault(frozenset((donor.key, acc.key)), []).append((row, donor.key, donor.key))
             else:
                 graded = _hbond_from_heavy(s, donor, acc, charge_assisted=assisted)
                 if graded is not None:
                     notes = ["graded from heavy atoms", *perception]
                     row = _hbond_row(donor, acc, (donor.label(),), donor.key, graded, notes)
-                    heavy_drawn.setdefault(frozenset((donor.key, acc.key)), []).append((row, donor.key))
+                    heavy_drawn.setdefault(frozenset((donor.key, acc.key)), []).append((row, donor.key, donor.key))
     rows.extend(_merge_directions(found) for found in heavy_drawn.values())
     return rows
 
@@ -2279,20 +2302,14 @@ def _heavy_parent(s: Structure, a: Atom) -> Atom:
 def _hbond_donors(s: Structure, row: Interaction, a1: Atom, a2: Atom) -> list[Atom]:
     """Return the donor heavy atoms of an H-bond row; the acceptor side is never a donor of the row.
 
-    A placed-H row names the donor's H beside its heavy atom, so the side with two labels is the donor.
-    A virtual or heavy-atom row has one label per side: the donors are the ends graded that way, both
-    ends when the note says either may donate, and both when the row cannot tell (a conservative
-    fallback that excludes slightly more rather than letting a valid contact show as a clash).
+    The row records its donor. A row merged from two directions (``either may donate``) excludes both
+    ends, since either may have donated. A row built without a donor falls back to both ends, a
+    conservative choice that excludes slightly more rather than showing a valid contact as a clash.
     """
     p1, p2 = _heavy_parent(s, a1), _heavy_parent(s, a2)
-    if "either may donate" in row.note:
+    if row.donor is None or "either may donate" in row.note:
         return [p1, p2]
-    placed = [p for p, labels in ((p1, row.atoms1), (p2, row.atoms2)) if len(labels) > 1]
-    if placed:
-        return placed
-    kind = "virtual" if "virtual H" in row.note else "rotatable"
-    graded = [p for p in (p1, p2) if is_donor(s, p) and donor_kind(s, p) == kind]
-    return graded or [p1, p2]
+    return [p for p in (p1, p2) if p.key == row.donor]
 
 
 def _contact_pairs(s: Structure, grid: Grid) -> set[frozenset[AtomKey]]:
