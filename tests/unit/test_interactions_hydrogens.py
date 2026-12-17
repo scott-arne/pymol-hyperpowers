@@ -254,6 +254,24 @@ def test_oxazole_n_counts_zero(orders):
     assert _count(atoms, 2)[2] == 0
 
 
+@pytest.mark.parametrize(("charges", "count", "donor"), [({2: 1}, 1, True), ({}, 0, False)], ids=["cation", "neutral"])
+def test_thiazole_n_counts_one_when_cationic(charges, count, donor):
+    # S(0) C(1) N(2) C(3) C(4): an N-protonated thiazolium N carries the H; a neutral thiazole N has none.
+    atoms = _ring(["S", "C", "N", "C", "C"], [1, 2, 1, 2, 1], charges)
+    m = load_script()
+    s = m.Structure(atoms)
+    assert m.hydrogen_count(s, atoms[2]) == count
+    assert m.is_donor(s, atoms[2]) is donor
+
+
+def test_n_methylthiazolium_is_unchanged():
+    # The methyl gives the ring N a third heavy neighbour, so the ring rule leaves it at 0.
+    atoms = _ring(["S", "C", "N", "C", "C"], [1, 2, 1, 2, 1], {2: 1})
+    atoms.append(atom(10, "C", (-2.6, 0.0, 0.0), side=1, name="CM"))
+    bond(atoms, 2, 5, 1)
+    assert _count(atoms, 2)[2] == 0
+
+
 def test_n_methylimidazole_free_n_is_acceptor():
     m = load_script()
     # 1-methylimidazole: ring N1(0) C2(1) N3(2) C4(3) C5(4), methyl C on N1.
@@ -1065,6 +1083,28 @@ def test_nitro_counts_zero_on_both_oxygens(charges):
     assert [m.hydrogen_count(s, atoms[i]) for i in (2, 3)] == [0, 0]
 
 
+def test_nitro_without_bond_orders_counts_zero():
+    # C(0) N(1) O(2) O(3), every bond single: the N has three heavy neighbours, two of them terminal O.
+    atoms = _mol(["C", "N", "O", "O"], [(0, 1, 1), (1, 2, 1), (1, 3, 1)])
+    m = load_script()
+    s = m.Structure(atoms)
+    assert [m.hydrogen_count(s, atoms[i]) for i in (2, 3)] == [0, 0]
+    assert not any(m.is_donor(s, atoms[i]) for i in (2, 3))
+
+
+def test_nitrate_without_bond_orders_counts_zero():
+    atoms = _mol(["N", "O", "O", "O"], [(0, 1, 1), (0, 2, 1), (0, 3, 1)])
+    m = load_script()
+    s = m.Structure(atoms)
+    assert [m.hydrogen_count(s, atoms[i]) for i in (1, 2, 3)] == [0, 0, 0]
+
+
+def test_nitrite_ester_o_is_unchanged():
+    # C(0) O(1) N(2) O(3), every bond single: the N has two heavy neighbours, so the terminal O keeps its count.
+    atoms = _mol(["C", "O", "N", "O"], [(0, 1, 1), (1, 2, 1), (2, 3, 1)])
+    assert _count(atoms, 3)[2] == 1
+
+
 @pytest.mark.parametrize(
     "orders",
     [
@@ -1139,6 +1179,45 @@ def test_terminal_alkyne_carbon_without_bond_orders(length, count, methyl):
     s = m.Structure(atoms)
     assert m.hydrogen_count(s, atoms[0]) == count
     assert m._is_methyl(s, atoms[0]) is methyl
+
+
+def _propyne(order, c0_c1=1.20, c1_c2=1.46):
+    """Return C(0) C(1) C(2) on the (1, 2, 2) / 3 axis from the origin, C0-C1 at ``order`` and C1-C2 single."""
+    axis = (1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0)
+    atoms = _mol(["C", "C", "C"], [(0, 1, order), (1, 2, 1)])
+    for a, along in zip(atoms, (0.0, c0_c1, c0_c1 + c1_c2), strict=True):
+        a.coord = tuple(along * u for u in axis)
+    return atoms
+
+
+@pytest.mark.parametrize("order", [1, 3], ids=["no-orders", "triple"])
+def test_terminal_alkyne_gets_a_virtual_h(order):
+    atoms = _propyne(order)
+    m = load_script()
+    s = m.Structure(atoms)
+    (h,) = m.virtual_hydrogens(s, atoms[0])
+    assert m.dist(h, atoms[0].coord) == pytest.approx(1.06)
+    assert m.angle(atoms[1].coord, atoms[0].coord, h) == pytest.approx(180.0, abs=0.1)
+    assert m.donor_kind(s, atoms[0]) == "virtual"
+
+
+def test_nitrile_carbon_has_no_virtual_h():
+    atoms = _mol(["C", "N", "C"], [(0, 1, 3), (0, 2, 1)])
+    m = load_script()
+    s = m.Structure(atoms)
+    assert m.virtual_hydrogens(s, atoms[0]) == []
+
+
+@pytest.mark.parametrize("length", [1.53, 1.20])
+def test_order_one_ch2_is_not_sp(length):
+    # C(0) -C(1) =O(2): the residue has bond orders, so the order-1 bond decides, not its length.
+    atoms = _mol(["C", "C", "O"], [(0, 1, 1), (1, 2, 2)])
+    atoms[0].coord = (0.0, 0.0, 0.0)
+    atoms[1].coord = (length, 0.0, 0.0)
+    atoms[2].coord = (length + 0.6, 1.0, 0.0)
+    m = load_script()
+    s = m.Structure(atoms)
+    assert m._is_sp_terminal_carbon(s, atoms[0]) is False
 
 
 def test_heavy_drawn_hydroxyl_pair_still_says_either_may_donate():

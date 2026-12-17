@@ -405,6 +405,23 @@ def test_ch_pi_nitrile_is_not_methyl():
     assert [r.note for r in _pi_rows(kind="methyl", mode="heavy")] == ["graded from heavy atoms"]
 
 
+@pytest.mark.parametrize("order", [1, 3], ids=["no-orders", "triple"])
+def test_alkyne_ch_gives_a_ch_pi_row(order):
+    # A terminal alkyne C(6) 3.5 A above the benzene centroid, its C#C bond (1.20 A) along the ring normal.
+    m = load_script()
+    atoms = _benzene(0, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), side=2)
+    atoms.append(atom(6, "C", (0.0, 0.0, 3.5), side=1, name="C1", resn="LIG"))
+    atoms.append(atom(7, "C", (0.0, 0.0, 4.7), side=0, name="C2", resn="LIG"))
+    bond(atoms, 6, 7, order)
+    s = m.Structure(atoms)
+    (row,) = m.detect_ch_pi(s, m.Grid(s.side(1) + s.side(2)))
+    assert row.note == "virtual H"
+    assert row.end1 == atoms[6].key
+    assert row.measures["c_cen"] == pytest.approx(3.5)
+    assert row.measures["ch_cen"] == pytest.approx(180.0)
+    assert row.measures["proj"] == pytest.approx(0.0, abs=1e-9)
+
+
 def test_ch_pi_methyl_placed_h_ignored_under_auto():
     # The placed H points away from the ring: its own geometry would give no row.
     (row,) = _pi_rows(kind="methyl", away_h=True, mode="auto")

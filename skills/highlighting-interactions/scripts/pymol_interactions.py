@@ -292,6 +292,8 @@ _RING_DEGREE = 2
 _MIN_GROUP_TERMINALS = 2
 # Bond-order sum at which an N is quaternary or oxidised, so its terminal O carries no H.
 _SATURATED_N_BOND_SUM = 4
+# Covalent heavy neighbours of a nitro or nitrate N, which reads as saturated without bond orders.
+_NITRO_N_HEAVY = 3
 
 
 def is_polar_h(s: Structure, a: Atom) -> bool:
@@ -343,15 +345,26 @@ def _bond_order_sum(s: Structure, a: Atom) -> float:
 
 
 def _on_saturated_n(s: Structure, a: Atom) -> bool:
-    """Return whether ``a`` is a terminal O whose only covalent heavy neighbour is an N with bond-order sum 4 or more.
+    """Return whether ``a`` is a terminal O whose only covalent heavy neighbour is a saturated N.
 
-    That covers nitro, nitrate, N-oxides, nitrones and amine oxides whatever formal charges the
-    file carries. A hydroxylamine N (sum 3) is not saturated, so its O keeps the O-H.
+    The N is saturated when its bond-order sum is 4 or more, which covers nitro, nitrate,
+    N-oxides, nitrones and amine oxides whatever formal charges the file carries. It is also
+    saturated when it has exactly three covalent heavy neighbours and at least two are terminal
+    O: a nitro or nitrate group in a residue without bond orders, whose sum reads as 3. A
+    hydroxylamine N (sum 3, one terminal O) is not saturated, so its O keeps the O-H; neither
+    is a nitrite or nitroso N, which has two heavy neighbours.
     """
     if a.elem.upper() != "O":
         return False
     heavy = _covalent_heavy(s, a)
-    return len(heavy) == 1 and heavy[0].elem.upper() == "N" and _bond_order_sum(s, heavy[0]) >= _SATURATED_N_BOND_SUM
+    if len(heavy) != 1 or heavy[0].elem.upper() != "N":
+        return False
+    n = heavy[0]
+    if _bond_order_sum(s, n) >= _SATURATED_N_BOND_SUM:
+        return True
+    around = _covalent_heavy(s, n)
+    terminal_o = [x for x in around if x.elem.upper() == "O" and len(_covalent_heavy(s, x)) == 1]
+    return len(around) == _NITRO_N_HEAVY and len(terminal_o) >= _MIN_GROUP_TERMINALS
 
 
 def _resonance_group_count(s: Structure, a: Atom) -> int | None:
@@ -392,18 +405,24 @@ def _resonance_group_count(s: Structure, a: Atom) -> int | None:
 
 
 _SP_BOND_MAX = 1.25
+_TRIPLE_BOND = 3
 
 
 def _is_sp_terminal_carbon(s: Structure, a: Atom) -> bool:
-    """Return whether ``a`` is a terminal alkyne carbon of a residue without bond orders.
+    """Return whether ``a`` is a terminal alkyne carbon: one covalent heavy neighbour, a C, by a triple bond.
 
-    Without orders every bond reads as single, so the length decides: a C#C bond is about 1.20 A
-    and a C-C single bond about 1.53 A, so the cutoff cannot catch a real methyl.
+    In a residue with bond orders the bond must have order 3. Without orders every bond reads as
+    single, so the length decides: a C#C bond is about 1.20 A and a C-C single bond about
+    1.53 A, so the cutoff cannot catch a real methyl.
     """
-    if a.elem.upper() != "C" or _residue_has_bond_orders(s, a):
+    if a.elem.upper() != "C":
         return False
     heavy = _covalent_heavy(s, a)
-    return len(heavy) == 1 and heavy[0].elem.upper() == "C" and dist(a.coord, heavy[0].coord) <= _SP_BOND_MAX
+    if len(heavy) != 1 or heavy[0].elem.upper() != "C":
+        return False
+    if _residue_has_bond_orders(s, a):
+        return any(k == heavy[0].key and o == _TRIPLE_BOND for k, o in a.neighbors)
+    return dist(a.coord, heavy[0].coord) <= _SP_BOND_MAX
 
 
 def _implicit_count(s: Structure, a: Atom) -> int:
@@ -455,7 +474,8 @@ def _ring_h_overrides(s: Structure) -> dict[AtomKey, tuple[int, bool]]:
             if substituted:
                 result = (1 if positive else 0, False)
             elif chalcogen:
-                result = (0, False)
+                # An N-protonated thiazolium or oxazolium N carries the ring's charge and its H.
+                result = (1 if positive else 0, False)
             elif len(ring_n) == 1:
                 result = (1, False)
             else:
@@ -1022,6 +1042,7 @@ _HBOND_HEAVY_SEARCH_RADIUS = max(high for _g, _low, high in CRITERIA["hbond_heav
 _HBOND_DONOR_SEARCH_RADIUS = _HBOND_SEARCH_RADIUS + 1.2
 _NH_LENGTH = 1.01
 _CH_LENGTH = 1.08
+_SP_CH_LENGTH = 1.06
 _TRIGONAL = 120.0
 _TETRAHEDRAL_HALF = 54.75
 _STEINER_SHORT = 2.5
@@ -1184,14 +1205,19 @@ def virtual_hydrogens(s: Structure, a: Atom) -> list[Vec]:
 
     A planar N with two heavy neighbours and one H, or one heavy neighbour and two H, has fixed
     positions (N-H 1.01 A). So has a carbon whose count and neighbours fix them (C-H 1.08 A):
-    sp2 with one or two heavy neighbours, sp3 with two or three. A methyl carbon, every O and S,
-    and any pattern whose count differs from the hydrogen count gives ``[]``.
+    sp2 with one or two heavy neighbours, sp3 with two or three. A terminal alkyne carbon with
+    one H has its H on the line from its neighbour through it (C-H 1.06 A). A methyl carbon,
+    every O and S, and any pattern whose count differs from the hydrogen count gives ``[]``.
     """
     elem = a.elem.upper()
     if elem not in ("N", "C") or (elem == "N" and not is_planar_n(s, a)):
         return []
     heavy = len(_covalent_heavy(s, a))
     count = hydrogen_count(s, a)
+    if elem == "C" and count == 1 and _is_sp_terminal_carbon(s, a):
+        (neighbour,) = _covalent_heavy(s, a)
+        along = _unit(sub(a.coord, neighbour.coord))
+        return [] if along is None else [add(a.coord, scale(along, _SP_CH_LENGTH))]
     length = _NH_LENGTH if elem == "N" else _CH_LENGTH
     planar = elem == "N" or _is_sp2_atom(s, a)
     if planar and heavy == _RING_DEGREE and count == 1:

@@ -486,6 +486,23 @@ def test_n_oxide_oxygen_types_anionic_with_note():
     assert m.donor_type(s, atoms[0]) == ANIONIC_NOTE
 
 
+@pytest.mark.parametrize("order", [1, 2], ids=["no-orders", "n-double-o"])
+def test_nitro_without_bond_orders_types_anionic_with_note(order):
+    # O(0) N(1) O(2) C(3) by a Zn: all single bonds type the same as the bond-order nitro (N=O to the other O).
+    atoms = [
+        atom(1, "O", (0.0, 0.0, 0.0), side=2, name="O1", resn="LIG"),
+        atom(2, "N", (1.2, 0.0, 0.0), side=2, name="N1", resn="LIG"),
+        atom(3, "O", (1.8, 1.05, 0.0), side=2, name="O2", resn="LIG"),
+        atom(4, "C", (1.95, -1.25, 0.0), side=2, name="C1", resn="LIG"),
+        atom(5, "ZN", (-2.0, 0.0, 0.0), side=1, name="ZN", resn="ZN"),
+    ]
+    bond(atoms, 0, 1)
+    bond(atoms, 1, 2, order)
+    bond(atoms, 1, 3)
+    m, s = _bare(atoms)
+    assert m.donor_type(s, atoms[0]) == ANIONIC_NOTE
+
+
 def test_hydroxide_outside_water_types_anionic_with_note():
     m = load_script()
     lone = atom(1, "O", (0.0, 0.0, 0.0), side=2, name="O", resn="OH", charge=-1)
