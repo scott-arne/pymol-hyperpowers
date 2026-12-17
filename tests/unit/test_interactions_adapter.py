@@ -16,6 +16,19 @@ from support.interactions import atom, bond, load_script
 DEFAULTS = ("hbond", "salt_bridge", "halogen", "pi_pi", "cation_pi", "metal")
 
 
+class AtomProperties(SimpleNamespace):
+    """An atom's properties, ``p`` in PyMOL's expressions: one never set reads ``None``, as in PyMOL."""
+
+    def __getattr__(self, name):
+        # Only reached for a property never set. Dunder lookups (copy, pickle) still fail.
+        if name.startswith("__"):
+            raise AttributeError(name)
+
+
+# The selection of every atom that carries a claim of the interactions command.
+CLAIMED = "p.hp_ix_mark = 1"
+
+
 class StubCmd:
     """Records every call, and answers the few queries the adapter makes from tables.
 
@@ -23,7 +36,8 @@ class StubCmd:
     as PyMOL would, and ``set_color`` updates ``colors``, which maps a defined colour name to its
     RGB. ``atoms`` lists the atoms of the molecules, each a dict of the ``iterate`` names
     ``model``, ``index``, ``segi``, ``chain``, ``resi``, ``name`` and ``alt``, which ``iterate``
-    over a whole object reads. ``fail`` maps a method to n: its n-th call raises before it acts.
+    over a whole object reads, and ``p``, the atom's properties, which ``alter`` writes and
+    ``iterate`` reads. ``fail`` maps a method to n: its n-th call raises before it acts.
     ``fail_after`` does the same after the call has acted, as a ``group`` that groups and then
     raises.
     """
@@ -44,6 +58,8 @@ class StubCmd:
     ):
         self.objects = objects or {}
         self.atoms = atoms or []
+        for a in self.atoms:
+            a.setdefault("p", AtomProperties())
         self.groups = groups or {}
         self.colors = colors or {}
         self.counts = counts or {}
@@ -181,14 +197,39 @@ class StubCmd:
     def iterate(self, *args, **kwargs):
         selection, expression = args[:2]
 
+        def selected(a):
+            # Only a whole object, "(name)", and the claim marker select atoms here: the forms the
+            # script iterates over outside atom_setting, whose scratch copy the stub never holds.
+            if selection == CLAIMED:
+                return a["p"].hp_ix_mark == 1
+            return selection == f"({a['model']})"
+
         def act():
-            # Only a whole object, "(name)", selects atoms here: the one form the script iterates
-            # over outside atom_setting, whose scratch copy the stub never holds.
             for a in self.atoms:
-                if selection == f"({a['model']})":
+                if selected(a):
                     eval(expression, kwargs.get("space", {}), dict(a))  # noqa: S307 - plays PyMOL's iterate
 
         self._record("iterate", args, kwargs, act)
+
+    def alter(self, *args, **kwargs):
+        selection, expression = args[:2]
+
+        def act():
+            # Only one atom, "(obj and index n)", is altered here: the one form the script alters.
+            for a in self.atoms:
+                if selection == f"({a['model']} and index {a['index']})":
+                    # A copy, so that the recorded call does not show the __builtins__ exec adds.
+                    exec(expression, dict(kwargs.get("space") or {}), {"p": a["p"]})  # noqa: S102 - plays PyMOL's alter
+
+        self._record("alter", args, kwargs, act)
+
+    def remove_atom(self, model, index):
+        """Delete one atom, as ``remove`` would."""
+        self.atoms = [a for a in self.atoms if (a["model"], a["index"]) != (model, index)]
+
+    def add_atom(self, **fields):
+        """Add an atom with no properties, as ``h_add`` creates one."""
+        self.atoms.append({**fields, "p": AtomProperties()})
 
     def get_model(self, sel, state):
         self.queries.append(sel)
@@ -200,6 +241,7 @@ class StubCmd:
     # method in the script fails here as it would in PyMOL instead of being recorded as a call.
     CMD_METHODS = frozenset(
         {
+            "alter",
             "count_atoms",
             "create",
             "delete",
@@ -1136,12 +1178,6 @@ def _backbone_atoms(*indices, offset=0):
     return [s.get(("m", offset + i)) for i in indices]
 
 
-def _ident(index):
-    """The registry identity of the backbone fixture's atom ``index``."""
-    [a] = _backbone_atoms(index)
-    return load_script()._atom_identity(a)
-
-
 def _ix(m, kind, grade, k1, k2):
     return m.Interaction(kind, grade, ("a",), ("b",), {"h_a": 2.0}, "", ("m", k1), ("m", k2))
 
@@ -1246,26 +1282,72 @@ def _session(**kwargs):
     return StubCmd(objects=objects, **kwargs)
 
 
-def _seed(m, stub, *entries, ran=()):
-    """Write ``(index, prior, names)`` entries for backbone fixture atoms into ``stub``'s registry, in order."""
-    registry = m._session_registry(stub)
-    for index, prior, names in entries:
-        registry["entries"][_ident(index)] = m.OverrideEntry(prior, set(names))
-    registry["ran"].update(ran)
-    return registry
+def _atom_entry(stub, index):
+    [entry] = [a for a in stub.atoms if (a["model"], a["index"]) == ("m", index)]
+    return entry
 
 
-STATE_MODULE = "pymol_interactions_state"
+def _seed(stub, *claims):
+    """Mark ``(index, prior, holders)`` claims on backbone fixture atoms of ``stub``, as a run would."""
+    for index, prior, holders in claims:
+        p = _atom_entry(stub, index)["p"]
+        p.hp_ix_prior, p.hp_ix_holders, p.hp_ix_mark = prior, holders, 1
 
 
-@pytest.fixture(autouse=True)
-def fresh_override_registry():
-    """Give each test an empty override registry, since it lives in ``sys.modules`` across loads."""
-    saved = sys.modules.pop(STATE_MODULE, None)
-    yield
-    sys.modules.pop(STATE_MODULE, None)
-    if saved is not None:
-        sys.modules[STATE_MODULE] = saved
+def _claimed(stub):
+    """Map the index of every atom of ``m`` carrying any claim property to its (prior, holders, mark)."""
+    found = {}
+    for a in stub.atoms:
+        values = (a["p"].hp_ix_prior, a["p"].hp_ix_holders, a["p"].hp_ix_mark)
+        if a["model"] == "m" and values != (None, None, None):
+            found[a["index"]] = values
+    return found
+
+
+def _shift(stub, by):
+    """Add ``by`` atoms of another identity ahead of the atoms of ``stub``, which keep their properties.
+
+    The added atoms take indices 1 to ``by``, so every old index now names another atom.
+    """
+    for a in stub.atoms:
+        a["index"] += by
+    added = [
+        {"model": "m", "index": i, "segi": "", "chain": "B", "resi": "26", "name": f"H{i}", "alt": ""}
+        for i in range(1, by + 1)
+    ]
+    stub.atoms[:0] = [{**a, "p": AtomProperties()} for a in added]
+
+
+def _renumber_without(stub, removed):
+    """Delete the backbone fixture's atoms ``removed`` from ``stub`` and renumber the rest, as PyMOL does.
+
+    :returns: The renumbered structure, as a re-run would read it.
+    """
+    kept = [a for a in _backbone_structure().atoms if a.key[1] not in removed]
+    new_key = {a.key: ("m", i) for i, a in enumerate(kept, 1)}
+    stub.atoms = [entry for entry in stub.atoms if entry["index"] not in removed]
+    for entry in stub.atoms:
+        entry["index"] = new_key["m", entry["index"]][1]
+    return load_script().Structure(
+        dataclasses.replace(a, key=new_key[a.key], neighbors=[(new_key[k], o) for k, o in a.neighbors if k in new_key])
+        for a in kept
+    )
+
+
+def test_claim_is_written_in_one_alter_call(monkeypatch):
+    m = load_script()
+    monkeypatch.setattr(m, "atom_setting", lambda cmd, setting, obj, index: None)
+    stub = _session()
+    m.apply_overrides(stub, "a", _backbone_atoms(1))
+    expression = "p.hp_ix_prior = v_prior; p.hp_ix_holders = v_holders; p.hp_ix_mark = v_mark"
+    assert [c for c in stub.calls if c[0] == "alter"] == [
+        ("alter", (_sel(1), expression), {"space": {"v_prior": -1, "v_holders": "a", "v_mark": 1}})
+    ]
+    stub.calls.clear()
+    m.restore_overrides(stub, "a")
+    assert [c for c in stub.calls if c[0] == "alter"] == [
+        ("alter", (_sel(1), expression), {"space": {"v_prior": None, "v_holders": None, "v_mark": None}})
+    ]
 
 
 @pytest.mark.usefixtures("inherited_settings")
@@ -1278,9 +1360,7 @@ def test_rerun_restores_the_atoms_the_new_rows_no_longer_need():
     m.apply_backbone_overrides(stub, "t", [_ix(m, "n_pi_star", "good", 4, 6)], s)
     restored = [("unset", (HELPER, _sel(i))) for i in (3, 8, 9)]
     assert _helper_calls(stub) == [*restored, ("set", (HELPER, 0, _sel(4))), ("set", (HELPER, 0, _sel(10)))]
-    registry = m._override_registry()
-    assert set(registry["entries"]) == {_ident(4), _ident(10)}
-    assert registry["ran"] == {"t"}
+    assert _claimed(stub) == {4: (-1, "t", 1), 10: (-1, "t", 1)}
 
 
 @pytest.mark.usefixtures("inherited_settings")
@@ -1292,8 +1372,26 @@ def test_rerun_keeps_the_atoms_both_runs_need():
     m.apply_backbone_overrides(stub, "t", [_ix(m, "hbond", "good", 3, 6)], s)
     stub.calls.clear()
     m.apply_backbone_overrides(stub, "t", [_ix(m, "hbond", "good", 3, 6), _ix(m, "n_pi_star", "good", 4, 6)], s)
-    assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(4))), ("set", (HELPER, 0, _sel(10)))]
-    assert set(m._override_registry()["entries"]) == {_ident(i) for i in (3, 8, 9, 4, 10)}
+    # Every needed atom is set again, and none is restored.
+    assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(i))) for i in (3, 8, 9, 4, 10)]
+    assert _claimed(stub) == dict.fromkeys((3, 8, 9, 4, 10), (-1, "t", 1))
+
+
+def test_reconcile_keeps_atoms_both_runs_need(monkeypatch):
+    m = load_script()
+    monkeypatch.setattr(m, "atom_setting", lambda cmd, setting, obj, index: 1)
+    stub = _session()
+    m.apply_overrides(stub, "a", _backbone_atoms(1, 2))
+    # A changed reading shows which atoms are read again: only atom 3 should be.
+    monkeypatch.setattr(m, "atom_setting", lambda cmd, setting, obj, index: None)
+    stub.calls.clear()
+    assert m.reconcile_overrides(stub, "a", _backbone_atoms(2, 3)) == 2
+    assert _helper_calls(stub) == [
+        ("set", (HELPER, 1, _sel(1))),
+        ("set", (HELPER, 0, _sel(2))),
+        ("set", (HELPER, 0, _sel(3))),
+    ]
+    assert _claimed(stub) == {2: (1, "a", 1), 3: (-1, "a", 1)}
 
 
 @pytest.mark.usefixtures("inherited_settings")
@@ -1302,163 +1400,209 @@ def test_shared_atom_restored_by_last_name():
     stub = _session()
     assert m.apply_overrides(stub, "a", _backbone_atoms(1)) == 1
     assert m.apply_overrides(stub, "b", _backbone_atoms(1)) == 0
-    assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(1)))]
     stub.calls.clear()
     assert m.restore_overrides(stub, "a") == 0
     assert _helper_calls(stub) == []
-    assert m._override_registry()["entries"][_ident(1)].names == {"b"}
+    assert _claimed(stub) == {1: (-1, "b", 1)}
     assert m.restore_overrides(stub, "b") == 1
     assert _helper_calls(stub) == [("unset", (HELPER, _sel(1)))]
-    assert m._override_registry()["entries"] == {}
+    assert _claimed(stub) == {}
 
 
-def test_prior_value_comes_back(monkeypatch):
+@pytest.mark.parametrize(
+    ("own", "prior", "call"), [(1, 1, ("set", (HELPER, 1, _sel(1)))), (None, -1, ("unset", (HELPER, _sel(1))))]
+)
+def test_prior_value_comes_back(monkeypatch, own, prior, call):
     m = load_script()
-    monkeypatch.setattr(m, "atom_setting", lambda cmd, setting, obj, index: 1)
+    monkeypatch.setattr(m, "atom_setting", lambda cmd, setting, obj, index: own)
     stub = _session()
     m.apply_overrides(stub, "a", _backbone_atoms(1))
-    assert m._override_registry()["entries"][_ident(1)].prior == 1
+    assert _claimed(stub) == {1: (prior, "a", 1)}
     stub.calls.clear()
     assert m.restore_overrides(stub, "a") == 1
-    assert _helper_calls(stub) == [("set", (HELPER, 1, _sel(1)))]
+    assert _helper_calls(stub) == [call]
+    assert _claimed(stub) == {}
 
 
-@pytest.mark.parametrize("matches", [0, 2], ids=["no-atom", "two-atoms"])
-def test_restore_skips_and_drops_an_identity_matching_no_atom_or_two(matches):
-    m = load_script()
-    # Atom 1 (GLY 27 N) is gone, or it and a second atom at index 11 carry its identity.
-    table = _object_atoms(_backbone_atoms(*range(2, 11)))
-    if matches == 2:
-        [n] = _object_atoms(_backbone_atoms(1))
-        table += [n, {**n, "index": 11}]
-    stub = _session(atoms=table)
-    _seed(m, stub, (1, None, {"a"}), (2, None, {"a"}))
-    assert m.restore_overrides(stub, "a") == 1
-    assert _helper_calls(stub) == [("unset", (HELPER, _sel(2)))]
-    assert m._override_registry()["entries"] == {}
-
-
-def test_restore_drops_the_entries_of_a_deleted_object():
+@pytest.mark.usefixtures("inherited_settings")
+def test_apply_sets_every_needed_atom_even_when_claimed():
     m = load_script()
     stub = _session()
-    _seed(m, stub, (1, None, {"a"}))
-    stub.objects.clear()
-    assert m.restore_overrides(stub, "a") == 0
+    _seed(stub, (1, -1, "a"))
+    assert m.apply_overrides(stub, "b", _backbone_atoms(1)) == 0
+    assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(1)))]
+    assert _claimed(stub) == {1: (-1, "a b", 1)}
+
+
+@pytest.mark.usefixtures("inherited_settings")
+def test_failed_claim_write_skips_set():
+    m = load_script()
+    stub = _session(fail={"alter": 1})
+    with pytest.raises(m.CmdException, match="injected alter"):
+        m.apply_overrides(stub, "a", _backbone_atoms(1))
+    assert _claimed(stub) == {}
     assert _helper_calls(stub) == []
-    assert m._override_registry()["entries"] == {}
 
 
-def _shifted_atoms():
-    """The ``atoms`` table after ten atoms of another identity were added ahead of the backbone fixture.
-
-    They take indices 1 to 10, so every old index of the fixture now names another atom.
-    """
-    added = [
-        {"model": "m", "index": i, "segi": "", "chain": "B", "resi": "26", "name": f"H{i}", "alt": ""}
-        for i in range(1, 11)
-    ]
-    return added + _object_atoms(_backbone_structure(10).atoms)
-
-
-def _renumbered_without(removed):
-    """The backbone fixture with atoms ``removed`` deleted and the rest renumbered in order, as PyMOL does."""
-    kept = [a for a in _backbone_structure().atoms if a.key[1] not in removed]
-    new_key = {a.key: ("m", i) for i, a in enumerate(kept, 1)}
-    return load_script().Structure(
-        dataclasses.replace(a, key=new_key[a.key], neighbors=[(new_key[k], o) for k, o in a.neighbors if k in new_key])
-        for a in kept
-    )
-
-
-@pytest.mark.usefixtures("inherited_settings")
-def test_clear_restores_atoms_whose_indices_shifted(monkeypatch):
+def test_failed_set_after_claim_restores_original_value(monkeypatch):
     m = load_script()
-    stub = _session()
-    # The O path of ASP 29: atoms 3, 8 and 9.
-    m.apply_backbone_overrides(stub, "interactions", [_ix(m, "hbond", "good", 3, 6)], _backbone_structure())
-    stub.atoms = _shifted_atoms()
+    monkeypatch.setattr(m, "atom_setting", lambda cmd, setting, obj, index: 1)
+    stub = _session(fail={"set": 1})
+    with pytest.raises(m.CmdException, match="injected set"):
+        m.apply_overrides(stub, "a", _backbone_atoms(1))
+    assert _claimed(stub) == {1: (1, "a", 1)}
     stub.calls.clear()
-    _clear(monkeypatch, stub, quiet=1)
-    # The moved atoms are restored where they now are; the atoms now at 3, 8 and 9 are left alone.
-    assert _helper_calls(stub) == [("unset", (HELPER, _sel(i))) for i in (13, 18, 19)]
-    assert m._override_registry()["entries"] == {}
-
-
-@pytest.mark.usefixtures("inherited_settings")
-def test_rerun_after_indices_shifted_matches_atoms_by_identity():
-    m = load_script()
-    stub = _session()
-    m.apply_backbone_overrides(
-        stub, "t", [_ix(m, "hbond", "good", 3, 6), _ix(m, "n_pi_star", "good", 4, 6)], _backbone_structure()
-    )
-    stub.atoms = _shifted_atoms()
-    stub.calls.clear()
-    # The re-run reads the shifted structure and needs only the C path of ALA 30, now atoms 14 and 20.
-    m.apply_backbone_overrides(stub, "t", [_ix(m, "n_pi_star", "good", 14, 16)], _backbone_structure(10))
-    assert _helper_calls(stub) == [("unset", (HELPER, _sel(i))) for i in (13, 18, 19)]
-    assert m._override_registry()["entries"] == {_ident(i): m.OverrideEntry(None, {"t"}) for i in (4, 10)}
-
-
-@pytest.mark.usefixtures("inherited_settings")
-def test_rerun_sets_an_atom_at_the_index_of_a_removed_one():
-    m = load_script()
-    stub = _session()
-    m.apply_backbone_overrides(stub, "t", [_ix(m, "hbond", "good", 3, 6)], _backbone_structure())
-    # Removing ASP 29 (atoms 3, 8 and 9) moves the C of ALA 30 to index 3 and its CA to 7.
-    s = _renumbered_without({3, 8, 9})
-    stub.atoms = _object_atoms(s.atoms)
-    stub.calls.clear()
-    m.apply_backbone_overrides(stub, "t", [_ix(m, "n_pi_star", "good", 3, 5)], s)
-    # The stale entries of ASP 29 are dropped without a call, and the C at index 3 is set, not
-    # taken as already set.
-    assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(3))), ("set", (HELPER, 0, _sel(7)))]
-    assert m._override_registry()["entries"] == {_ident(i): m.OverrideEntry(None, {"t"}) for i in (4, 10)}
+    m.restore_overrides(stub, "a")
+    assert _helper_calls(stub) == [("set", (HELPER, 1, _sel(1)))]
+    assert _claimed(stub) == {}
 
 
 @pytest.mark.usefixtures("inherited_settings")
 @pytest.mark.parametrize("failing", [1, 2])
-def test_failed_apply_leaves_entry_unchanged(failing):
+def test_failed_apply_stops_at_the_failing_atom(failing):
     m = load_script()
     stub = _session(fail={"set": failing})
     with pytest.raises(m.CmdException, match="injected set"):
         m.apply_overrides(stub, "a", _backbone_atoms(1, 2))
-    entries = m._override_registry()["entries"]
-    assert _ident(failing) not in entries
-    if failing == 2:
-        assert entries[_ident(1)] == m.OverrideEntry(None, {"a"})
+    # The failing atom was claimed before its set, and the atom after it was not reached.
+    assert _claimed(stub) == dict.fromkeys(range(1, failing + 1), (-1, "a", 1))
 
 
-@pytest.mark.parametrize(("prior", "method"), [(None, "unset"), (1, "set")])
+def test_failed_holder_update_leaves_holders(monkeypatch):
+    m = load_script()
+    monkeypatch.setattr(m, "atom_setting", lambda cmd, setting, obj, index: None)
+    stub = _session(fail={"alter": 1})
+    _seed(stub, (1, -1, "a"))
+    with pytest.raises(m.CmdException, match="injected alter"):
+        m.apply_overrides(stub, "b", _backbone_atoms(1))
+    assert _claimed(stub) == {1: (-1, "a", 1)}
+    assert _helper_calls(stub) == []
+
+
+def test_failed_claim_removal_is_repaired_by_the_next_run(monkeypatch):
+    m = load_script()
+    monkeypatch.setattr(m, "atom_setting", lambda cmd, setting, obj, index: None)
+    stub = _session(fail={"alter": 1})
+    _seed(stub, (1, -1, "a"))
+    with pytest.raises(m.CmdException, match="injected alter"):
+        m.restore_overrides(stub, "a")
+    assert _helper_calls(stub) == [("unset", (HELPER, _sel(1)))]
+    assert _claimed(stub) == {1: (-1, "a", 1)}
+    stub.calls.clear()
+    m.apply_overrides(stub, "a", _backbone_atoms(1))
+    assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(1)))]
+    stub.calls.clear()
+    m.restore_overrides(stub, "a")
+    assert _helper_calls(stub) == [("unset", (HELPER, _sel(1)))]
+    assert _claimed(stub) == {}
+
+
+def test_failed_restore_call_keeps_the_claim():
+    m = load_script()
+    # Atom 1 is restored with set, so the first unset is atom 2's.
+    stub = _session(fail={"unset": 1})
+    _seed(stub, (1, 1, "a"), (2, -1, "a"))
+    with pytest.raises(m.CmdException, match="injected unset"):
+        m.restore_overrides(stub, "a")
+    assert _helper_calls(stub) == [("set", (HELPER, 1, _sel(1))), ("unset", (HELPER, _sel(2)))]
+    assert _claimed(stub) == {2: (-1, "a", 1)}
+
+
+@pytest.mark.parametrize(("prior", "method"), [(-1, "unset"), (1, "set")])
 def test_failed_restore_after_shared_entry(prior, method):
     m = load_script()
     stub = _session(fail={method: 1})
-    entries = _seed(m, stub, (1, None, {"a", "b"}), (2, prior, {"a"}))["entries"]
+    _seed(stub, (1, -1, "a b"), (2, prior, "a"))
     with pytest.raises(m.CmdException, match=f"injected {method}"):
         m.restore_overrides(stub, "a")
-    assert entries[_ident(1)] == m.OverrideEntry(None, {"b"})
-    assert entries[_ident(2)] == m.OverrideEntry(prior, {"a"})
+    assert _claimed(stub) == {1: (-1, "b", 1), 2: (prior, "a", 1)}
 
 
-@pytest.mark.parametrize(("prior_p", "prior_q"), [(None, None), (1, None), (None, 1)])
+@pytest.mark.parametrize(("prior_p", "prior_q"), [(-1, -1), (1, -1), (-1, 1)])
 @pytest.mark.parametrize("failing", ["P", "Q"])
 def test_failed_restore_after_committed_restore(prior_p, prior_q, failing):
     m = load_script()
 
     # P is restored first, then Q; the failing atom's call is the n-th call of its method.
-    methods = ["unset" if prior is None else "set" for prior in (prior_p, prior_q)]
+    methods = ["unset" if prior == -1 else "set" for prior in (prior_p, prior_q)]
     n = 0 if failing == "P" else 1
     stub = _session(fail={methods[n]: methods[: n + 1].count(methods[n])})
-    entries = _seed(m, stub, (1, prior_p, {"a"}), (2, prior_q, {"a"}))["entries"]
+    _seed(stub, (1, prior_p, "a"), (2, prior_q, "a"))
     with pytest.raises(m.CmdException, match="injected"):
         m.restore_overrides(stub, "a")
     selections = [args[-1] for _, args in _helper_calls(stub)]
-    assert entries[_ident(2)] == m.OverrideEntry(prior_q, {"a"})
     if failing == "Q":
         assert selections == [_sel(1), _sel(2)]
-        assert _ident(1) not in entries
+        assert _claimed(stub) == {2: (prior_q, "a", 1)}
     else:
         assert selections == [_sel(1)]
-        assert entries[_ident(1)] == m.OverrideEntry(prior_p, {"a"})
+        assert _claimed(stub) == {1: (prior_p, "a", 1), 2: (prior_q, "a", 1)}
+
+
+def test_malformed_claim_is_released():
+    m = load_script()
+    stub = _session()
+    _seed(stub, (1, "x", 5))
+    assert m.restore_overrides(stub, "any") == 1
+    assert _helper_calls(stub) == [("unset", (HELPER, _sel(1)))]
+    assert _claimed(stub) == {}
+
+
+def test_recreated_atom_is_unclaimed(monkeypatch):
+    m = load_script()
+    readings = []
+
+    def atom_setting(cmd, setting, obj, index):
+        readings.append((obj, index))
+        return 1 if index == 5 else None
+
+    monkeypatch.setattr(m, "atom_setting", atom_setting)
+    [old] = _backbone_atoms(5)
+    stub = _session(atoms=_object_atoms([old]))
+    m.apply_overrides(stub, "a", [old])
+    assert _claimed(stub) == {5: (1, "a", 1)}
+    stub.remove_atom("m", 5)
+    [fields] = _object_atoms([old])
+    stub.add_atom(**{**fields, "index": 9})
+    stub.calls.clear()
+    assert m.restore_overrides(stub, "a") == 0
+    assert _helper_calls(stub) == []
+    assert [c[0] for c in stub.calls] == ["iterate"]
+    assert m.apply_overrides(stub, "a", [dataclasses.replace(old, key=("m", 9))]) == 1
+    assert readings == [("m", 5), ("m", 9)]
+    assert _claimed(stub) == {9: (-1, "a", 1)}
+
+
+@pytest.mark.usefixtures("inherited_settings")
+def test_atoms_sharing_an_identity_are_claimed_separately():
+    m = load_script()
+    [first] = _backbone_atoms(3)
+    second = dataclasses.replace(first, key=("m", 4))
+    stub = _session(atoms=_object_atoms([first, second]))
+    assert m.apply_overrides(stub, "a", [first, second]) == 2
+    assert _claimed(stub) == {3: (-1, "a", 1), 4: (-1, "a", 1)}
+    stub.calls.clear()
+    assert m.restore_overrides(stub, "a") == 2
+    assert _helper_calls(stub) == [("unset", (HELPER, _sel(3))), ("unset", (HELPER, _sel(4)))]
+    assert _claimed(stub) == {}
+
+
+def test_restore_keeps_a_name_that_extends_another():
+    m = load_script()
+    stub = _session()
+    _seed(stub, (1, -1, "a a_b"), (2, -1, "a_b"))
+    assert m.restore_overrides(stub, "a") == 0
+    assert _helper_calls(stub) == []
+    assert _claimed(stub) == {1: (-1, "a_b", 1), 2: (-1, "a_b", 1)}
+
+
+def test_restore_ignores_atoms_that_are_gone():
+    m = load_script()
+    stub = _session()
+    _seed(stub, (1, -1, "a"), (2, -1, "a"))
+    stub.atoms = []
+    assert m.restore_overrides(stub, "a") == 0
+    assert [c[0] for c in stub.calls] == ["iterate"]
 
 
 def _rerun_with_backbone_row(monkeypatch, stub):
@@ -1491,8 +1635,7 @@ def test_failed_override_set_after_publish_keeps_new_output(monkeypatch):
     m = load_script()
     # Set call 1 is the staged object's dash_color, so call 3 is the helper set on the second atom.
     stub = _session(objects=dict(PREVIOUS_RUN), groups=dict(PREVIOUS_GROUPS), fail={"set": 3})
-    # ``ran`` starts empty so that the last assertion shows this run recorded the name.
-    registry = _seed(m, stub, (4, None, {"interactions"}))
+    _seed(stub, (4, -1, "interactions"))
     with pytest.raises(m.CmdException, match="injected set"):
         _rerun_with_backbone_row(monkeypatch, stub)
     assert _helper_calls(stub) == [
@@ -1501,40 +1644,87 @@ def test_failed_override_set_after_publish_keeps_new_output(monkeypatch):
         ("set", (HELPER, 0, _sel(8))),
     ]
     _assert_rerun_published(stub)
-    assert registry["entries"] == {_ident(3): m.OverrideEntry(None, {"interactions"})}
-    assert registry["ran"] == {"interactions"}
+    # Atom 8 was claimed before its set failed, so a clear restores the value it already had.
+    assert _claimed(stub) == {3: (-1, "interactions", 1), 8: (-1, "interactions", 1)}
 
 
 def test_failed_override_restore_after_publish_keeps_new_output(monkeypatch):
     m = load_script()
-    # The previous run recorded atoms 4 and 10 (C and CA of ALA 30), which the new rows do not need.
+    # The previous run claimed atoms 4 and 10 (C and CA of ALA 30), which the new rows do not need.
     stub = _session(objects=dict(PREVIOUS_RUN), groups=dict(PREVIOUS_GROUPS), fail={"unset": 2})
-    registry = _seed(m, stub, (4, None, {"interactions"}), (10, None, {"interactions"}))
+    _seed(stub, (4, -1, "interactions"), (10, -1, "interactions"))
     with pytest.raises(m.CmdException, match="injected unset"):
         _rerun_with_backbone_row(monkeypatch, stub)
     assert _helper_calls(stub) == [("unset", (HELPER, _sel(4))), ("unset", (HELPER, _sel(10)))]
     _assert_rerun_published(stub)
-    assert registry["entries"] == {_ident(10): m.OverrideEntry(None, {"interactions"})}
-    assert registry["ran"] == {"interactions"}
+    assert _claimed(stub) == {10: (-1, "interactions", 1)}
 
 
 @pytest.mark.usefixtures("inherited_settings")
-@pytest.mark.parametrize("held_by", [{"interactions", "b"}, {"b"}], ids=["shared-before", "shared-new"])
-def test_failed_override_set_keeps_a_later_shared_atom(monkeypatch, capsys, held_by):
+@pytest.mark.parametrize(
+    ("held_by", "after"),
+    [("interactions b", "interactions b"), ("b", "b interactions")],
+    ids=["shared-before", "shared-new"],
+)
+def test_failed_override_set_keeps_a_later_shared_atom(monkeypatch, capsys, held_by, after):
     m = load_script()
     # Set call 1 is the staged object's dash_color, so call 2 is the helper set on atom 3, the
     # first new atom; atom 9 (CA of ASP 29) comes later in the new rows and output b also holds it.
     stub = _session(objects=dict(PREVIOUS_RUN), groups=dict(PREVIOUS_GROUPS), fail={"set": 2})
-    registry = _seed(m, stub, (9, None, held_by), ran=("b",))
+    _seed(stub, (9, -1, held_by))
     with pytest.raises(m.CmdException, match="injected set"):
         _rerun_with_backbone_row(monkeypatch, stub)
-    assert registry["entries"] == {_ident(9): m.OverrideEntry(None, {"interactions", "b"})}
+    assert _claimed(stub) == {3: (-1, "interactions", 1), 9: (-1, after, 1)}
     stub.calls.clear()
     _clear(monkeypatch, stub, name="b")
     # The published interactions output still needs atom 9, so clearing b must leave it alone.
     assert _helper_calls(stub) == []
-    assert registry["entries"] == {_ident(9): m.OverrideEntry(None, {"interactions"})}
+    assert _claimed(stub) == {3: (-1, "interactions", 1), 9: (-1, "interactions", 1)}
     assert capsys.readouterr().out == "interactions_clear: restored 0 backbone atoms; no group b\n"
+
+
+@pytest.mark.usefixtures("inherited_settings")
+def test_clear_restores_atoms_whose_indices_shifted(monkeypatch):
+    m = load_script()
+    stub = _session()
+    # The O path of ASP 29: atoms 3, 8 and 9.
+    m.apply_backbone_overrides(stub, "interactions", [_ix(m, "hbond", "good", 3, 6)], _backbone_structure())
+    _shift(stub, 10)
+    stub.calls.clear()
+    _clear(monkeypatch, stub, quiet=1)
+    # The moved atoms are restored where they now are; the atoms now at 3, 8 and 9 are left alone.
+    assert _helper_calls(stub) == [("unset", (HELPER, _sel(i))) for i in (13, 18, 19)]
+    assert _claimed(stub) == {}
+
+
+@pytest.mark.usefixtures("inherited_settings")
+def test_rerun_after_indices_shifted_follows_the_atoms():
+    m = load_script()
+    stub = _session()
+    m.apply_backbone_overrides(
+        stub, "t", [_ix(m, "hbond", "good", 3, 6), _ix(m, "n_pi_star", "good", 4, 6)], _backbone_structure()
+    )
+    _shift(stub, 10)
+    stub.calls.clear()
+    # The re-run reads the shifted structure and needs only the C path of ALA 30, now atoms 14 and 20.
+    m.apply_backbone_overrides(stub, "t", [_ix(m, "n_pi_star", "good", 14, 16)], _backbone_structure(10))
+    restored = [("unset", (HELPER, _sel(i))) for i in (13, 18, 19)]
+    assert _helper_calls(stub) == [*restored, ("set", (HELPER, 0, _sel(14))), ("set", (HELPER, 0, _sel(20)))]
+    assert _claimed(stub) == {14: (-1, "t", 1), 20: (-1, "t", 1)}
+
+
+@pytest.mark.usefixtures("inherited_settings")
+def test_rerun_sets_an_atom_at_the_index_of_a_removed_one():
+    m = load_script()
+    stub = _session()
+    m.apply_backbone_overrides(stub, "t", [_ix(m, "hbond", "good", 3, 6)], _backbone_structure())
+    # Removing ASP 29 (atoms 3, 8 and 9) moves the C of ALA 30 to index 3 and its CA to 7.
+    s = _renumber_without(stub, {3, 8, 9})
+    stub.calls.clear()
+    m.apply_backbone_overrides(stub, "t", [_ix(m, "n_pi_star", "good", 3, 5)], s)
+    # The removed atoms took their claims with them, and the C now at index 3 gets a claim of its own.
+    assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(3))), ("set", (HELPER, 0, _sel(7)))]
+    assert _claimed(stub) == {3: (-1, "t", 1), 7: (-1, "t", 1)}
 
 
 def _clear(monkeypatch, stub, **kwargs):
@@ -1597,14 +1787,25 @@ NO_RECORD = "; no record of backbone changes for interactions, so they were left
     ],
 )
 def test_clear_messages(monkeypatch, capsys, grouped, recorded, expected):
-    m = load_script()
     stub = _session(objects=dict(OUTPUT) if grouped else {}, groups=dict(OUTPUT_GROUPS) if grouped else {})
     if recorded:
-        _seed(m, stub, *((i, None, {"interactions"}) for i in (1, 2, 3)), ran={"interactions"})
+        _seed(stub, *((i, -1, "interactions") for i in (1, 2, 3)))
     _clear(monkeypatch, stub)
     assert capsys.readouterr().out == expected + "\n"
-    assert m._override_registry()["entries"] == {}
-    assert "interactions" not in m._override_registry()["ran"]
+    assert _claimed(stub) == {}
+
+
+def test_clear_restores_claims_and_reports_the_record(monkeypatch, capsys):
+    stub = _session(objects=dict(OUTPUT), groups=dict(OUTPUT_GROUPS))
+    _seed(stub, (1, -1, "interactions"), (2, -1, "interactions"))
+    _clear(monkeypatch, stub)
+    assert _helper_calls(stub) == [("unset", (HELPER, _sel(1))), ("unset", (HELPER, _sel(2)))]
+    assert _claimed(stub) == {}
+    line = capsys.readouterr().out
+    assert line.startswith("interactions_clear: restored 2 backbone atoms")
+    assert "no record" not in line
+    _clear(monkeypatch, stub)
+    assert capsys.readouterr().out == "interactions_clear: nothing to clear for interactions\n"
 
 
 def test_clear_quiet_prints_nothing(monkeypatch, capsys):
@@ -1616,11 +1817,11 @@ def test_clear_quiet_prints_nothing(monkeypatch, capsys):
 def test_clear_refuses_a_non_group_name(monkeypatch):
     m = load_script()
     stub = _session(objects={"interactions": "object:molecule"})
-    entries = _seed(m, stub, (1, None, {"interactions"}), ran={"interactions"})["entries"]
+    _seed(stub, (1, -1, "interactions"))
     with pytest.raises(m.CmdException, match="not a group"):
         _clear(monkeypatch, stub)
     assert stub.calls == []
-    assert entries == {_ident(1): m.OverrideEntry(None, {"interactions"})}
+    assert _claimed(stub) == {1: (-1, "interactions", 1)}
 
 
 @pytest.mark.parametrize("name", ["*", "a b", "1abc", "a)"])
@@ -1630,63 +1831,6 @@ def test_clear_refuses_an_unsafe_name(monkeypatch, name):
     with pytest.raises(m.CmdException, match="letters, digits and underscores"):
         _clear(monkeypatch, stub, name=name)
     assert stub.calls == []
-
-
-def test_registry_survives_reloading_the_script(monkeypatch):
-    m = load_script()
-    _seed(m, _session(), (1, 1, {"a"}), ran={"a"})
-    monkeypatch.delitem(sys.modules, m.__name__)
-    reloaded = load_script()
-    assert reloaded is not m
-    registry = reloaded._override_registry()
-    assert set(registry["entries"]) == {_ident(1)}
-    assert registry["entries"][_ident(1)].prior == 1
-    assert registry["ran"] == {"a"}
-
-
-def _saved_session(stub):
-    """A copy of ``stub``'s session storage, as a .pse saved now would carry it."""
-    return SimpleNamespace(**vars(stub._pymol.session))
-
-
-@pytest.mark.parametrize("load", ["new session", "older pse"])
-def test_session_load_discards_the_record(monkeypatch, capsys, load):
-    m = load_script()
-    stub = _session(objects=dict(OUTPUT), groups=dict(OUTPUT_GROUPS))
-    _seed(m, stub, (1, None, {"interactions"}), ran={"interactions"})
-    older = _saved_session(stub)
-    _seed(m, stub, (2, 1, {"interactions"}))
-    # Loading a .pse replaces the session storage: with a fresh one, or with the one the file saved.
-    stub._pymol.session = SimpleNamespace() if load == "new session" else older
-    _clear(monkeypatch, stub)
-    assert _helper_calls(stub) == []
-    deleted = "deleted 2 objects and group interactions"
-    assert capsys.readouterr().out == f"interactions_clear: restored 0 backbone atoms; {deleted}{NO_RECORD}\n"
-    assert m._override_registry()["entries"] == {}
-
-
-def test_reloading_a_pse_saved_after_the_last_write_keeps_the_record(monkeypatch, capsys):
-    m = load_script()
-    stub = _session(objects=dict(OUTPUT), groups=dict(OUTPUT_GROUPS))
-    _seed(m, stub, *((i, None, {"interactions"}) for i in (1, 2, 3)), ran={"interactions"})
-    stub._pymol.session = _saved_session(stub)
-    _clear(monkeypatch, stub)
-    assert _helper_calls(stub) == [("unset", (HELPER, _sel(i))) for i in (1, 2, 3)]
-    assert capsys.readouterr().out == f"{RESTORED}; deleted 2 objects and group interactions\n"
-
-
-@pytest.mark.usefixtures("inherited_settings")
-def test_rerun_after_a_session_load_applies_with_fresh_priors():
-    m = load_script()
-    s = _backbone_structure()
-    stub = _session()
-    _seed(m, stub, (3, 1, {"t"}), (4, 1, {"t"}), ran={"t"})
-    stub._pymol.session = SimpleNamespace()
-    m.apply_backbone_overrides(stub, "t", [_ix(m, "hbond", "good", 3, 6)], s)
-    # The old record would have kept atom 3's prior 1 and restored atom 4 of the loaded session.
-    assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(i))) for i in (3, 8, 9)]
-    assert m._override_registry()["entries"] == {_ident(i): m.OverrideEntry(None, {"t"}) for i in (3, 8, 9)}
-    assert m._override_registry()["ran"] == {"t"}
 
 
 def _ring(first, center, side, resn, resi):

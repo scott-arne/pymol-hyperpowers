@@ -12,10 +12,8 @@ import os
 import re
 import secrets
 import stat
-import sys
 import tempfile
 import time
-import types
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -3101,171 +3099,152 @@ def _override_atoms(s: Structure, anchor: Atom) -> list[Atom]:
     return [anchor]
 
 
-# The registry outlives the module: ``run`` on the script file executes it again as a new module,
-# and the overrides it set earlier must still be restorable.
-_STATE_MODULE = "pymol_interactions_state"
 _HELPER = "cartoon_side_chain_helper"
-# The attribute of PyMOL's session storage that carries the registry's generation (see
-# _session_registry); a .pse saves it with the rest of the storage.
-_GENERATION_ATTR = "hp_interactions_overrides"
-# Object name, segi, chain, resi, name and alt. The registry keys an atom by these rather than by
-# its index, because adding or removing atoms (remove, h_add) renumbers the indices of the rest.
-AtomIdentity = tuple[str, str, str, str, str, str]
+# The atom properties that record a backbone helper override on the atom itself, so that the
+# record moves with the atom, is saved in a .pse, and is gone when the atom is re-created.
+_CLAIM_PRIOR = "hp_ix_prior"
+_CLAIM_HOLDERS = "hp_ix_holders"
+_CLAIM_MARK = "hp_ix_mark"
 
 
-def _atom_identity(a: Atom) -> AtomIdentity:
-    return (a.key[0], a.segi, a.chain, a.resi, a.name, a.alt)
+@dataclass(frozen=True)
+class Claim:
+    """The record on one atom whose backbone helper the command set to 0.
 
-
-@dataclass
-class OverrideEntry:
-    """One atom whose backbone helper the command set to 0.
-
-    :ivar prior: The atom's own value before the first run that set it, or ``None`` when it had none.
-    :ivar names: The output names whose rows need the atom.
+    :ivar prior: The atom's own value before the first claim, or ``-1`` when it inherited the
+        setting. The setting is boolean, so ``-1`` cannot be a real value.
+    :ivar holders: The output names whose rows need the atom.
     """
 
-    prior: int | None
-    names: set[str]
+    prior: int
+    holders: tuple[str, ...]
 
 
-def _override_registry() -> dict[str, Any]:
-    """Return the registry of backbone helper overrides shared by every output name in this process.
+def _read_claims(cmd: Any) -> dict[AtomKey, Claim]:  # noqa: ANN401
+    """Return the claim of every claimed atom, by its current object and index.
 
-    It holds ``entries``, mapping each atom's :data:`AtomIdentity` to its :class:`OverrideEntry`;
-    ``ran``, the output names whose overrides it records; and ``origin`` and ``generation``, which
-    tie it to the loaded session. It is lost when PyMOL restarts. Use :func:`_session_registry` to read or
-    write it, which also discards it after a session load.
+    One ``iterate`` over the marked atoms reads them all. A prior that is not an int reads as
+    ``-1``, and holders that are not a str read as none, so a damaged claim is released by the
+    next restore of any name.
     """
-    state = sys.modules.get(_STATE_MODULE)
-    if state is None:
-        state = types.ModuleType(_STATE_MODULE, "Backbone helper overrides of the interactions command.")
-        # The origin is random so that a .pse saved by another PyMOL process, whose counter may
-        # have reached the same number, never matches this registry.
-        vars(state)["registry"] = {"entries": {}, "ran": set(), "origin": secrets.token_hex(8), "generation": 0}
-        sys.modules[_STATE_MODULE] = state
-    registry: dict[str, Any] = state.registry
-    return registry
+    found: list[tuple[str, int, object, object]] = []
+    cmd.iterate(
+        f"p.{_CLAIM_MARK} = 1",
+        f"found.append((model, index, p.{_CLAIM_PRIOR}, p.{_CLAIM_HOLDERS}))",
+        space={"found": found},
+    )
+    return {
+        (model, index): Claim(
+            prior if isinstance(prior, int) else -1,
+            tuple(holders.split()) if isinstance(holders, str) else (),
+        )
+        for model, index, prior, holders in found
+    }
 
 
-def _session_registry(cmd: Any) -> dict[str, Any]:  # noqa: ANN401
-    """Return the override registry of the loaded session, ready for the caller to write.
+def _write_claim(cmd: Any, key: AtomKey, claim: Claim | None) -> None:  # noqa: ANN401
+    """Write ``claim`` on the atom ``key``, or remove its claim when ``claim`` is ``None``.
 
-    Loading a session (.pse), a merge load included, replaces PyMOL's session storage but not
-    the registry, and the loaded session's atoms need not be the ones recorded. So the registry's
-    generation is mirrored into the storage, and a registry whose generation the storage does not
-    carry is emptied without a PyMOL call. A .pse saved after the last write carries the current
-    generation and keeps the record. Every call moves to a new generation, because every caller
-    writes, so a .pse saved before a write no longer matches. ``reinitialize`` and ``delete all``
-    keep the storage, so they do not discard the record.
+    All three properties are written by one ``alter``, so a failure leaves the claim either as it
+    was or as intended, never half-written.
     """
-    registry = _override_registry()
-    session = cmd._pymol.session  # noqa: SLF001
-    if getattr(session, _GENERATION_ATTR, None) != f"{registry['origin']}:{registry['generation']}":
-        registry["entries"].clear()
-        registry["ran"].clear()
-    registry["generation"] += 1
-    setattr(session, _GENERATION_ATTR, f"{registry['origin']}:{registry['generation']}")
-    return registry
+    if claim is None:
+        values: dict[str, object] = {"v_prior": None, "v_holders": None, "v_mark": None}
+    else:
+        values = {"v_prior": claim.prior, "v_holders": " ".join(claim.holders), "v_mark": 1}
+    cmd.alter(
+        _atom_selection(key),
+        f"p.{_CLAIM_PRIOR} = v_prior; p.{_CLAIM_HOLDERS} = v_holders; p.{_CLAIM_MARK} = v_mark",
+        space=values,
+    )
 
 
 def _atom_selection(key: AtomKey) -> str:
     return f"({key[0]} and index {key[1]})"
 
 
-def _object_indices(cmd: Any, obj: str) -> dict[AtomIdentity, list[int]]:  # noqa: ANN401
-    """Map the identity of every atom of object ``obj`` to the indices that carry it.
-
-    One ``iterate`` over the object reads them all. A selection built from the identity was
-    rejected: PyMOL reads a quoted resi ``"-4"`` as a range and splits a quoted name at ``+``.
-    """
-    found: list[tuple[str, str, str, str, str, str, int]] = []
-    cmd.iterate(f"({obj})", "found.append((model, segi, chain, resi, name, alt, index))", space={"found": found})
-    indices: dict[AtomIdentity, list[int]] = {}
-    for model, segi, chain, resi, name, alt, index in found:
-        indices.setdefault((model, segi, chain, resi, name, alt), []).append(index)
-    return indices
+def name_has_claims(cmd: Any, name: str) -> bool:  # noqa: ANN401
+    """Return whether any atom's claim names output ``name`` among its holders."""
+    return any(name in claim.holders for claim in _read_claims(cmd).values())
 
 
 def apply_overrides(cmd: Any, name: str, atoms: Sequence[Atom]) -> int:  # noqa: ANN401
-    """Set the backbone helper to 0 on ``atoms`` for output ``name`` and record them.
+    """Set the backbone helper to 0 on ``atoms`` for output ``name`` and claim them.
 
-    The atoms come from the structure this run read, so their indices are current. An atom whose
-    identity already has an entry is only recorded. A new atom's own value is read first and its
-    entry is written only after ``cmd.set`` returns, so a failure leaves the registry matching
-    the calls that succeeded.
+    The atoms come from the structure this run read, so their indices are current. An unclaimed
+    atom has its own value read and its claim written before ``cmd.set``; a claimed atom gains
+    ``name`` as a holder. Every atom is set to 0 even when it is already claimed, so a claim left
+    by an earlier failure never leaves a needed atom unset. Since the claim comes first, a failed
+    ``cmd.set`` leaves a claim whose restore writes back the value the atom already had, and a
+    failed claim write leaves the atom unclaimed and unset.
 
-    :returns: The number of atoms whose helper value this call changed.
+    :returns: The number of atoms this call claimed for the first time.
     """
-    entries: dict[AtomIdentity, OverrideEntry] = _session_registry(cmd)["entries"]
-    unique: dict[AtomIdentity, Atom] = {}
-    for a in atoms:
-        unique.setdefault(_atom_identity(a), a)
-    changed = 0
-    for identity, a in unique.items():
-        entry = entries.get(identity)
-        if entry is not None:
-            entry.names.add(name)
-            continue
-        prior = atom_setting(cmd, _HELPER, a.key[0], a.key[1])
-        cmd.set(_HELPER, 0, _atom_selection(a.key))
-        entries[identity] = OverrideEntry(prior, {name})
-        changed += 1
-    return changed
+    claims = _read_claims(cmd)
+    unique = {a.key: a for a in atoms}
+    claimed = 0
+    for key in unique:
+        claim = claims.get(key)
+        if claim is None:
+            own = atom_setting(cmd, _HELPER, key[0], key[1])
+            _write_claim(cmd, key, Claim(-1 if own is None else own, (name,)))
+        elif name not in claim.holders:
+            _write_claim(cmd, key, Claim(claim.prior, (*claim.holders, name)))
+        cmd.set(_HELPER, 0, _atom_selection(key))
+        if claim is None:
+            claimed += 1
+    return claimed
 
 
-def restore_overrides(cmd: Any, name: str, *, keep: Collection[AtomIdentity] = ()) -> int:  # noqa: ANN401
-    """Release output ``name``'s backbone helper overrides, restoring atoms no other name needs.
+def restore_overrides(cmd: Any, name: str, *, keep: Collection[AtomKey] = ()) -> int:  # noqa: ANN401
+    """Release output ``name``'s claims, restoring the atoms no other name holds.
 
-    Each atom to restore is found again by its identity, since its index may have changed since
-    it was set. An identity that matches no atom, or more than one, is dropped from the registry
-    without a call. An entry is dropped only after its ``cmd.unset`` or ``cmd.set`` returns, so a
-    failure leaves that atom's entry as it was and the atoms before it restored.
+    An atom other names also hold only loses ``name``. An atom ``name`` held last, or one whose
+    claim names no holder, gets its prior back, and only after that call returns is its claim
+    removed. A failed call therefore leaves that atom's claim as it was and the atoms before it
+    done. If the removal itself fails, the claim stays with the prior already restored, which the
+    next run and restore handle correctly.
 
-    :param keep: Atoms ``name`` still holds, which are neither released nor restored.
-    :returns: The number of atoms whose helper value this call changed.
+    :param keep: Atoms ``name`` still holds, by object and index, which are neither released nor
+        restored.
+    :returns: The number of atoms whose helper value this call restored.
     """
-    entries: dict[AtomIdentity, OverrideEntry] = _session_registry(cmd)["entries"]
-    present = set(cmd.get_names("objects"))
-    located: dict[str, dict[AtomIdentity, list[int]]] = {}
-    changed = 0
-    for identity, entry in list(entries.items()):
-        if name not in entry.names or identity in keep:
+    restored = 0
+    for key, claim in _read_claims(cmd).items():
+        if key in keep or (claim.holders and name not in claim.holders):
             continue
-        if len(entry.names) > 1:
-            entry.names.discard(name)
+        others = tuple(holder for holder in claim.holders if holder != name)
+        if others:
+            _write_claim(cmd, key, Claim(claim.prior, others))
             continue
-        obj = identity[0]
-        if obj in present and obj not in located:
-            located[obj] = _object_indices(cmd, obj)
-        indices = located.get(obj, {}).get(identity, [])
-        if len(indices) == 1:
-            selection = _atom_selection((obj, indices[0]))
-            if entry.prior is None:
-                cmd.unset(_HELPER, selection)
-            else:
-                cmd.set(_HELPER, entry.prior, selection)
-            changed += 1
-        del entries[identity]
-    return changed
+        selection = _atom_selection(key)
+        if claim.prior == -1:
+            cmd.unset(_HELPER, selection)
+        else:
+            cmd.set(_HELPER, claim.prior, selection)
+        restored += 1
+        _write_claim(cmd, key, None)
+    return restored
 
 
 def reconcile_overrides(cmd: Any, name: str, atoms: Sequence[Atom]) -> int:  # noqa: ANN401
     """Make output ``name``'s backbone helper overrides those of ``atoms``.
 
-    Every needed atom whose identity already has an entry gains ``name`` before any PyMOL call,
-    so a failure in a later call cannot leave such an atom held only by another name, which
-    clearing that name would then restore under the published output. Then the atoms ``name`` no
-    longer needs are restored, and last the needed atoms without an entry are set. An atom needed
-    both before and after keeps its value and its recorded prior.
+    Every needed atom that is already claimed gains ``name`` before any other PyMOL call, so a
+    failure in a later call cannot leave such an atom held only by another name, which clearing
+    that name would then restore under the published output. Then the atoms ``name`` no longer
+    needs are restored, and last the needed atoms are set. An atom needed both before and after
+    keeps its value and its recorded prior.
 
-    :returns: The number of atoms whose helper value this call changed.
+    :returns: The number of atoms this call restored or claimed for the first time.
     """
-    entries: dict[AtomIdentity, OverrideEntry] = _session_registry(cmd)["entries"]
-    needed = {_atom_identity(a) for a in atoms}
-    for identity in needed:
-        if identity in entries:
-            entries[identity].names.add(name)
+    claims = _read_claims(cmd)
+    # A dict, not a set, so that the holder writes run in the atoms' order.
+    needed = dict.fromkeys(a.key for a in atoms)
+    for key in needed:
+        claim = claims.get(key)
+        if claim is not None and name not in claim.holders:
+            _write_claim(cmd, key, Claim(claim.prior, (*claim.holders, name)))
     return restore_overrides(cmd, name, keep=needed) + apply_overrides(cmd, name, atoms)
 
 
@@ -3295,9 +3274,6 @@ def apply_backbone_overrides(
             if anchor is not None:
                 for a in _override_atoms(s, anchor):
                     needed.setdefault(a.key, a)
-    # The name is recorded before any call, so that interactions_clear knows the registry speaks
-    # for it even when a call below fails part way.
-    _session_registry(cmd)["ran"].add(name)
     reconcile_overrides(cmd, name, list(needed.values()))
     return [a.label() for a in needed.values()]
 
@@ -3627,9 +3603,9 @@ def interactions_clear(name: str = "interactions", quiet: object = 0) -> None:
     """Remove what ``interactions`` drew under ``name`` and restore the backbone helper it changed.
 
     Objects with reserved names outside the group, and objects a user put into the group, are
-    never deleted; the latter are moved to the top level. The record of backbone changes lives in
-    this PyMOL process and is discarded when a session is loaded, so after a restart or a session
-    load the helper values are left as they are.
+    never deleted; the latter are moved to the top level. The record of backbone changes is kept
+    on the changed atoms, so it survives a .pse save and load, and copies made with ``create``
+    carry it too. An atom removed and re-created has no record, and its value is left as it is.
 
     :param name: The ``name`` the output was drawn with.
     :param quiet: 1 to suppress the summary line.
@@ -3644,10 +3620,8 @@ def interactions_clear(name: str = "interactions", quiet: object = 0) -> None:
     grouped = name in cmd.get_names("all")
     if grouped and cmd.get_type(name) != "object:group":
         raise CmdException(f"name {name!r} is an existing object that is not a group")
-    registry = _session_registry(cmd)
-    recorded = name in registry["ran"]
+    recorded = name_has_claims(cmd, name)
     restored = restore_overrides(cmd, name)
-    registry["ran"].discard(name)
     owned: list[str] = []
     if grouped:
         reserved = set(_reserved_names(name))
