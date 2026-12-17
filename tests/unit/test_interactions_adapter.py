@@ -1120,6 +1120,19 @@ def test_rerun_restores_the_atoms_the_new_rows_no_longer_need():
 
 
 @pytest.mark.usefixtures("inherited_settings")
+def test_rerun_keeps_the_atoms_both_runs_need():
+    m = load_script()
+    s = _backbone_structure()
+    stub = _session()
+    # The O path needs atoms 3, 8 and 9; the C path of ALA 30 needs 4 and 10.
+    m.apply_backbone_overrides(stub, "t", [_ix(m, "hbond", "good", 3, 6)], s)
+    stub.calls.clear()
+    m.apply_backbone_overrides(stub, "t", [_ix(m, "hbond", "good", 3, 6), _ix(m, "n_pi_star", "good", 4, 6)], s)
+    assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(4))), ("set", (HELPER, 0, _sel(10)))]
+    assert set(m._override_registry()["entries"]) == {("m", i) for i in (3, 8, 9, 4, 10)}
+
+
+@pytest.mark.usefixtures("inherited_settings")
 def test_shared_atom_restored_by_last_name():
     m = load_script()
     stub = _session()
@@ -1257,6 +1270,25 @@ def test_failed_override_restore_after_publish_keeps_new_output(monkeypatch):
     _assert_rerun_published(stub)
     assert registry["entries"] == {("m", 10): m.OverrideEntry(None, {"interactions"})}
     assert registry["ran"] == {"interactions"}
+
+
+@pytest.mark.usefixtures("inherited_settings")
+@pytest.mark.parametrize("held_by", [{"interactions", "b"}, {"b"}], ids=["shared-before", "shared-new"])
+def test_failed_override_set_keeps_a_later_shared_atom(monkeypatch, capsys, held_by):
+    m = load_script()
+    # Set call 1 is the staged object's dash_color, so call 2 is the helper set on atom 3, the
+    # first new atom; atom 9 (CA of ASP 29) comes later in the new rows and output b also holds it.
+    stub = _session(objects=dict(PREVIOUS_RUN), groups=dict(PREVIOUS_GROUPS), fail={"set": 2})
+    registry = _seed(m, (9, None, held_by), ran=("b",))
+    with pytest.raises(m.CmdException, match="injected set"):
+        _rerun_with_backbone_row(monkeypatch, stub)
+    assert registry["entries"] == {("m", 9): m.OverrideEntry(None, {"interactions", "b"})}
+    stub.calls.clear()
+    _clear(monkeypatch, stub, name="b")
+    # The published interactions output still needs atom 9, so clearing b must leave it alone.
+    assert _helper_calls(stub) == []
+    assert registry["entries"] == {("m", 9): m.OverrideEntry(None, {"interactions"})}
+    assert capsys.readouterr().out == "interactions_clear: restored 0 backbone atoms; no group b\n"
 
 
 def _clear(monkeypatch, stub, **kwargs):

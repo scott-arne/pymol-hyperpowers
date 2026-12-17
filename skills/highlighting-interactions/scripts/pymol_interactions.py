@@ -17,7 +17,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar, Union
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 try:
     from pymol import CmdException
@@ -3116,20 +3116,21 @@ def apply_overrides(cmd: Any, name: str, atoms: Sequence[AtomKey]) -> int:  # no
     return changed
 
 
-def restore_overrides(cmd: Any, name: str) -> int:  # noqa: ANN401
+def restore_overrides(cmd: Any, name: str, *, keep: Collection[AtomKey] = ()) -> int:  # noqa: ANN401
     """Release output ``name``'s backbone helper overrides, restoring atoms no other name needs.
 
     An atom that no longer exists is dropped from the registry without a call. An entry is
     dropped only after its ``cmd.unset`` or ``cmd.set`` returns, so a failure leaves that atom's
     entry as it was and the atoms before it restored.
 
+    :param keep: Atoms ``name`` still holds, which are neither released nor restored.
     :returns: The number of atoms whose helper value this call changed.
     """
     entries: dict[AtomKey, OverrideEntry] = _override_registry()["entries"]
     present = set(cmd.get_names("objects"))
     changed = 0
     for key, entry in list(entries.items()):
-        if name not in entry.names:
+        if name not in entry.names or key in keep:
             continue
         if len(entry.names) > 1:
             entry.names.discard(name)
@@ -3145,6 +3146,25 @@ def restore_overrides(cmd: Any, name: str) -> int:  # noqa: ANN401
     return changed
 
 
+def reconcile_overrides(cmd: Any, name: str, atoms: Sequence[AtomKey]) -> int:  # noqa: ANN401
+    """Make output ``name``'s backbone helper overrides those of ``atoms``.
+
+    Every needed atom that already has an entry gains ``name`` before any PyMOL call, so a
+    failure in a later call cannot leave such an atom held only by another name, which clearing
+    that name would then restore under the published output. Then the atoms ``name`` no longer
+    needs are restored, and last the needed atoms without an entry are set. An atom needed both
+    before and after keeps its value and its recorded prior.
+
+    :returns: The number of atoms whose helper value this call changed.
+    """
+    entries: dict[AtomKey, OverrideEntry] = _override_registry()["entries"]
+    needed = list(dict.fromkeys(atoms))
+    for key in needed:
+        if key in entries:
+            entries[key].names.add(name)
+    return restore_overrides(cmd, name, keep=set(needed)) + apply_overrides(cmd, name, needed)
+
+
 def apply_backbone_overrides(
     cmd: Any,  # noqa: ANN401
     name: str,
@@ -3155,8 +3175,7 @@ def apply_backbone_overrides(
 
     The helper hides a backbone atom's cartoon attachment unless it is told otherwise, so an
     atom in a drawn row, clash rows included, is set to 0 along with its path to CA. The previous
-    run's overrides for ``name`` are restored first, so an atom both runs need is restored and set
-    again, and its prior value is read afresh.
+    run's overrides for ``name`` are reconciled with the new ones by :func:`reconcile_overrides`.
 
     :returns: The labels of the atoms the rows need.
     """
@@ -3175,8 +3194,7 @@ def apply_backbone_overrides(
     # The name is recorded before any call, so that interactions_clear knows the registry speaks
     # for it even when a call below fails part way.
     _override_registry()["ran"].add(name)
-    restore_overrides(cmd, name)
-    apply_overrides(cmd, name, list(needed))
+    reconcile_overrides(cmd, name, list(needed))
     return [a.label() for a in needed.values()]
 
 
