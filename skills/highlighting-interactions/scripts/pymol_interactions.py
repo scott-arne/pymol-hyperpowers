@@ -10,6 +10,8 @@ from __future__ import annotations
 import math
 import re
 import secrets
+import sys
+import types
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar, Union
@@ -3028,67 +3030,154 @@ def draw(
     return drawn
 
 
-def _backbone_override(s: Structure, a: Atom) -> tuple[Atom, list[str]] | None:
-    """Return the backbone anchor atom of ``a`` and the names its path covers, or ``None``."""
+def _backbone_anchor(s: Structure, a: Atom) -> Atom | None:
+    """Return the backbone atom whose path covers ``a``, or ``None`` when ``a`` is off the backbone.
+
+    A hydrogen on a backbone N is covered by that N.
+    """
     if a.elem == "H":
-        anchor = next((n for n in s.heavy_neighbors(a) if n.is_protein and n.name == "N"), None)
-        return None if anchor is None else (anchor, ["N", "CA", "H"])
-    if not a.is_protein or a.name not in _BACKBONE_NAMES:
-        return None
-    paths = {"N": ["N", "CA", "H"], "O": ["O", "C", "CA"], "C": ["C", "CA"], "CA": ["CA"]}
-    return a, paths[a.name]
+        return next((n for n in s.heavy_neighbors(a) if n.is_protein and n.name == "N"), None)
+    return a if a.is_protein and a.name in _BACKBONE_NAMES else None
 
 
-def _override_selection(anchor: Atom, path: Sequence[str]) -> str:
-    obj, idx = anchor.key
-    here = f"({obj} and index {idx})"
-    nxt = f"((neighbor {here}) and name CA)"
+def _override_atoms(s: Structure, anchor: Atom) -> list[Atom]:
+    """Return ``anchor`` and its path to CA: N, CA and the H on N; O, C and CA; C and CA; CA."""
+
+    def named(atoms: Iterable[Atom], name: str) -> list[Atom]:
+        return [a for a in atoms if a.name == name]
+
     if anchor.name == "N":
-        return f"({here} or {nxt} or ((neighbor {here}) and elem H))"
+        return [anchor, *named(s.heavy_neighbors(anchor), "CA"), *s.hydrogens(anchor)]
     if anchor.name == "O":
-        carbon = f"((neighbor {here}) and name C)"
-        return f"({here} or {carbon} or ((neighbor {carbon}) and name CA))"
+        carbons = named(s.heavy_neighbors(anchor), "C")
+        return [anchor, *carbons, *(ca for c in carbons for ca in named(s.heavy_neighbors(c), "CA"))]
     if anchor.name == "C":
-        return f"({here} or {nxt})"
-    return here if path == ["CA"] else nxt
+        return [anchor, *named(s.heavy_neighbors(anchor), "CA")]
+    return [anchor]
+
+
+# The registry outlives the module: ``run`` on the script file executes it again as a new module,
+# and the overrides it set earlier must still be restorable.
+_STATE_MODULE = "pymol_interactions_state"
+_HELPER = "cartoon_side_chain_helper"
+
+
+@dataclass
+class OverrideEntry:
+    """One atom whose backbone helper the command set to 0.
+
+    :ivar prior: The atom's own value before the first run that set it, or ``None`` when it had none.
+    :ivar names: The output names whose rows need the atom.
+    """
+
+    prior: int | None
+    names: set[str]
+
+
+def _override_registry() -> dict[str, Any]:
+    """Return the registry of backbone helper overrides shared by every output name in this process.
+
+    It holds ``entries``, mapping each atom key to its :class:`OverrideEntry`, and ``ran``, the
+    output names whose overrides it records. It is lost when PyMOL restarts or loads a session.
+    """
+    state = sys.modules.get(_STATE_MODULE)
+    if state is None:
+        state = types.ModuleType(_STATE_MODULE, "Backbone helper overrides of the interactions command.")
+        vars(state)["registry"] = {"entries": {}, "ran": set()}
+        sys.modules[_STATE_MODULE] = state
+    registry: dict[str, Any] = state.registry
+    return registry
+
+
+def _atom_selection(key: AtomKey) -> str:
+    return f"({key[0]} and index {key[1]})"
+
+
+def apply_overrides(cmd: Any, name: str, atoms: Sequence[AtomKey]) -> int:  # noqa: ANN401
+    """Set the backbone helper to 0 on ``atoms`` for output ``name`` and record them.
+
+    An atom another name already set is only recorded. A new atom's own value is read first and
+    its entry is written only after ``cmd.set`` returns, so a failure leaves the registry matching
+    the calls that succeeded.
+
+    :returns: The number of atoms whose helper value this call changed.
+    """
+    entries: dict[AtomKey, OverrideEntry] = _override_registry()["entries"]
+    changed = 0
+    for key in dict.fromkeys(atoms):
+        entry = entries.get(key)
+        if entry is not None:
+            entry.names.add(name)
+            continue
+        prior = atom_setting(cmd, _HELPER, key[0], key[1])
+        cmd.set(_HELPER, 0, _atom_selection(key))
+        entries[key] = OverrideEntry(prior, {name})
+        changed += 1
+    return changed
+
+
+def restore_overrides(cmd: Any, name: str) -> int:  # noqa: ANN401
+    """Release output ``name``'s backbone helper overrides, restoring atoms no other name needs.
+
+    An atom that no longer exists is dropped from the registry without a call. An entry is
+    dropped only after its ``cmd.unset`` or ``cmd.set`` returns, so a failure leaves that atom's
+    entry as it was and the atoms before it restored.
+
+    :returns: The number of atoms whose helper value this call changed.
+    """
+    entries: dict[AtomKey, OverrideEntry] = _override_registry()["entries"]
+    present = set(cmd.get_names("objects"))
+    changed = 0
+    for key, entry in list(entries.items()):
+        if name not in entry.names:
+            continue
+        if len(entry.names) > 1:
+            entry.names.discard(name)
+            continue
+        selection = _atom_selection(key)
+        if key[0] in present and cmd.count_atoms(selection) > 0:
+            if entry.prior is None:
+                cmd.unset(_HELPER, selection)
+            else:
+                cmd.set(_HELPER, entry.prior, selection)
+            changed += 1
+        del entries[key]
+    return changed
 
 
 def apply_backbone_overrides(
     cmd: Any,  # noqa: ANN401
+    name: str,
     rows: Sequence[Interaction],
-    drawn: Mapping[int, str | None],
     s: Structure,
 ) -> list[str]:
-    """Turn the side-chain helper off for backbone atoms in drawn rows, clash rows included.
+    """Replace output ``name``'s backbone helper overrides with those its new rows need.
 
     The helper hides a backbone atom's cartoon attachment unless it is told otherwise, so an
-    atom that takes part in a drawn interaction is set along with its path to CA.
+    atom in a drawn row, clash rows included, is set to 0 along with its path to CA. The previous
+    run's overrides for ``name`` are restored first, so an atom both runs need is restored and set
+    again, and its prior value is read afresh.
 
-    :returns: The labels of the atoms that were set.
+    :returns: The labels of the atoms the rows need.
     """
-    changed: list[str] = []
-    done: set[tuple[AtomKey, str]] = set()
-    for i, row in enumerate(rows):
-        if drawn.get(i) is None or row.grade not in _OVERRIDE_GRADES:
+    needed: dict[AtomKey, Atom] = {}
+    for row in rows:
+        # Every row with one of these grades is drawn; Poor and ungraded rows are hidden or absent.
+        if row.grade not in _OVERRIDE_GRADES:
             continue
         for end in (row.end1, row.end2):
             if isinstance(end, Centroid):
                 continue
-            found = _backbone_override(s, s.get(end))
-            if found is None:
-                continue
-            anchor, path = found
-            if (anchor.key, anchor.name) in done:
-                continue
-            done.add((anchor.key, anchor.name))
-            cmd.set("cartoon_side_chain_helper", 0, _override_selection(anchor, path))
-            prefix = f"{anchor.chain}/{anchor.resn} {anchor.resi}/"
-            names = [n for n in path if n != "H"]
-            labels = [prefix + n for n in names]
-            if "H" in path:
-                labels.extend(h.label() for h in s.hydrogens(anchor))
-            changed.extend(label for label in labels if label not in changed)
-    return changed
+            anchor = _backbone_anchor(s, s.get(end))
+            if anchor is not None:
+                for a in _override_atoms(s, anchor):
+                    needed.setdefault(a.key, a)
+    # The name is recorded before any call, so that interactions_clear knows the registry speaks
+    # for it even when a call below fails part way.
+    _override_registry()["ran"].add(name)
+    restore_overrides(cmd, name)
+    apply_overrides(cmd, name, list(needed))
+    return [a.label() for a in needed.values()]
 
 
 def _format_measures(measures: Mapping[str, float]) -> str:
@@ -3223,12 +3312,56 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
     for cls in chosen:
         detect = DETECTORS[cls]
         rows.extend(detect(s, grid, heavy=use_heavy) if cls in _HEAVY_CLASSES else detect(s, grid))
-    drawn = draw(cmd, name, rows, s)
-    changed = apply_backbone_overrides(cmd, rows, drawn, s)
+    changed: list[str] = []
+    drawn = draw(cmd, name, rows, s, lambda: changed.extend(apply_backbone_overrides(cmd, name, rows, s)))
     extras = ["Backbone helper overrides: " + (", ".join(changed) if changed else "none")]
     if not be_quiet:
         print(format_table(rows, drawn, extras, s))
     return [to_dict(row, drawn[i], s) for i, row in enumerate(rows)]
+
+
+def interactions_clear(name: str = "interactions", quiet: object = 0) -> None:
+    """Remove what ``interactions`` drew under ``name`` and restore the backbone helper it changed.
+
+    Objects with reserved names outside the group, and objects a user put into the group, are
+    never deleted; the latter are moved to the top level. The record of backbone changes lives in
+    this PyMOL process, so after a restart or a session load the helper values are left as they are.
+
+    :param name: The ``name`` the output was drawn with.
+    :param quiet: 1 to suppress the summary line.
+    :raises CmdException: When ``name`` is not letters, digits and underscores starting with a
+        non-digit, or names an existing object that is not a group.
+    """
+    from pymol import cmd
+
+    be_quiet = parse_flag(quiet, "quiet")
+    if not isinstance(name, str) or _NAME_PATTERN.fullmatch(name) is None:
+        raise CmdException("name must be letters, digits and underscores, not starting with a digit")
+    grouped = name in cmd.get_names("all")
+    if grouped and cmd.get_type(name) != "object:group":
+        raise CmdException(f"name {name!r} is an existing object that is not a group")
+    registry = _override_registry()
+    recorded = name in registry["ran"]
+    restored = restore_overrides(cmd, name)
+    registry["ran"].discard(name)
+    owned: list[str] = []
+    if grouped:
+        reserved = set(_reserved_names(name))
+        owned = [obj for obj in group_members(cmd, name) if obj in reserved and _is_own_output(cmd, name, obj)]
+        _release_foreign_members(cmd, name, owned)
+        for obj in owned:
+            cmd.delete(obj)
+        cmd.delete(name)
+    if be_quiet:
+        return
+    if not grouped and not recorded:
+        print(f"interactions_clear: nothing to clear for {name}")
+        return
+    done = f"deleted {len(owned)} objects and group {name}" if grouped else f"no group {name}"
+    line = f"interactions_clear: restored {restored} backbone atoms; {done}"
+    if not recorded:
+        line += f"; no record of backbone changes for {name}, so they were left as they are"
+    print(line)
 
 
 try:
@@ -3237,3 +3370,4 @@ except ImportError:
     pass
 else:
     _pymol_cmd.extend("interactions", interactions)
+    _pymol_cmd.extend("interactions_clear", interactions_clear)

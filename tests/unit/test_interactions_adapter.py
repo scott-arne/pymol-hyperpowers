@@ -985,8 +985,13 @@ def _backbone_structure():
         atom(4, "C", (9, 0, 0), side=2, name="C", resn="ALA", resi="30", chain="B", protein=True),
         atom(5, "O", (13, 0, 0), side=2, name="OD1", resn="ASP", resi="31", chain="B", protein=True),
         atom(6, "N", (17, 0, 0), side=1, name="N", resn="LIG", resi="1", chain="A"),
+        atom(7, "C", (0, -1.5, 0), side=0, name="CA", resn="GLY", resi="27", chain="B", protein=True),
+        atom(8, "C", (5, -1.2, 0), side=0, name="C", resn="ASP", resi="29", chain="B", protein=True),
+        atom(9, "C", (5, -2.7, 0), side=0, name="CA", resn="ASP", resi="29", chain="B", protein=True),
+        atom(10, "C", (9, -1.5, 0), side=0, name="CA", resn="ALA", resi="30", chain="B", protein=True),
     ]
-    bond(atoms, 0, 1)
+    for i, j in ((0, 1), (0, 6), (2, 7), (7, 8), (3, 9)):
+        bond(atoms, i, j)
     return load_script().Structure(atoms)
 
 
@@ -994,6 +999,25 @@ def _ix(m, kind, grade, k1, k2):
     return m.Interaction(kind, grade, ("a",), ("b",), {"h_a": 2.0}, "", ("m", k1), ("m", k2))
 
 
+HELPER = "cartoon_side_chain_helper"
+
+
+def _sel(index):
+    return f"(m and index {index})"
+
+
+def _helper_calls(stub):
+    """The ``set`` and ``unset`` calls on the backbone helper, as (method, args)."""
+    return [(c[0], c[1]) for c in stub.calls if c[0] in ("set", "unset") and c[1][0] == HELPER]
+
+
+@pytest.fixture
+def inherited_settings(monkeypatch):
+    """Report every atom as having no own helper value, since the stub cannot run the scratch-copy probe."""
+    monkeypatch.setattr(load_script(), "atom_setting", lambda cmd, setting, obj, index: None)
+
+
+@pytest.mark.usefixtures("inherited_settings")
 def test_backbone_overrides_paths():
     m = load_script()
     s = _backbone_structure()
@@ -1002,46 +1026,41 @@ def test_backbone_overrides_paths():
         _ix(m, "hbond", "medium", 3, 6),  # backbone O; the ligand N is not protein
         _ix(m, "n_pi_star", "good", 4, 6),  # backbone C
     ]
-    drawn = {0: "t_hbond", 1: "t_hbond", 2: "t_n_pi_star"}
     stub = StubCmd()
-    changed = m.apply_backbone_overrides(stub, rows, drawn, s)
-    sets = [c for c in stub.calls if c[0] == "set"]
-    assert all(c[1][:2] == ("cartoon_side_chain_helper", 0) for c in sets)
-    selections = " ".join(c[1][2] for c in sets)
-    for expected in ("name CA", "name C", "elem H", "index 1", "index 3", "index 4"):
-        assert expected in selections
-    assert "B/GLY 27/N" in changed
-    assert "B/GLY 27/CA" in changed
-    assert "B/GLY 27/H" in changed
-    assert "B/ASP 29/O" in changed
-    assert "B/ASP 29/C" in changed
-    assert "B/ASP 29/CA" in changed
-    assert "B/ALA 30/C" in changed
-    assert "B/ALA 30/CA" in changed
-    assert not any("LIG" in label or "OD1" in label for label in changed)
-    assert len(changed) == len(set(changed))
+    changed = m.apply_backbone_overrides(stub, "t", rows, s)
+    # N path: N, CA and the H on N; O path: O, C and CA; C path: C and CA.
+    assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(i))) for i in (1, 7, 2, 3, 8, 9, 4, 10)]
+    assert changed == [
+        "B/GLY 27/N",
+        "B/GLY 27/CA",
+        "B/GLY 27/H",
+        "B/ASP 29/O",
+        "B/ASP 29/C",
+        "B/ASP 29/CA",
+        "B/ALA 30/C",
+        "B/ALA 30/CA",
+    ]
 
 
+@pytest.mark.usefixtures("inherited_settings")
 @pytest.mark.parametrize("grade", ["bad", "ugly"])
 def test_backbone_overrides_include_drawn_clash_grades(grade):
     m = load_script()
     s = _backbone_structure()
     rows = [_ix(m, "clash", grade, 3, 6)]  # backbone O against the ligand N
     stub = StubCmd()
-    changed = m.apply_backbone_overrides(stub, rows, {0: "t_clash"}, s)
-    assert "B/ASP 29/O" in changed
-    assert "B/ASP 29/CA" in changed
-    assert any(c[0] == "set" and c[1][:2] == ("cartoon_side_chain_helper", 0) for c in stub.calls)
+    changed = m.apply_backbone_overrides(stub, "t", rows, s)
+    assert changed == ["B/ASP 29/O", "B/ASP 29/C", "B/ASP 29/CA"]
+    assert ("set", (HELPER, 0, _sel(3))) in _helper_calls(stub)
 
 
 def test_backbone_overrides_skip_poor_undrawn_and_side_chain():
     m = load_script()
     s = _backbone_structure()
     rows = [_ix(m, "hbond", "poor", 1, 6), _ix(m, "metal", "ungraded", 3, 6), _ix(m, "hbond", "good", 5, 6)]
-    drawn = {0: "t_hbond_poor", 1: None, 2: "t_hbond"}
     stub = StubCmd()
-    assert m.apply_backbone_overrides(stub, rows, drawn, s) == []
-    assert not stub.calls
+    assert m.apply_backbone_overrides(stub, "t", rows, s) == []
+    assert _helper_calls(stub) == []
 
 
 def test_backbone_overrides_skip_hydrogen_off_backbone_n():
@@ -1054,7 +1073,240 @@ def test_backbone_overrides_skip_hydrogen_off_backbone_n():
     bond(atoms, 0, 1)
     s = m.Structure(atoms)
     stub = StubCmd()
-    assert m.apply_backbone_overrides(stub, [_ix(m, "hbond", "good", 2, 3)], {0: "t_hbond"}, s) == []
+    assert m.apply_backbone_overrides(stub, "t", [_ix(m, "hbond", "good", 2, 3)], s) == []
+
+
+def _session(**kwargs):
+    """A session holding molecule ``m``, in which every ``(m and index N)`` selection matches one atom."""
+    objects = {"m": "object:molecule", **kwargs.pop("objects", {})}
+    return StubCmd({"has:m and index": 1}, objects=objects, **kwargs)
+
+
+def _seed(m, *entries, ran=()):
+    """Write ``(index, prior, names)`` entries for atoms of ``m`` into the registry, in order."""
+    registry = m._override_registry()
+    for index, prior, names in entries:
+        registry["entries"][("m", index)] = m.OverrideEntry(prior, set(names))
+    registry["ran"].update(ran)
+    return registry
+
+
+STATE_MODULE = "pymol_interactions_state"
+
+
+@pytest.fixture(autouse=True)
+def fresh_override_registry():
+    """Give each test an empty override registry, since it lives in ``sys.modules`` across loads."""
+    saved = sys.modules.pop(STATE_MODULE, None)
+    yield
+    sys.modules.pop(STATE_MODULE, None)
+    if saved is not None:
+        sys.modules[STATE_MODULE] = saved
+
+
+@pytest.mark.usefixtures("inherited_settings")
+def test_rerun_restores_the_atoms_the_new_rows_no_longer_need():
+    m = load_script()
+    s = _backbone_structure()
+    stub = _session()
+    m.apply_backbone_overrides(stub, "t", [_ix(m, "hbond", "good", 3, 6)], s)
+    stub.calls.clear()
+    m.apply_backbone_overrides(stub, "t", [_ix(m, "n_pi_star", "good", 4, 6)], s)
+    restored = [("unset", (HELPER, _sel(i))) for i in (3, 8, 9)]
+    assert _helper_calls(stub) == [*restored, ("set", (HELPER, 0, _sel(4))), ("set", (HELPER, 0, _sel(10)))]
+    registry = m._override_registry()
+    assert set(registry["entries"]) == {("m", 4), ("m", 10)}
+    assert registry["ran"] == {"t"}
+
+
+@pytest.mark.usefixtures("inherited_settings")
+def test_shared_atom_restored_by_last_name():
+    m = load_script()
+    stub = _session()
+    assert m.apply_overrides(stub, "a", [("m", 1)]) == 1
+    assert m.apply_overrides(stub, "b", [("m", 1)]) == 0
+    assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(1)))]
+    stub.calls.clear()
+    assert m.restore_overrides(stub, "a") == 0
+    assert _helper_calls(stub) == []
+    assert m._override_registry()["entries"][("m", 1)].names == {"b"}
+    assert m.restore_overrides(stub, "b") == 1
+    assert _helper_calls(stub) == [("unset", (HELPER, _sel(1)))]
+    assert m._override_registry()["entries"] == {}
+
+
+def test_prior_value_comes_back(monkeypatch):
+    m = load_script()
+    monkeypatch.setattr(m, "atom_setting", lambda cmd, setting, obj, index: 1)
+    stub = _session()
+    m.apply_overrides(stub, "a", [("m", 1)])
+    assert m._override_registry()["entries"][("m", 1)].prior == 1
+    stub.calls.clear()
+    assert m.restore_overrides(stub, "a") == 1
+    assert _helper_calls(stub) == [("set", (HELPER, 1, _sel(1)))]
+
+
+def test_restore_drops_the_entry_of_a_missing_atom():
+    m = load_script()
+    stub = StubCmd(objects={"m": "object:molecule"})
+    _seed(m, (1, None, {"a"}), (2, None, {"a"}))
+    stub.counts = {_sel(1): 0, _sel(2): 1}
+    assert m.restore_overrides(stub, "a") == 1
+    assert _helper_calls(stub) == [("unset", (HELPER, _sel(2)))]
+    assert m._override_registry()["entries"] == {}
+
+
+@pytest.mark.usefixtures("inherited_settings")
+@pytest.mark.parametrize("failing", [1, 2])
+def test_failed_apply_leaves_entry_unchanged(failing):
+    m = load_script()
+    stub = _session(fail={"set": failing})
+    with pytest.raises(m.CmdException, match="injected set"):
+        m.apply_overrides(stub, "a", [("m", 1), ("m", 2)])
+    entries = m._override_registry()["entries"]
+    assert ("m", failing) not in entries
+    if failing == 2:
+        assert entries[("m", 1)] == m.OverrideEntry(None, {"a"})
+
+
+@pytest.mark.parametrize(("prior", "method"), [(None, "unset"), (1, "set")])
+def test_failed_restore_after_shared_entry(prior, method):
+    m = load_script()
+    stub = _session(fail={method: 1})
+    entries = _seed(m, (1, None, {"a", "b"}), (2, prior, {"a"}))["entries"]
+    with pytest.raises(m.CmdException, match=f"injected {method}"):
+        m.restore_overrides(stub, "a")
+    assert entries[("m", 1)] == m.OverrideEntry(None, {"b"})
+    assert entries[("m", 2)] == m.OverrideEntry(prior, {"a"})
+
+
+@pytest.mark.parametrize(("prior_p", "prior_q"), [(None, None), (1, None), (None, 1)])
+@pytest.mark.parametrize("failing", ["P", "Q"])
+def test_failed_restore_after_committed_restore(prior_p, prior_q, failing):
+    m = load_script()
+
+    # P is restored first, then Q; the failing atom's call is the n-th call of its method.
+    methods = ["unset" if prior is None else "set" for prior in (prior_p, prior_q)]
+    n = 0 if failing == "P" else 1
+    stub = _session(fail={methods[n]: methods[: n + 1].count(methods[n])})
+    entries = _seed(m, (1, prior_p, {"a"}), (2, prior_q, {"a"}))["entries"]
+    with pytest.raises(m.CmdException, match="injected"):
+        m.restore_overrides(stub, "a")
+    selections = [args[-1] for _, args in _helper_calls(stub)]
+    assert entries[("m", 2)] == m.OverrideEntry(prior_q, {"a"})
+    if failing == "Q":
+        assert selections == [_sel(1), _sel(2)]
+        assert ("m", 1) not in entries
+    else:
+        assert selections == [_sel(1)]
+        assert entries[("m", 1)] == m.OverrideEntry(prior_p, {"a"})
+
+
+def _clear(monkeypatch, stub, **kwargs):
+    m = load_script()
+    monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
+    m.interactions_clear(**kwargs)
+
+
+def test_clear_deletes_owned_and_releases_foreign(monkeypatch):
+    stub = _session(
+        objects={
+            "interactions": "object:group",
+            "interactions_hbond": "object:measurement",
+            "mine": "object:molecule",
+            "interactions_old": "object:molecule",
+        },
+        groups={"interactions_hbond": "interactions", "mine": "interactions"},
+    )
+    _clear(monkeypatch, stub, quiet=1)
+    assert set(stub.objects) == {"m", "mine", "interactions_old"}
+    assert "mine" not in stub.groups
+    deleted = [c[1][0] for c in stub.calls if c[0] == "delete"]
+    assert deleted == ["interactions_hbond", "interactions"]
+
+
+def test_clear_leaves_a_reserved_name_outside_the_group(monkeypatch):
+    stub = _session(
+        objects={
+            "interactions": "object:group",
+            "interactions_pi_pi": "object:measurement",
+            "interactions_hbond": "object:molecule",
+        },
+        groups={"interactions_pi_pi": "interactions"},
+    )
+    _clear(monkeypatch, stub, quiet=1)
+    assert set(stub.objects) == {"m", "interactions_hbond"}
+
+
+OUTPUT = {
+    "interactions": "object:group",
+    "interactions_hbond": "object:measurement",
+    "interactions_pi_pi": "object:measurement",
+}
+OUTPUT_GROUPS = {"interactions_hbond": "interactions", "interactions_pi_pi": "interactions"}
+RESTORED = "interactions_clear: restored 3 backbone atoms"
+NO_RECORD = "; no record of backbone changes for interactions, so they were left as they are"
+
+
+@pytest.mark.parametrize(
+    ("grouped", "recorded", "expected"),
+    [
+        (True, True, f"{RESTORED}; deleted 2 objects and group interactions"),
+        (False, False, "interactions_clear: nothing to clear for interactions"),
+        (
+            True,
+            False,
+            f"interactions_clear: restored 0 backbone atoms; deleted 2 objects and group interactions{NO_RECORD}",
+        ),
+        (False, True, f"{RESTORED}; no group interactions"),
+    ],
+)
+def test_clear_messages(monkeypatch, capsys, grouped, recorded, expected):
+    m = load_script()
+    stub = _session(objects=dict(OUTPUT) if grouped else {}, groups=dict(OUTPUT_GROUPS) if grouped else {})
+    if recorded:
+        _seed(m, *((i, None, {"interactions"}) for i in (1, 2, 3)), ran={"interactions"})
+    _clear(monkeypatch, stub)
+    assert capsys.readouterr().out == expected + "\n"
+    assert m._override_registry()["entries"] == {}
+    assert "interactions" not in m._override_registry()["ran"]
+
+
+def test_clear_quiet_prints_nothing(monkeypatch, capsys):
+    stub = _session(objects=dict(OUTPUT), groups=dict(OUTPUT_GROUPS))
+    _clear(monkeypatch, stub, quiet="1")
+    assert capsys.readouterr().out == ""
+
+
+def test_clear_refuses_a_non_group_name(monkeypatch):
+    m = load_script()
+    stub = _session(objects={"interactions": "object:molecule"})
+    entries = _seed(m, (1, None, {"interactions"}), ran={"interactions"})["entries"]
+    with pytest.raises(m.CmdException, match="not a group"):
+        _clear(monkeypatch, stub)
+    assert stub.calls == []
+    assert entries == {("m", 1): m.OverrideEntry(None, {"interactions"})}
+
+
+@pytest.mark.parametrize("name", ["*", "a b", "1abc", "a)"])
+def test_clear_refuses_an_unsafe_name(monkeypatch, name):
+    m = load_script()
+    stub = _session()
+    with pytest.raises(m.CmdException, match="letters, digits and underscores"):
+        _clear(monkeypatch, stub, name=name)
+    assert stub.calls == []
+
+
+def test_registry_survives_reloading_the_script(monkeypatch):
+    m = load_script()
+    _seed(m, (1, 1, {"a"}), ran={"a"})
+    monkeypatch.delitem(sys.modules, m.__name__)
+    reloaded = load_script()
+    assert reloaded is not m
+    registry = reloaded._override_registry()
+    assert set(registry["entries"]) == {("m", 1)}
+    assert registry["entries"][("m", 1)].prior == 1
+    assert registry["ran"] == {"a"}
 
 
 def _ring(first, center, side, resn, resi):
