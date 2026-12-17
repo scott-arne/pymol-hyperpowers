@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ def run_pymol(script: str, tmp_path: Path, timeout: float = 120) -> str:
     """Run ``script`` with ``pymol -cqk`` and return everything PyMOL printed.
 
     :param script: Python source, run by PyMOL with its own interpreter.
-    :param tmp_path: A directory for ``probe.py`` and the output file.
+    :param tmp_path: A directory for ``probe.py``, the output file and PyMOL's temporary files.
     :param timeout: Seconds to wait before the process is killed.
     :returns: The combined stdout and stderr text.
     :raises AssertionError: When PyMOL exits with a nonzero status, with its output in the message.
@@ -29,6 +30,8 @@ def run_pymol(script: str, tmp_path: Path, timeout: float = 120) -> str:
         status = subprocess.run(
             [str(pymol_executable()), "-cqk", str(path)],
             stdin=subprocess.DEVNULL,
+            # A table longer than the output budget spills to the temporary directory; keep it here.
+            env={**os.environ, "TMPDIR": str(tmp_path)},
             stdout=out,
             stderr=subprocess.STDOUT,
             timeout=timeout,

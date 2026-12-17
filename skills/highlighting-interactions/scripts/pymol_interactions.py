@@ -8,12 +8,16 @@ imports with no PyMOL present so that the classifier can be tested on its own.
 from __future__ import annotations
 
 import math
+import os
 import re
 import secrets
 import sys
+import tempfile
+import time
 import types
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, Union
 
 if TYPE_CHECKING:
@@ -3286,14 +3290,27 @@ def format_table(
             cells = [line[c].ljust(widths[c]) for c in range(6)] + [line[6]]
             lines.append("  ".join(cells).rstrip())
         lines.append("")
-        for kind in CLASS_ORDER:
-            of_kind = [r for r in rows if r.kind == kind]
-            if of_kind:
-                present = {r.grade for r in of_kind}
-                counts = ", ".join(f"{g} {sum(r.grade == g for r in of_kind)}" for g in _grades_for(kind, present))
-                lines.append(f"{kind}: {counts}")
+        lines.extend(_count_lines(rows))
     else:
         lines.append("No interactions found.")
+    lines.extend(_closing_lines(rows, extras, s))
+    return "\n".join(lines)
+
+
+def _count_lines(rows: Sequence[Interaction]) -> list[str]:
+    lines = []
+    for kind in CLASS_ORDER:
+        of_kind = [r for r in rows if r.kind == kind]
+        if of_kind:
+            present = {r.grade for r in of_kind}
+            counts = ", ".join(f"{g} {sum(r.grade == g for r in of_kind)}" for g in _grades_for(kind, present))
+            lines.append(f"{kind}: {counts}")
+    return lines
+
+
+def _closing_lines(rows: Sequence[Interaction], extras: Sequence[str], s: Structure) -> list[str]:
+    """Return the clash radii note, ``extras`` and the hydrogens line, which end the table and the summary."""
+    lines = []
     if any(r.kind == "clash" for r in rows):
         lines.append("clash ratios use PyMOL's vdW radii, not Maestro's")
     lines.extend(extras)
@@ -3302,7 +3319,92 @@ def format_table(
     lines.append(
         f"hydrogens: {s.hydrogen_mode}; {heavy_rows} rows graded from heavy atoms; {virtual_rows} rows with a virtual H"
     )
-    return "\n".join(lines)
+    return lines
+
+
+def _overrides_line(overrides: Sequence[str]) -> str:
+    return "Backbone helper overrides: " + (", ".join(overrides) if overrides else "none")
+
+
+def format_summary(
+    rows: Sequence[Interaction],
+    drawn: Mapping[int, str | None],
+    overrides: Sequence[str],
+    s: Structure,
+    path: str,
+) -> str:
+    """Render the lines printed in place of a table that was written to ``path``.
+
+    :param rows: The detector rows.
+    :param drawn: The object name of each row by position, from :func:`draw`.
+    :param overrides: The labels of the backbone atoms whose helper the run set.
+    :param s: The structure the run read.
+    :param path: The absolute path of the file that holds the table.
+    """
+    table = format_table(rows, drawn, [_overrides_line(overrides)], s)
+    head = (
+        f"Table: {len(rows)} rows, {len(table)} characters, more than this output allows; full table written to {path}"
+    )
+    tail = [f"Backbone overrides: {len(overrides)} atoms (listed in the file)"]
+    return "\n".join([head, *_count_lines(rows), *_closing_lines(rows, tail, s)])
+
+
+_OUTPUT_LIMIT_VARIABLE = "PYMOL_HP_MAX_OUTPUT_CHARS"
+_DEFAULT_OUTPUT_LIMIT = 8000.0
+# The echoed command and PyMOL's warnings share the output with the table.
+_OUTPUT_HEADROOM = 1000
+
+
+def output_budget() -> int:
+    """Return how many characters of table fit in the output ``do`` returns for one request.
+
+    The limit is read the way the plugin's ``max_output_chars`` reads it, at call time so that a
+    change made inside PyMOL counts. The script does not import the plugin, which this PyMOL may
+    not have loaded. A non-finite value, which the plugin cannot convert, gives the default.
+
+    :returns: The limit minus the room kept for the rest of the output, floored at 0.
+    """
+    try:
+        limit = float(os.environ.get(_OUTPUT_LIMIT_VARIABLE, "").strip())
+    except ValueError:
+        limit = _DEFAULT_OUTPUT_LIMIT
+    if not math.isfinite(limit):
+        limit = _DEFAULT_OUTPUT_LIMIT
+    return max(int(limit) - _OUTPUT_HEADROOM, 0)
+
+
+def _write_table(table: str, path: Path, *, new: bool = False) -> str | None:
+    """Write ``table`` to ``path``, which must not exist when ``new``.
+
+    :returns: The ``could not write`` line when writing failed, otherwise ``None``.
+    :raises FileExistsError: When ``new`` and ``path`` exists.
+    """
+    try:
+        with path.open("x" if new else "w", encoding="utf-8") as handle:
+            handle.write(table)
+    except FileExistsError:
+        # Only exclusive creation raises this; the caller picks the next name.
+        raise
+    except OSError as error:
+        return f"could not write {path}: {error.strerror or error}"
+    return None
+
+
+def _write_new_table(table: str, name: str) -> tuple[Path, str | None]:
+    """Write ``table`` to a new file in the temporary directory, named after ``name`` and the time.
+
+    Exclusive creation, not an existence check, picks the suffix, so two runs never share a file.
+
+    :returns: The path and the ``could not write`` line, or ``None`` when the write succeeded.
+    """
+    stem = f"pymol-interactions-{name}-{time.strftime('%Y%m%d-%H%M%S', time.localtime())}"
+    n = 1
+    while True:
+        path = Path(tempfile.gettempdir()) / (f"{stem}.txt" if n == 1 else f"{stem}-{n}.txt")
+        try:
+            return path, _write_table(table, path, new=True)
+        except FileExistsError:
+            n += 1
 
 
 def to_dict(row: Interaction, obj: str | None, s: Structure) -> dict[str, Any]:
@@ -3328,21 +3430,27 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
     heavy: object = 0,
     quiet: object = 0,
     hydrogens: object = "auto",
+    out: str = "",
 ) -> list[dict[str, Any]]:
     """Classify, grade and draw the non-covalent interactions between two selections.
+
+    A table longer than the output budget (:func:`output_budget`) is written to a file, and a
+    summary naming it is printed in its place.
 
     :param sel1: The first selection, for example a ligand.
     :param sel2: The second selection, for example its binding site.
     :param classes: A ``+``-separated list of class names, ``default`` or ``all``.
     :param name: The prefix of every object made, and the group that holds them.
     :param heavy: 1 to draw donor dashes from the heavy atom instead of the hydrogen.
-    :param quiet: 1 to suppress the printed table.
+    :param quiet: 1 to print nothing; ``out`` is still written, and no automatic file is.
     :param hydrogens: ``auto``, ``explicit`` or ``heavy``; ``heavy`` reads the structure without
         hydrogens, so every class works from heavy atoms.
+    :param out: A file to write the table to, relative to the working directory; empty for none.
+        A long table goes here in place of an automatic file in the temporary directory.
     :returns: One dict per interaction, with the keys ``class``, ``grade``, ``atoms1``,
         ``atoms2``, ``via``, ``measures``, ``note``, ``drawn`` and ``object``.
     :raises CmdException: On a bad argument or ``name``, an empty or overlapping selection, or an
-        unknown class.
+        unknown class; and with ``quiet``, after drawing, when ``out`` cannot be written.
     """
     from pymol import cmd
 
@@ -3360,9 +3468,25 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
         rows.extend(detect(s, grid, heavy=use_heavy) if cls in _HEAVY_CLASSES else detect(s, grid))
     changed: list[str] = []
     drawn = draw(cmd, name, rows, s, lambda: changed.extend(apply_backbone_overrides(cmd, name, rows, s)))
-    extras = ["Backbone helper overrides: " + (", ".join(changed) if changed else "none")]
-    if not be_quiet:
-        print(format_table(rows, drawn, extras, s))
+    table = format_table(rows, drawn, [_overrides_line(changed)], s)
+    target = Path(out.strip()).absolute() if out.strip() else None
+    # A quiet run prints nothing, so its table never needs an automatic file.
+    spill = not be_quiet and len(table) > output_budget()
+    path, failure = target, None
+    if target is not None:
+        failure = _write_table(table, target)
+    elif spill:
+        path, failure = _write_new_table(table, name)
+    if be_quiet:
+        if failure is not None:
+            # Raised, not printed, so that a quiet caller still learns its file is missing.
+            raise CmdException(failure)
+    elif failure is not None:
+        print(f"{failure}\n{table}")
+    elif spill:
+        print(format_summary(rows, drawn, changed, s, str(path)))
+    else:
+        print(table)
     return [to_dict(row, drawn[i], s) for i, row in enumerate(rows)]
 
 

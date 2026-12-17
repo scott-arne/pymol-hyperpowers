@@ -1,6 +1,8 @@
 import math
 import sys
+import time
 import types
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1599,3 +1601,193 @@ def test_group_members_does_not_serialise_non_members():
     queried = [q.removeprefix("get_session:") for q in stub.queries if q.startswith("get_session:")]
     assert queried == ["g"]
     assert m.group_members(stub, "missing") == []
+
+
+LIMIT = "PYMOL_HP_MAX_OUTPUT_CHARS"
+OVERRIDES_LINE = "Backbone helper overrides: B/ASP 29/O, B/ASP 29/C, B/ASP 29/CA"
+FOOTER = "hydrogens: auto; 0 rows graded from heavy atoms; 0 rows with a virtual H"
+
+
+@pytest.mark.parametrize(
+    ("value", "budget"),
+    [
+        (None, 7000),
+        ("2000.5", 1000),
+        ("0", 0),
+        ("-5", 0),
+        ("inf", 7000),
+        ("nan", 7000),
+        ("abc", 7000),
+        (" 3000 ", 2000),
+    ],
+)
+def test_output_budget(monkeypatch, value, budget):
+    if value is None:
+        monkeypatch.delenv(LIMIT, raising=False)
+    else:
+        monkeypatch.setenv(LIMIT, value)
+    assert load_script().output_budget() == budget
+
+
+def test_budget_read_at_call_time(monkeypatch):
+    m = load_script()
+    monkeypatch.setenv(LIMIT, "4000")
+    assert m.output_budget() == 3000
+    monkeypatch.setenv(LIMIT, "5000")
+    assert m.output_budget() == 4000
+
+
+@pytest.fixture
+def temp_dir(tmp_path, monkeypatch):
+    """Point ``tempfile.gettempdir`` and the working directory at empty directories under ``tmp_path``."""
+    temp = tmp_path / "temp"
+    cwd = tmp_path / "cwd"
+    temp.mkdir()
+    cwd.mkdir()
+    monkeypatch.setattr(load_script().tempfile, "gettempdir", lambda: str(temp))
+    monkeypatch.chdir(cwd)
+    return temp
+
+
+def _table_rows(m, n, *, clash=False):
+    """``n`` drawn H-bond rows from the backbone O of ASP 29 (atom 3), each about 100 characters wide."""
+    rows = [
+        m.Interaction("hbond", "good", ("B/ASP 29/O",), ("A/LIG 1/N",), {"h_a": 2.0}, "x" * 40, ("m", 3), ("m", 6))
+        for _ in range(n)
+    ]
+    if clash:
+        rows.append(
+            m.Interaction("clash", "bad", ("B/ASP 29/O",), ("A/LIG 1/N",), {"ratio": 0.7}, "", ("m", 3), ("m", 6))
+        )
+    return rows
+
+
+def _spill_run(monkeypatch, rows, *args, limit=None, stub=None, **kwargs):
+    """Run ``interactions("lig", "site", *args, **kwargs)`` with ``rows`` as the H-bond rows, under ``limit``.
+
+    :returns: The module, the stub, the structure and the rows the command returned.
+    """
+    m = load_script()
+    if limit is None:
+        monkeypatch.delenv(LIMIT, raising=False)
+    else:
+        monkeypatch.setenv(LIMIT, limit)
+    s = _backbone_structure()
+    monkeypatch.setattr(m, "read_structure", lambda *_args: s)
+    monkeypatch.setattr(m, "atom_setting", lambda cmd, setting, obj, index: None)
+    for cls in DEFAULTS:
+        monkeypatch.setitem(m.DETECTORS, cls, lambda s, grid, heavy=False: [])
+    monkeypatch.setitem(m.DETECTORS, "hbond", lambda s, grid, heavy=False: rows)
+    stub = stub or _session()
+    stub.counts.update({"(lig)": 3, "(site)": 4})
+    monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=stub, CmdException=m.CmdException))
+    return m, stub, s, m.interactions("lig", "site", *args, **kwargs)
+
+
+def _table(m, rows, result, s):
+    return m.format_table(rows, {i: r["object"] for i, r in enumerate(result)}, [OVERRIDES_LINE], s)
+
+
+def test_long_table_spills(monkeypatch, capsys, temp_dir):
+    rows = _table_rows(load_script(), 30, clash=True)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, limit="2000")
+    table = _table(m, rows, result, s)
+    assert len(table) > 2500
+    [written] = temp_dir.iterdir()
+    assert written.read_text(encoding="utf-8") == table
+    assert capsys.readouterr().out.splitlines() == [
+        f"Table: 31 rows, {len(table)} characters, more than this output allows; full table written to {written}",
+        "hbond: good 30, medium 0, poor 0",
+        "clash: ugly 0, bad 1",
+        "clash ratios use PyMOL's vdW radii, not Maestro's",
+        "Backbone overrides: 3 atoms (listed in the file)",
+        FOOTER,
+    ]
+    assert written.is_absolute()
+
+
+def test_temp_file_name_and_suffix(monkeypatch, capsys, temp_dir):
+    m = load_script()
+    monkeypatch.setattr(m.time, "localtime", lambda *_args: time.struct_time((2026, 12, 16, 10, 15, 0, 2, 350, 0)))
+    rows = _table_rows(m, 30)
+    _spill_run(monkeypatch, rows, limit="2000")
+    _spill_run(monkeypatch, rows, limit="2000")
+    stem = "pymol-interactions-interactions-20261216-101500"
+    assert sorted(p.name for p in temp_dir.iterdir()) == [f"{stem}-2.txt", f"{stem}.txt"]
+    heads = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("Table: ")]
+    assert [h.rsplit(" ", 1)[-1] for h in heads] == [str(temp_dir / f"{stem}.txt"), str(temp_dir / f"{stem}-2.txt")]
+
+
+def test_short_table_prints_and_writes_no_file(monkeypatch, capsys, temp_dir):
+    rows = _table_rows(load_script(), 1)
+    m, _stub, s, result = _spill_run(monkeypatch, rows)
+    assert capsys.readouterr().out == _table(m, rows, result, s) + "\n"
+    assert list(temp_dir.iterdir()) == []
+    assert list(Path.cwd().iterdir()) == []
+
+
+def test_out_writes_short_table(monkeypatch, capsys, temp_dir):
+    rows = _table_rows(load_script(), 1)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, out="  table.txt  ")
+    table = _table(m, rows, result, s)
+    assert capsys.readouterr().out == table + "\n"
+    assert (Path.cwd() / "table.txt").read_text(encoding="utf-8") == table
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_out_receives_a_long_table_and_is_printed_absolute(monkeypatch, capsys, temp_dir):
+    rows = _table_rows(load_script(), 30)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, limit="2000", out="long.txt")
+    path = Path.cwd() / "long.txt"
+    assert path.read_text(encoding="utf-8") == _table(m, rows, result, s)
+    assert capsys.readouterr().out.splitlines()[0].endswith(f"full table written to {path}")
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_quiet_with_out_prints_nothing_and_writes(monkeypatch, capsys, temp_dir, tmp_path):
+    rows = _table_rows(load_script(), 30)
+    path = tmp_path / "quiet.txt"
+    m, _stub, s, result = _spill_run(monkeypatch, rows, limit="2000", quiet=1, out=str(path))
+    assert capsys.readouterr().out == ""
+    assert path.read_text(encoding="utf-8") == _table(m, rows, result, s)
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_quiet_without_out_writes_nothing(monkeypatch, capsys, temp_dir):
+    _spill_run(monkeypatch, _table_rows(load_script(), 30), limit="2000", quiet=1)
+    assert capsys.readouterr().out == ""
+    assert list(temp_dir.iterdir()) == []
+    assert list(Path.cwd().iterdir()) == []
+
+
+@pytest.mark.parametrize("where", ["directory", "missing directory"])
+def test_unwritable_out(monkeypatch, capsys, temp_dir, tmp_path, where):
+    path = tmp_path if where == "directory" else tmp_path / "missing" / "table.txt"
+    rows = _table_rows(load_script(), 30)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, limit="2000", out=str(path))
+    first, *rest = capsys.readouterr().out.splitlines()
+    assert first.startswith(f"could not write {path}: ")
+    assert len(first) > len(f"could not write {path}: ")
+    assert "\n".join(rest) == _table(m, rows, result, s)
+    assert list(temp_dir.iterdir()) == []
+    with pytest.raises(m.CmdException, match=r"^could not write ") as caught:
+        _spill_run(monkeypatch, rows, limit="2000", quiet=1, out=str(path))
+    assert str(caught.value).startswith(f"could not write {path}: ")
+
+
+def test_unwritable_out_under_quiet_raises_after_drawing(monkeypatch, tmp_path):
+    m = load_script()
+    stub = _session()
+    with pytest.raises(m.CmdException, match=r"^could not write "):
+        _spill_run(monkeypatch, _table_rows(m, 1), quiet=1, out=str(tmp_path), stub=stub)
+    assert stub.objects["interactions"] == "object:group"
+    assert stub.groups == {"interactions_hbond": "interactions"}
+    assert ("set", (HELPER, 0, _sel(3))) in _helper_calls(stub)
+
+
+def test_out_is_the_eighth_positional_argument(monkeypatch, capsys, temp_dir, tmp_path):
+    path = tmp_path / "positional.txt"
+    rows = _table_rows(load_script(), 1)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, "default", "interactions", 0, 1, "auto", str(path))
+    assert path.read_text(encoding="utf-8") == _table(m, rows, result, s)
+    assert capsys.readouterr().out == ""
