@@ -2,6 +2,7 @@ import math
 
 import pytest
 from test_interactions_aromatic import halogen_pair
+from test_interactions_hydrogens import _two_hydroxyls
 from test_interactions_metal import _site
 from test_interactions_sigma_pi import chalcogen_contact
 from test_interactions_weak import carbonyl_contact, ch_acceptor
@@ -495,3 +496,58 @@ def test_clash_keeps_the_acceptor_hydroxyl_hydrogen_beside_an_hbond():
     assert frozenset((h.key, acc_o.key)) not in pairs
     assert frozenset((d.key, acc_o.key)) not in pairs
     assert frozenset((acc_h.key, d.key)) in pairs
+
+
+def test_clash_exclusion_follows_the_recorded_donor_not_the_acceptor_kind():
+    # Only the first hydroxyl graded as donor; the acceptor hydroxyl's own hydrogen is not part of the contact.
+    m = load_script()
+    atoms = _two_hydroxyls(80.0, 120.0)
+    o1, o2 = atoms[0], atoms[2]
+    acceptor_h = atom(9, "H", (2.8, 0.9, 0.0), side=2, name="H2", resn="TWO", resi="2")
+    acceptor_h.vdw = 2.4  # synthetic: puts the acceptor's H against the donor O in the clash band
+    atoms.append(acceptor_h)
+    bond(atoms, 2, 4)
+    s = m.Structure(atoms, "explicit")
+    grid = m.Grid(s.side(1) + s.side(2))
+    (row,) = m.detect_hbond(s, grid)
+    assert "either may donate" not in row.note
+    assert row.donor == o1.key
+    assert 0.0 < _ratio(m, acceptor_h, o1) < 0.89
+    pairs = _clash_pairs(m, s, grid)
+    assert frozenset((o1.key, o2.key)) not in pairs
+    assert frozenset((acceptor_h.key, o1.key)) in pairs
+
+
+def test_clash_excludes_the_donor_hydrogen_and_keeps_the_acceptor_hydrogen():
+    m = load_script()
+    atoms = _two_hydroxyls(80.0, 120.0)
+    o1, o2 = atoms[0], atoms[2]
+    acceptor_h = atom(9, "H", (2.8, 0.9, 0.0), side=2, name="H2", resn="TWO", resi="2")
+    donor_h = atom(10, "H", (0.96, 0.0, 0.0), side=1, name="H1", resn="ONE")
+    acceptor_h.vdw = donor_h.vdw = 2.4  # synthetic: puts both hydrogens in the clash band of the other O
+    atoms += [acceptor_h, donor_h]
+    bond(atoms, 2, 4)
+    bond(atoms, 0, 5)
+    s = m.Structure(atoms, "explicit")
+    grid = m.Grid(s.side(1) + s.side(2))
+    (row,) = m.detect_hbond(s, grid)
+    assert row.donor == o1.key
+    assert 0.0 < _ratio(m, donor_h, o2) < 0.89
+    assert 0.0 < _ratio(m, acceptor_h, o1) < 0.89
+    pairs = _clash_pairs(m, s, grid)
+    assert frozenset((donor_h.key, o2.key)) not in pairs
+    assert frozenset((acceptor_h.key, o1.key)) in pairs
+
+
+def test_hbond_donors_follow_the_row_when_the_acceptor_is_also_a_rotatable_donor():
+    # Both hydroxyls are rotatable donors, but only the first graded as one. A kind-based fallback returns both
+    # ends. The clash path cannot show the difference, since a rotatable O's hydrogens are never reportable.
+    m = load_script()
+    atoms = _two_hydroxyls(80.0, 120.0)
+    s = m.Structure(atoms, "heavy")
+    grid = m.Grid(s.side(1) + s.side(2))
+    (row,) = m.detect_hbond(s, grid)
+    assert "either may donate" not in row.note
+    donors = m._hbond_donors(s, row, s.get(row.end1), s.get(row.end2))
+    assert [d.key for d in donors] == [atoms[0].key]
+    assert frozenset((atoms[2].key, atoms[0].key)) in m._contact_pairs(s, grid)

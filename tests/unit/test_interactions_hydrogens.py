@@ -1152,23 +1152,3 @@ def test_hydroxyl_pair_row_records_its_donor():
     (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
     assert row.donor == atoms[0].key
     assert m.Interaction("hbond", "good", (), (), {}, "", ("m", 1), ("m", 2)).donor is None
-
-
-def test_clash_exclusion_uses_the_recorded_donor():
-    """A rotatable hydroxyl donating to a carbonyl O: the row has no merge note, so only the donor is excluded."""
-    m = load_script()
-    atoms = [
-        atom(0, "O", (0.0, 0.0, 0.0), side=2, name="OX", resn="ACC", resi="2"),
-        atom(1, "C", (0.0, 0.0, 1.23), side=2, name="CX", resn="ACC", resi="2"),
-        atom(2, "O", (2.8, 0.0, 0.0), side=1, name="OG", resn="SER"),
-        atom(3, "C", (3.6, 0.0, -1.1), side=1, name="CB", resn="SER"),
-        atom(4, "H", (2.9, 0.9, 0.5), side=1, name="HX", resn="SER"),
-    ]
-    bond(atoms, 0, 1, 2)
-    bond(atoms, 2, 3)
-    s = m.Structure(atoms, "heavy")
-    (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
-    assert "either may donate" not in row.note
-    assert row.donor == atoms[2].key
-    donors = m._hbond_donors(s, row, s.get(row.end1), s.get(row.end2))
-    assert [d.key for d in donors] == [atoms[2].key]
