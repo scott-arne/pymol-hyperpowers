@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import math
 import re
+import secrets
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar, Union
 
 if TYPE_CHECKING:
@@ -2833,18 +2835,66 @@ def _release_foreign_members(cmd: Any, name: str, owned: Sequence[str]) -> None:
             cmd.ungroup(member)
 
 
-def draw(cmd: Any, name: str, rows: Sequence[Interaction], s: Structure) -> dict[int, str | None]:  # noqa: ANN401, ARG001
-    """Replace the group ``name`` with one distance object per class and visible grade group.
+def _fresh_prefix(cmd: Any) -> str:  # noqa: ANN401
+    """Return a prefix ``_hp_<8 hex digits>_`` that no existing object name starts with.
 
-    :returns: The object name of each row by position, or ``None`` for a row that is not drawn.
+    Every object a run stages or sets aside carries the prefix, so a run never draws into,
+    renames onto or deletes an object it did not create.
     """
-    owned = validate_name(cmd, name)
-    if name in cmd.get_names("all"):
-        _release_foreign_members(cmd, name, owned)
-    for stale in owned:
-        cmd.delete(stale)
-    if name in cmd.get_names("all"):
-        cmd.delete(name)
+    names = cmd.get_names("all")
+    while True:
+        prefix = f"_hp_{secrets.token_hex(4)}_"
+        if not any(n.startswith(prefix) for n in names):
+            return prefix
+
+
+def _roll_back(cmd: Any, prefix: str, error: Exception, steps: Sequence[Callable[[], None]]) -> None:  # noqa: ANN401
+    """Run the undo ``steps`` of a run that failed with ``error``, in order.
+
+    :raises CmdException: When a step raises. Undoing stops there, since a later step could
+        delete what an earlier one failed to move aside, and the message lists every object
+        still named with ``prefix`` so that the user can recover them.
+    """
+    try:
+        for step in steps:
+            step()
+    except Exception as undo_error:
+        left = [n for n in cmd.get_names("all") if n.startswith(prefix)]
+        msg = f"{error}; undoing the run failed ({undo_error}), leaving: {', '.join(left)}"
+        raise CmdException(msg) from undo_error
+
+
+def _delete_staged(cmd: Any, staged: Sequence[str]) -> None:  # noqa: ANN401
+    present = set(cmd.get_names("all"))
+    for obj in staged:
+        if obj in present:
+            cmd.delete(obj)
+
+
+def _stage(
+    cmd: Any,  # noqa: ANN401
+    name: str,
+    rows: Sequence[Interaction],
+    prefix: str,
+    staged: list[str],
+) -> tuple[dict[int, str | None], dict[str, str]]:
+    """Draw ``rows`` as objects named ``<prefix>new_<suffix>``, coloured and with Poor ones disabled.
+
+    :param staged: Receives each staged name before the call that creates it, so a call that
+        fails part way still has its object deleted.
+    :returns: The final object name of each row by position, or ``None`` for a row that is not
+        drawn; and the staged name of each final group member, in group order.
+    """
+
+    def staged_name(final: str) -> str:
+        return f"{prefix}new_{final.removeprefix(name + '_')}"
+
+    def create(final: str) -> str:
+        temp = staged_name(final)
+        if temp not in staged:
+            staged.append(temp)
+        return temp
+
     centroid_object = f"{name}_centroids"
     centroid_names: dict[tuple[str, Vec], str] = {}
 
@@ -2853,8 +2903,8 @@ def draw(cmd: Any, name: str, rows: Sequence[Interaction], s: Structure) -> dict
             ident = (end.label, end.coord)
             if ident not in centroid_names:
                 centroid_names[ident] = f"c{len(centroid_names) + 1}"
-                cmd.pseudoatom(centroid_object, name=centroid_names[ident], pos=list(end.coord))
-            return f"({centroid_object} and name {centroid_names[ident]})"
+                cmd.pseudoatom(create(centroid_object), name=centroid_names[ident], pos=list(end.coord))
+            return f"({staged_name(centroid_object)} and name {centroid_names[ident]})"
         return f"({end[0]} and index {end[1]})"
 
     drawn: dict[int, str | None] = {}
@@ -2867,26 +2917,93 @@ def draw(cmd: Any, name: str, rows: Sequence[Interaction], s: Structure) -> dict
         if row.kind == "water_bridge":
             # A bridge is two dashes, each from a leg end to the water O.
             water = locate(row.side3[0])
-            cmd.distance(obj, locate(row.end1), water)
-            cmd.distance(obj, locate(row.end2), water)
+            cmd.distance(create(obj), locate(row.end1), water)
+            cmd.distance(create(obj), locate(row.end2), water)
         else:
-            cmd.distance(obj, locate(row.end1), locate(row.end2))
-        cmd.hide("labels", obj)
+            cmd.distance(create(obj), locate(row.end1), locate(row.end2))
+        cmd.hide("labels", staged_name(obj))
         colour_of.setdefault(obj, _color_key(row))
     for obj, key in colour_of.items():
         cmd.set_color(f"hp_{key}", list(COLORS[key]))
-        cmd.set("dash_color", f"hp_{key}", obj)
+        cmd.set("dash_color", f"hp_{key}", staged_name(obj))
     members = list(colour_of)
     if centroid_names:
         members.append(centroid_object)
         # Disabling alone is undone when the user enables the whole group.
-        cmd.hide("everything", centroid_object)
-        cmd.disable(centroid_object)
-    if members:
-        cmd.group(name, " ".join(members))
+        cmd.hide("everything", staged_name(centroid_object))
+        cmd.disable(staged_name(centroid_object))
     for obj in colour_of:
         if obj.endswith("_poor"):
-            cmd.disable(obj)
+            cmd.disable(staged_name(obj))
+    return drawn, {member: staged_name(member) for member in members}
+
+
+def draw(
+    cmd: Any,  # noqa: ANN401
+    name: str,
+    rows: Sequence[Interaction],
+    s: Structure,  # noqa: ARG001
+    publish: Callable[[], None] | None = None,
+) -> dict[int, str | None]:
+    """Replace the group ``name`` with one distance object per class and visible grade group.
+
+    The new objects are staged under a fresh prefix, then published by renaming: the previous
+    output is renamed aside, the staged objects take their final names and are grouped, and only
+    then is the previous output deleted. A failure before the previous output is deleted is undone,
+    so the previous output stays under its own names.
+
+    :param publish: Called once the new output is published and the previous output deleted. A
+        failure there leaves the new output in place.
+    :returns: The object name of each row by position, or ``None`` for a row that is not drawn.
+    :raises CmdException: As :func:`validate_name` does, or when a PyMOL call fails; when undoing
+        that failure fails too, the message lists the objects left under the run's prefix.
+    """
+    owned = validate_name(cmd, name)
+    prefix = _fresh_prefix(cmd)
+    staged: list[str] = []
+    try:
+        drawn, staged_of = _stage(cmd, name, rows, prefix, staged)
+    except Exception as error:
+        _roll_back(cmd, prefix, error, [partial(_delete_staged, cmd, staged)])
+        raise
+    backups = {obj: f"{prefix}old_{obj.removeprefix(name + '_')}" for obj in owned}
+    old_group = f"{prefix}old_group"
+    had_group = name in cmd.get_names("all")
+    undo: list[Callable[[], None]] = []
+    grouping = False
+
+    def drop_new_group() -> None:
+        # The old group is renamed aside before grouping starts, so a group called ``name`` is
+        # this run's. Its members leave it first because deleting a group deletes its members.
+        if grouping and name in cmd.get_names("all") and cmd.get_type(name) == "object:group":
+            for member in staged_of:
+                cmd.ungroup(member)
+            cmd.delete(name)
+
+    try:
+        if had_group:
+            _release_foreign_members(cmd, name, owned)
+        for obj, backup in backups.items():
+            cmd.set_name(obj, backup)
+            undo.append(partial(cmd.set_name, backup, obj))
+        if had_group:
+            cmd.set_name(name, old_group)
+            undo.append(partial(cmd.set_name, old_group, name))
+        for final, temp in staged_of.items():
+            cmd.set_name(temp, final)
+            undo.append(partial(cmd.set_name, final, temp))
+        if staged_of:
+            grouping = True
+            cmd.group(name, " ".join(staged_of))
+    except Exception as error:
+        _roll_back(cmd, prefix, error, [drop_new_group, *reversed(undo), partial(_delete_staged, cmd, staged)])
+        raise
+    for backup in backups.values():
+        cmd.delete(backup)
+    if had_group:
+        cmd.delete(old_group)
+    if publish is not None:
+        publish()
     return drawn
 
 

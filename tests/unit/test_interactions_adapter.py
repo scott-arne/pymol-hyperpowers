@@ -11,19 +11,93 @@ DEFAULTS = ("hbond", "salt_bridge", "halogen", "pi_pi", "cation_pi", "metal")
 
 
 class StubCmd:
-    """Records every call, and answers the few queries the adapter makes from tables."""
+    """Records every call, and answers the few queries the adapter makes from tables.
 
-    def __init__(self, counts=None, model=None, index_sets=None, state=1, objects=None, *, groups=None):
+    The calls that create, rename, group or delete objects also update ``objects`` and ``groups``
+    as PyMOL would. ``fail`` maps a method to n: its n-th call raises before it acts.
+    ``fail_after`` does the same after the call has acted, as a ``group`` that groups and then
+    raises.
+    """
+
+    def __init__(
+        self,
+        counts=None,
+        model=None,
+        index_sets=None,
+        state=1,
+        objects=None,
+        *,
+        groups=None,
+        fail=None,
+        fail_after=None,
+    ):
         self.objects = objects or {}
         self.groups = groups or {}
         self.counts = counts or {}
         self.model = model
         self.index_sets = index_sets or {}
         self.state = state
+        self.fail = fail or {}
+        self.fail_after = fail_after or {}
+        self.call_numbers = {}
         self.queries = []
         self.calls = []
         self.model_states = []
         self.get_model_selections = []
+
+    def _record(self, name, args, kwargs, effect=None):
+        self.calls.append((name, args, kwargs))
+        n = self.call_numbers[name] = self.call_numbers.get(name, 0) + 1
+        if self.fail.get(name) == n:
+            raise load_script().CmdException(f"injected {name} failure")
+        if effect is not None:
+            effect()
+        if self.fail_after.get(name) == n:
+            raise load_script().CmdException(f"injected {name} failure after acting")
+
+    def distance(self, *args, **kwargs):
+        self._record("distance", args, kwargs, lambda: self.objects.setdefault(args[0], "object:measurement"))
+
+    def pseudoatom(self, *args, **kwargs):
+        self._record("pseudoatom", args, kwargs, lambda: self.objects.setdefault(args[0], "object:molecule"))
+
+    def set_name(self, *args, **kwargs):
+        old, new = args
+
+        def rename():
+            self.objects[new] = self.objects.pop(old)
+            if old in self.groups:
+                self.groups[new] = self.groups.pop(old)
+            for member, group in self.groups.items():
+                if group == old:
+                    self.groups[member] = new
+
+        self._record("set_name", args, kwargs, rename)
+
+    def group(self, *args, **kwargs):
+        def act():
+            if kwargs.get("action") == "raise":
+                self.groups[args[0]] = self.groups.get(self.groups.get(args[0], ""), "")
+                return
+            self.objects.setdefault(args[0], "object:group")
+            for member in args[1].split():
+                self.groups[member] = args[0]
+
+        self._record("group", args, kwargs, act)
+
+    def ungroup(self, *args, **kwargs):
+        self._record("ungroup", args, kwargs, lambda: self.groups.pop(args[0], None))
+
+    def delete(self, *args, **kwargs):
+        self._record("delete", args, kwargs, lambda: self._delete(args[0]))
+
+    def _delete(self, name):
+        # PyMOL deletes a group's members with the group, and ignores a name that does not exist.
+        if self.objects.get(name) == "object:group":
+            for member in [m for m, g in self.groups.items() if g == name]:
+                self._delete(member)
+        self.objects.pop(name, None)
+        self.groups.pop(name, None)
 
     def count_atoms(self, sel):
         self.queries.append(sel)
@@ -79,7 +153,7 @@ class StubCmd:
 
     def __getattr__(self, name):
         def record(*args, **kwargs):
-            self.calls.append((name, args, kwargs))
+            self._record(name, args, kwargs)
 
         return record
 
@@ -401,6 +475,16 @@ def test_to_dict_keys():
     assert d["via"] == ["A/LIG 1/ZN"]
 
 
+# The prefix ``draw`` stages and sets aside objects under when the fixed_prefix fixture is used.
+PREFIX = "_hp_0000abcd_"
+
+
+@pytest.fixture
+def fixed_prefix(monkeypatch):
+    monkeypatch.setattr(load_script().secrets, "token_hex", lambda n: "0000abcd")
+
+
+@pytest.mark.usefixtures("fixed_prefix")
 def test_draw_groups_and_objects():
     m, rows, _drawn = _rows_for_table()
     rows.append(
@@ -431,16 +515,18 @@ def test_draw_groups_and_objects():
     assert names.count("distance") == 5
     distances = [c for c in stub.calls if c[0] == "distance"]
     assert distances[0][1][1:] == ("(m and index 1)", "(m and index 2)")
-    assert any(c[0] == "pseudoatom" and c[1][0] == "t_centroids" for c in stub.calls)
-    assert ("disable", ("t_hbond_poor",), {}) in stub.calls
-    assert ("hide", ("labels", "t_hbond"), {}) in stub.calls
+    assert any(c[0] == "pseudoatom" and c[1][0] == f"{PREFIX}new_centroids" for c in stub.calls)
+    assert ("disable", (f"{PREFIX}new_hbond_poor",), {}) in stub.calls
+    assert ("hide", ("labels", f"{PREFIX}new_hbond"), {}) in stub.calls
     assert ("set_color", ("hp_hbond", [255, 255, 0]), {}) in stub.calls
-    assert ("set", ("dash_color", "hp_hbond", "t_hbond"), {}) in stub.calls
-    assert ("set", ("dash_color", "hp_hbond", "t_hbond_poor"), {}) in stub.calls
+    assert ("set", ("dash_color", "hp_hbond", f"{PREFIX}new_hbond"), {}) in stub.calls
+    assert ("set", ("dash_color", "hp_hbond", f"{PREFIX}new_hbond_poor"), {}) in stub.calls
     group = next(c for c in stub.calls if c[0] == "group")
     assert group[1][0] == "t"
     for member in ("t_hbond", "t_hbond_poor", "t_salt_bridge", "t_pi_pi", "t_centroids"):
         assert member in group[1][1]
+        assert stub.groups[member] == "t"
+    assert not any(n.startswith("_hp_") for n in stub.objects)
 
 
 def test_draw_clash_objects():
@@ -456,6 +542,7 @@ def test_draw_clash_objects():
     assert not any(c[0] == "disable" for c in stub.calls)
 
 
+@pytest.mark.usefixtures("fixed_prefix")
 def test_draw_clash_colours_per_object():
     m = load_script()
     rows = [
@@ -465,13 +552,14 @@ def test_draw_clash_colours_per_object():
     stub = StubCmd()
     m.draw(stub, "t", rows, _structure())
     assert ("set_color", ("hp_clash_ugly", [255, 0, 0]), {}) in stub.calls
-    assert ("set", ("dash_color", "hp_clash_bad", "t_clash_bad"), {}) in stub.calls
-    assert ("set", ("dash_color", "hp_clash_ugly", "t_clash_ugly"), {}) in stub.calls
+    assert ("set", ("dash_color", "hp_clash_bad", f"{PREFIX}new_clash_bad"), {}) in stub.calls
+    assert ("set", ("dash_color", "hp_clash_ugly", f"{PREFIX}new_clash_ugly"), {}) in stub.calls
     group = next(c for c in stub.calls if c[0] == "group")
     assert "t_clash_bad" in group[1][1]
     assert "t_clash_ugly" in group[1][1]
 
 
+@pytest.mark.usefixtures("fixed_prefix")
 def test_draw_water_bridge_is_two_dashes_to_the_water():
     m = load_script()
     row = m.Interaction(
@@ -491,9 +579,9 @@ def test_draw_water_bridge_is_two_dashes_to_the_water():
     assert mapping == {0: "t_water_bridge", 1: "t_metal"}
     distances = [c[1] for c in stub.calls if c[0] == "distance"]
     assert distances == [
-        ("t_water_bridge", "(m and index 1)", "(m and index 3)"),
-        ("t_water_bridge", "(m and index 2)", "(m and index 3)"),
-        ("t_metal", "(m and index 1)", "(m and index 4)"),
+        (f"{PREFIX}new_water_bridge", "(m and index 1)", "(m and index 3)"),
+        (f"{PREFIX}new_water_bridge", "(m and index 2)", "(m and index 3)"),
+        (f"{PREFIX}new_metal", "(m and index 1)", "(m and index 4)"),
     ]
     assert ("set_color", ("hp_water_bridge", [0, 0, 255]), {}) in stub.calls
 
@@ -506,6 +594,7 @@ def test_draw_without_rows_deletes_only():
     assert not any(c[0] == "delete" for c in stub.calls)
 
 
+@pytest.mark.usefixtures("fixed_prefix")
 def test_draw_deletes_only_this_commands_objects():
     m = load_script()
     stub = StubCmd(
@@ -527,18 +616,15 @@ def test_draw_deletes_only_this_commands_objects():
     )
     m.draw(stub, "interactions", [], _structure())
     deleted = [c[1][0] for c in stub.calls if c[0] == "delete"]
+    # Each owned object and the group are renamed aside under the run's prefix, then deleted.
     assert sorted(deleted) == sorted(
-        [
-            "interactions",
-            "interactions_hbond",
-            "interactions_hbond_poor",
-            "interactions_clash_ugly",
-            "interactions_centroids",
-        ]
+        f"{PREFIX}old_{suffix}" for suffix in ("group", "hbond", "hbond_poor", "clash_ugly", "centroids")
     )
+    assert stub.objects == {"interactions_old": "object:molecule", "interactions_mysurface": "object:surface"}
 
 
-def test_draw_rerun_replaces_members_then_draws():
+@pytest.mark.usefixtures("fixed_prefix")
+def test_draw_rerun_stages_then_replaces_members():
     m = load_script()
     stub = StubCmd(
         objects={"foo": "object:group", "foo_hbond": "object:measurement", "foo_old": "object:molecule"},
@@ -547,10 +633,14 @@ def test_draw_rerun_replaces_members_then_draws():
     row = m.Interaction("hbond", "good", (), (), {}, "", ("m", 1), ("m", 2))
     m.draw(stub, "foo", [row], _structure())
     names = [c[0] for c in stub.calls]
-    assert [c[1][0] for c in stub.calls if c[0] == "delete"] == ["foo_hbond", "foo"]
-    assert names.index("distance") > max(i for i, n in enumerate(names) if n == "delete")
+    assert [c[1][0] for c in stub.calls if c[0] == "delete"] == [f"{PREFIX}old_hbond", f"{PREFIX}old_group"]
+    # The new output is drawn before any of the old output is touched.
+    assert names.index("distance") < names.index("set_name")
+    assert stub.objects == {"foo": "object:group", "foo_hbond": "object:measurement", "foo_old": "object:molecule"}
+    assert stub.groups == {"foo_hbond": "foo"}
 
 
+@pytest.mark.usefixtures("fixed_prefix")
 def test_draw_rerun_moves_foreign_members_out_before_deleting_the_group():
     m = load_script()
     stub = StubCmd(
@@ -565,10 +655,11 @@ def test_draw_rerun_moves_foreign_members_out_before_deleting_the_group():
     row = m.Interaction("hbond", "good", (), (), {}, "", ("m", 1), ("m", 2))
     m.draw(stub, "foo", [row], _structure())
     calls = [(c[0], c[1][0]) for c in stub.calls if c[0] in ("ungroup", "delete")]
-    assert calls == [("ungroup", "my_obj"), ("delete", "foo_hbond"), ("delete", "foo")]
+    assert calls == [("ungroup", "my_obj"), ("delete", f"{PREFIX}old_hbond"), ("delete", f"{PREFIX}old_group")]
     assert ("delete", "my_obj") not in calls
 
 
+@pytest.mark.usefixtures("fixed_prefix")
 def test_draw_moves_foreign_nested_group_out_without_deleting_it():
     m = load_script()
     stub = StubCmd(
@@ -578,7 +669,8 @@ def test_draw_moves_foreign_nested_group_out_without_deleting_it():
     m.draw(stub, "foo", [], _structure())
     moves = [(c[0], c[1][0], c[2]) for c in stub.calls if c[0] in ("ungroup", "group", "delete")]
     # A group is raised to the top level; ungroup would act on its members instead.
-    assert moves == [("group", "sub", {"action": "raise"}), ("delete", "foo", {})]
+    assert moves == [("group", "sub", {"action": "raise"}), ("delete", f"{PREFIX}old_group", {})]
+    assert stub.objects == {"sub": "object:group", "sub_a": "object:molecule"}
 
 
 @pytest.mark.parametrize(
@@ -627,6 +719,7 @@ def test_draw_refuses_reserved_member_of_wrong_type(objects, groups, counts):
     assert stub.calls == []
 
 
+@pytest.mark.usefixtures("fixed_prefix")
 def test_genuine_centroids_object_is_checked_for_pseudoatoms():
     m = load_script()
     stub = StubCmd(
@@ -635,7 +728,7 @@ def test_genuine_centroids_object_is_checked_for_pseudoatoms():
     )
     m.draw(stub, "foo", [], _structure())
     assert "(foo_centroids) and not (resn PSD and elem PS and name c*)" in stub.queries
-    assert [c[1][0] for c in stub.calls if c[0] == "delete"] == ["foo_centroids", "foo"]
+    assert [c[1][0] for c in stub.calls if c[0] == "delete"] == [f"{PREFIX}old_centroids", f"{PREFIX}old_group"]
 
 
 def test_interactions_rejects_reserved_molecule_in_group_before_mutation(monkeypatch):
@@ -695,6 +788,146 @@ def test_interactions_rejects_non_group_name_before_mutation(monkeypatch):
     with pytest.raises(m.CmdException, match="not a group"):
         m.interactions("lig", "site", classes="all", quiet="1")
     assert stub.calls == []
+
+
+PREVIOUS_RUN = {
+    "interactions": "object:group",
+    "interactions_hbond": "object:measurement",
+    "interactions_centroids": "object:molecule",
+}
+PREVIOUS_GROUPS = {"interactions_hbond": "interactions", "interactions_centroids": "interactions"}
+
+
+def _previous_run(**kwargs):
+    """A session holding the output of an earlier ``interactions`` run."""
+    return StubCmd(objects=dict(PREVIOUS_RUN), groups=dict(PREVIOUS_GROUPS), **kwargs)
+
+
+def _rerun_rows():
+    """Rows that stage every kind of call: distances, centroids, colours and a disabled Poor object."""
+    m = load_script()
+    hbond = m.Interaction("hbond", "good", (), (), {}, "", ("m", 1), ("m", 2))
+    poor = m.Interaction("hbond", "poor", (), (), {}, "", ("m", 1), ("m", 2))
+    stack = m.Interaction(
+        "pi_pi", "good", (), (), {}, "", m.Centroid("A/F 1/ring6", (0, 0, 0)), m.Centroid("B/F 2/ring6", (0, 0, 3.8))
+    )
+    return [hbond, poor, stack]
+
+
+def _assert_old_output_intact(stub):
+    assert stub.objects == PREVIOUS_RUN
+    assert stub.groups == PREVIOUS_GROUPS
+    assert not any(n.startswith("_hp_") for n in stub.objects)
+
+
+def _assert_new_output_published(stub):
+    for member in ("interactions_hbond", "interactions_hbond_poor", "interactions_pi_pi", "interactions_centroids"):
+        assert stub.groups[member] == "interactions"
+    assert stub.objects["interactions"] == "object:group"
+
+
+@pytest.mark.parametrize("method", ["distance", "pseudoatom", "set_color", "disable"])
+def test_stage_failure_keeps_old_output(method):
+    m = load_script()
+    stub = _previous_run(fail={method: 1})
+    with pytest.raises(m.CmdException, match=f"injected {method}"):
+        m.draw(stub, "interactions", _rerun_rows(), _structure())
+    _assert_old_output_intact(stub)
+    stub.fail = {}
+    m.draw(stub, "interactions", _rerun_rows(), _structure())
+    _assert_new_output_published(stub)
+    assert not any(n.startswith("_hp_") for n in stub.objects)
+
+
+# Commit step 1 renames interactions_hbond, interactions_centroids, then the group (set_name 1-3);
+# step 2 renames the four staged objects (set_name 4-7), then groups them.
+@pytest.mark.parametrize(
+    ("fail", "fail_after"),
+    [
+        ({"set_name": 1}, {}),
+        ({"set_name": 3}, {}),
+        ({"set_name": 4}, {}),
+        ({"set_name": 6}, {}),
+        ({"group": 1}, {}),
+        ({}, {"group": 1}),
+    ],
+)
+def test_commit_failure_rolls_back(fail, fail_after):
+    m = load_script()
+    stub = _previous_run(fail=fail, fail_after=fail_after)
+    with pytest.raises(m.CmdException, match="injected"):
+        m.draw(stub, "interactions", _rerun_rows(), _structure())
+    _assert_old_output_intact(stub)
+    stub.fail, stub.fail_after = {}, {}
+    m.draw(stub, "interactions", _rerun_rows(), _structure())
+    _assert_new_output_published(stub)
+    assert not any(n.startswith("_hp_") for n in stub.objects)
+
+
+def test_failed_undo_lists_leftover_objects():
+    m = load_script()
+    # The group call fails, then the first undo rename (set_name 8) fails too.
+    stub = _previous_run(fail={"group": 1, "set_name": 8})
+    with pytest.raises(m.CmdException, match="injected group failure") as caught:
+        m.draw(stub, "interactions", _rerun_rows(), _structure())
+    left = sorted(n for n in stub.objects if n.startswith("_hp_"))
+    assert left
+    for obj in left:
+        assert obj in str(caught.value)
+
+
+def test_failure_after_publish_keeps_new_output():
+    m = load_script()
+    stub = _previous_run(fail={"delete": 1})
+    with pytest.raises(m.CmdException, match="injected delete"):
+        m.draw(stub, "interactions", _rerun_rows(), _structure())
+    _assert_new_output_published(stub)
+
+
+def test_publish_runs_after_backups_are_deleted():
+    m = load_script()
+    stub = _previous_run()
+    seen = []
+
+    def publish():
+        seen.append(dict(stub.objects))
+        raise m.CmdException("publish failed")
+
+    with pytest.raises(m.CmdException, match="publish failed"):
+        m.draw(stub, "interactions", _rerun_rows(), _structure(), publish)
+    assert len(seen) == 1
+    assert not any(n.startswith("_hp_") for n in seen[0])
+    _assert_new_output_published(stub)
+
+
+def test_prefix_avoids_existing_names(monkeypatch):
+    m = load_script()
+    draws = iter(["00000000", "11111111"])
+    monkeypatch.setattr(m.secrets, "token_hex", lambda n: next(draws))
+    stub = _previous_run()
+    stub.objects["_hp_00000000_x"] = "object:molecule"
+    m.draw(stub, "interactions", _rerun_rows(), _structure())
+    staged = [c[1][0] for c in stub.calls if c[0] in ("distance", "pseudoatom")]
+    assert staged
+    assert all(n.startswith("_hp_11111111_new_") for n in staged)
+    assert "_hp_00000000_x" in stub.objects
+
+
+def test_rerun_ends_with_only_new_objects():
+    m = load_script()
+    stub = _previous_run()
+    rows = [
+        m.Interaction("salt_bridge", "good", (), (), {}, "", ("m", 1), ("m", 2)),
+        m.Interaction("hbond", "poor", (), (), {}, "", ("m", 1), ("m", 2)),
+    ]
+    mapping = m.draw(stub, "interactions", rows, _structure())
+    assert mapping == {0: "interactions_salt_bridge", 1: "interactions_hbond_poor"}
+    assert stub.objects == {
+        "interactions": "object:group",
+        "interactions_salt_bridge": "object:measurement",
+        "interactions_hbond_poor": "object:measurement",
+    }
+    assert stub.groups == {"interactions_salt_bridge": "interactions", "interactions_hbond_poor": "interactions"}
 
 
 def _backbone_structure():
