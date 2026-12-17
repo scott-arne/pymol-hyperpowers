@@ -40,7 +40,18 @@ class StubCmd:
     def get_session(self, names, partial=0):
         # Mirrors PyMOL: one entry per requested name, the group name as the last field.
         self.queries.append(f"get_session:{names}")
-        return {"names": [[n, 0, 1, self.groups.get(n, "")] for n in names.split() if n in self.objects]}
+        wanted = []
+        for n in names.split():
+            # A group's entry is followed by everything below it, as PyMOL reports a partial session.
+            wanted += [m for m in self.objects if m == n or self._below(m, n)]
+        return {"names": [[n, 0, 1, self.groups.get(n, "")] for n in dict.fromkeys(wanted)]}
+
+    def _below(self, name, group):
+        while name in self.groups:
+            name = self.groups[name]
+            if name == group:
+                return True
+        return False
 
     def get_state(self):
         return self.state
@@ -909,3 +920,14 @@ def test_format_table_labels_the_h_projection():
     m = load_script()
     row = m.Interaction("ch_pi", "good", ("a",), ("b",), {"proj": 0.5}, "", ("m", 1), ("m", 2))
     assert "H proj 0.50" in m.format_table([row], {0: "t_ch_pi"}, [], _structure())
+
+
+def test_group_members_does_not_serialise_non_members():
+    m = load_script()
+    objects = {"g": "object:group", "ng": "object:group", "a": "object:measurement", "deep": "object:molecule"}
+    objects |= {"other": "object:measurement", "loose": "object:molecule"}
+    stub = StubCmd(objects=objects, groups={"a": "g", "ng": "g", "deep": "ng", "other": "h"})
+    assert m.group_members(stub, "g") == ["ng", "a"]
+    queried = [q.removeprefix("get_session:") for q in stub.queries if q.startswith("get_session:")]
+    assert queried == ["g"]
+    assert m.group_members(stub, "missing") == []

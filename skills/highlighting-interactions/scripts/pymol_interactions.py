@@ -2614,6 +2614,54 @@ def _group_of(cmd: Any, names: Sequence[str]) -> dict[str, str]:  # noqa: ANN401
     return {e[0]: e[-1] if isinstance(e[-1], str) else "" for e in entries if e}
 
 
+def group_members(cmd: Any, group: str) -> list[str]:  # noqa: ANN401
+    """List the direct members of ``group``, nested groups included, without their contents.
+
+    ``get_session(group, partial=1)`` returns the group and everything below it, so only the
+    group's subtree is serialised, never the other objects of the session. The group is the last
+    field of each entry; keeping the entries whose group is ``group`` drops the group itself and
+    the members of nested groups. ``cmd.get_names`` and ``cmd.get_object_list`` with the group as
+    selection were rejected: they expand nested groups and leave out distance objects.
+    """
+    if group not in cmd.get_names("all"):
+        return []
+    entries = cmd.get_session(group, partial=1)["names"]
+    return [e[0] for e in entries if e and e[-1] == group]
+
+
+# PyMOL reads an atom's value with ``s.<setting>`` as the atom's own value when it has one and
+# the object's or the global value otherwise, and no query says which. Two distinct values set on
+# a scratch copy's object level move only the inherited reading, so equal readings are the atom's own.
+_PROBE_VALUES = (0, 1)
+
+
+def atom_setting(cmd: Any, setting: str, obj: str, index: int) -> int | None:  # noqa: ANN401
+    """Return the atom's own value of ``setting``, or ``None`` when the atom inherits it.
+
+    The atom is copied into a scratch object, which keeps the atom's own settings but has no
+    object-level value, and the scratch object is given each of two different values. Reading on
+    the copy leaves the user's object-level and global settings untouched.
+
+    :param cmd: The PyMOL command module.
+    :param setting: A boolean or integer setting name.
+    :param obj: The object holding the atom.
+    :param index: The atom's index, as ``cmd.index`` reports it.
+    :returns: The atom's own value, or ``None`` when it has none of its own.
+    """
+    probe = cmd.get_unused_name("_atom_setting")
+    cmd.create(probe, f"({obj}) and index {index}", zoom=0, quiet=1)
+    try:
+        readings = []
+        for value in _PROBE_VALUES:
+            cmd.set(setting, value, probe, quiet=1)
+            seen: list[int] = []
+            cmd.iterate(probe, f"seen.append(int(s.{setting}))", space={"seen": seen})
+            readings.append(seen[0])
+    finally:
+        cmd.delete(probe)
+    return readings[0] if readings[0] == readings[1] else None
+
+
 # ``cmd.pseudoatom`` gives every atom resn PSD and elem PS, and ``draw`` names them c1, c2, ...
 _CENTROID_ATOMS = "resn PSD and elem PS and name c*"
 
