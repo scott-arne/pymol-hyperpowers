@@ -15,7 +15,7 @@ Source: [docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md](docs/
 
 # 2026-12-16: Interaction classifier hydrogen count of a cationic five-ring N
 
-The five-ring chalcogen override in `_ring_h_overrides` gives a ring-only N a hydrogen count of 0 even when the ring is positively charged, so a thiazolium N is not counted as an H-bond donor. The rule predates the backlog work.
+The five-ring chalcogen override in `_ring_h_overrides` gives a ring-only N a hydrogen count of 0 even when the ring is positively charged, so an N-protonated thiazolium N is not counted as an H-bond donor. The rule predates the backlog work.
 
 Source: [docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md](docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md)
 
