@@ -135,11 +135,11 @@ Test (live, 1HSG): after a run, a `.pse` save and load, a user measurement named
 
 ### 2.1 `out` is checked before anything is drawn
 
-In `interactions`, `out` must be a `str` or `None`. `None` means the same as `""`, the default: no file is requested. Anything else raises `CmdException("out must be a file path")` before `draw` or any other PyMOL call that changes the session. Tests (unit): `out=5` raises, and the stub `cmd` records no `distance`, `pseudoatom` or `set_name` call; `out=None` behaves as `out=""`.
+In `interactions`, `out` must be a `str` or `None`, and the signature becomes `out: str | None = ""`. `None` means the same as `""`, the default: no file is requested. Anything else raises `CmdException("out must be a file path")` before `draw` or any other PyMOL call that changes the session. Tests (unit): `out=5` raises, and the stub `cmd` records no `distance`, `pseudoatom` or `set_name` call; `out=None` behaves as `out=""`.
 
 ### 2.2 How the table reaches an existing destination
 
-A new function `_destination_mode(target: Path) -> str` returns `"replace"`, `"in_place"` or `"refuse"` for the resolved `out` path (after `os.path.realpath`):
+A new function `_destination_mode(target: Path) -> tuple[str, str]` returns `(mode, reason)` for the resolved `out` path (after `os.path.realpath`). The mode is `"replace"`, `"in_place"` or `"refuse"`, and the reason is the refusal reason, or `""` for the other modes:
 
 | Destination | Mode |
 |---|---|

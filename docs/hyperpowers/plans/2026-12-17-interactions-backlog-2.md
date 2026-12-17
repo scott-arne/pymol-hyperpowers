@@ -70,7 +70,7 @@
 
 **Files:**
 - Modify: `skills/highlighting-interactions/scripts/pymol_interactions.py:3104-3300`. Replace the registry block from `_STATE_MODULE` through `reconcile_overrides`, and the `ran` bookkeeping in `apply_backbone_overrides`.
-- Modify: `skills/highlighting-interactions/scripts/pymol_interactions.py` `interactions_clear` (~3627-3665), only where it reads `registry["ran"]`. Change the record test to `name_has_claims(cmd, name)` for now. Task 2 adds the list.
+- Modify: `skills/highlighting-interactions/scripts/pymol_interactions.py` `interactions_clear` (~3627-3665). Replace its whole registry block: delete `registry = _session_registry(cmd)` and `registry["ran"].discard(name)`, compute `recorded = name_has_claims(cmd, name)` before calling `restore_overrides(cmd, name)`, and leave the rest of the function as it is. Task 2 adds the list.
 - Test: `tests/unit/test_interactions_adapter.py`. Extend `StubCmd`, and rewrite the registry tests at 1240-1700.
 
 **Interfaces:**
@@ -145,6 +145,12 @@ def test_restore_keeps_a_name_that_extends_another():
 
 def test_restore_ignores_atoms_that_are_gone():
     # claim atoms of object "m", then stub drops all of m's atoms: restore "a" returns 0, no call
+
+def test_clear_restores_claims_and_reports_the_record(monkeypatch, capsys):
+    # atoms claimed by "interactions", group present: interactions_clear unsets them, removes the claims,
+    # and its line starts "interactions_clear: restored 2 backbone atoms" with no "no record" tail;
+    # a second clear on the same name prints "interactions_clear: nothing to clear for interactions"
+    # after the group is gone
 
 def test_reconcile_keeps_atoms_both_runs_need():
     # run 1 claims atoms 1,2 for "a"; reconcile "a" with atoms 2,3: atom 1 restored, 2 kept
@@ -381,7 +387,7 @@ def test_new_out_file_follows_the_umask(monkeypatch, capsys, temp_dir, mask, mod
 - [ ] **Step 2: Run them and see them fail.** Run `uv run pytest tests/unit/test_interactions_adapter.py -q -k "out or umask or destination"`. Expected: the new tests fail.
 
 - [ ] **Step 3: Implement** to spec 2.1-2.3:
-  - `interactions` checks `out` (a `str` or `None`; `None` becomes `""`) before `validate_name`.
+  - `interactions` takes `out: str | None = ""`, with its docstring saying `None` means no file. It checks `out` (a `str` or `None`; `None` becomes `""`) before `validate_name`.
   - `_write_table(new=False)` resolves the target with `os.path.realpath` and dispatches on `_destination_mode`.
   - On `replace`, a `PermissionError` from creating the staging file on an existing destination falls back to `_write_in_place`.
   - A `ValueError` becomes `could not write <path>: <error>`.
@@ -523,7 +529,7 @@ def test_alkyne_ch_gives_a_ch_pi_row():
 
 - [ ] **Step 5: Lint and types.** Same command as Task 1 Step 6.
 
-- [ ] **Step 6: Commit.** Run `git add skills/highlighting-interactions tests/unit docs/hyperpowers/specs/2026-12-15-highlighting-interactions-design.md`, then `git commit -m "Count thiazolium N-H and nitro O without bond orders; place the alkyne H"`.
+- [ ] **Step 6: Commit.** Run `git status --short`, then `git add skills/highlighting-interactions/scripts/pymol_interactions.py skills/highlighting-interactions/criteria.md docs/hyperpowers/specs/2026-12-15-highlighting-interactions-design.md tests/unit/test_interactions_hydrogens.py tests/unit/test_interactions_metal.py tests/unit/test_interactions_weak.py`. Check `git diff --cached --stat`, then `git commit -m "Count thiazolium N-H and nitro O without bond orders; place the alkyne H"`.
 
 ## Stage 4: Test gaps
 
@@ -597,7 +603,7 @@ def test_band_edge_at_the_grading_seam(cls, measure, edge, at, below):
   - `uv run mypy && uv run mypy tests/live/test_live_interactions.py`: clean.
   - Mutation check: change one seam bound in `CRITERIA` by 0.5 in a scratch edit, confirm exactly one seam row fails, then revert that scratch edit by hand.
 
-- [ ] **Step 5: Commit.** Run `git add tests pyproject.toml`, then `git commit -m "Close the adapter, live and band-edge test gaps"`.
+- [ ] **Step 5: Commit.** Run `git status --short`, then `git add pyproject.toml tests/unit/test_interactions_adapter.py tests/unit/test_interactions_core.py tests/unit/test_interactions_aromatic.py tests/live/test_live_pymol_api.py tests/live/test_live_interactions.py`. Check `git diff --cached --stat`, then `git commit -m "Close the adapter, live and band-edge test gaps"`.
 
 ### Task 8: The `hsg` fixture failure seen once
 
@@ -626,9 +632,13 @@ def test_band_edge_at_the_grading_seam(cls, measure, edge, at, below):
   - A fix that needs a design decision or a change in `src/`: report BLOCKED.
   - All 30 runs passing: the instrumentation is the resolution.
 
-- [ ] **Step 4: Run the live module once more.** Run `uv run pytest -m live tests/live/test_live_interactions.py -q`, unsandboxed. Expected: all pass.
+- [ ] **Step 4: Run the checks.**
+  - Any new regression test, alone: it passes (and it failed before the fix).
+  - `uv run pytest tests/unit -q`: all pass.
+  - `uv run pytest -m live tests/live/test_live_interactions.py -q`, unsandboxed: all pass.
+  - `uv run ruff format --check skills tests && uv run ruff check skills tests && uv run mypy && uv run mypy tests/live/test_live_interactions.py`: clean.
 
-- [ ] **Step 5: Commit.** Run `git add tests/live/test_live_interactions.py` (plus any fixed file), then `git commit -m "Make the hsg fixture report its probe output"`.
+- [ ] **Step 5: Commit.** Run `git status --short` and stage only `tests/live/test_live_interactions.py` and the files the fix changed, each named. Check `git diff --cached --stat`, then `git commit -m "Make the hsg fixture report its probe output"`.
 
 ## Stage 5: Text and backlog
 
@@ -665,4 +675,4 @@ def test_band_edge_at_the_grading_seam(cls, measure, edge, at, below):
 
 - [ ] **Step 4: Run the checks.** Run `uv run pytest tests/unit -q && uv run ruff check skills tests`. Expected: all pass and clean. Then `grep -n "lost on restart\|no record of backbone changes" skills/highlighting-interactions/SKILL.md`. Expected: no line saying the record is lost on a session load.
 
-- [ ] **Step 5: Commit.** Run `git add skills/highlighting-interactions/SKILL.md docs/hyperpowers/specs`, then `git commit -m "Describe the session-persistent record and clear the backlog"`.
+- [ ] **Step 5: Commit.** Run `git status --short`, then `git add skills/highlighting-interactions/SKILL.md docs/hyperpowers/specs/2026-12-16-interactions-backlog-design.md docs/hyperpowers/specs/2026-12-15-highlighting-interactions-design.md` (the `git rm` of `BACKLOG.md` is already staged). Check `git diff --cached --stat`, then `git commit -m "Describe the session-persistent record and clear the backlog"`.
