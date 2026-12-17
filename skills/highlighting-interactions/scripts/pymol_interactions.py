@@ -7,10 +7,12 @@ imports with no PyMOL present so that the classifier can be tested on its own.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
 import secrets
+import stat
 import sys
 import tempfile
 import time
@@ -3373,19 +3375,48 @@ def output_budget() -> int:
     return max(int(limit) - _OUTPUT_HEADROOM, 0)
 
 
+def _replace_file(table: str, path: Path) -> None:
+    """Replace the file at ``path`` with ``table`` in one step, so that a failed write leaves it intact.
+
+    The table goes to a new file beside the destination, is synced, and is then renamed over it. A
+    symlink at ``path`` is followed, so the link survives and its target receives the table.
+
+    :raises OSError: When any step fails, after the new file is removed.
+    """
+    target = Path(os.path.realpath(path))
+    temp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    # Opened before the cleanup guard, so that a name collision never removes another file.
+    handle = temp.open("x", encoding="utf-8")
+    try:
+        with handle:
+            handle.write(table)
+            handle.flush()
+            os.fsync(handle.fileno())
+        # Keep the mode the destination had, as writing it in place would have.
+        with contextlib.suppress(FileNotFoundError):
+            temp.chmod(stat.S_IMODE(target.stat().st_mode))
+        temp.replace(target)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
 def _write_table(table: str, path: Path, *, new: bool = False) -> str | None:
-    """Write ``table`` to ``path``, which must not exist when ``new``.
+    """Write ``table`` to ``path``, which must not exist when ``new`` and is replaced otherwise.
 
     :returns: The ``could not write`` line when writing failed, otherwise ``None``.
     :raises FileExistsError: When ``new`` and ``path`` exists.
     """
     try:
-        with path.open("x" if new else "w", encoding="utf-8") as handle:
+        if not new:
+            _replace_file(table, path)
+            return None
+        with path.open("x", encoding="utf-8") as handle:
             handle.write(table)
-    except FileExistsError:
-        # Only exclusive creation raises this; the caller picks the next name.
-        raise
     except OSError as error:
+        if new and isinstance(error, FileExistsError):
+            # Only exclusive creation of ``path`` gets here; the caller picks the next name.
+            raise
         return f"could not write {path}: {error.strerror or error}"
     return None
 

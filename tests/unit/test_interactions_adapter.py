@@ -1,4 +1,6 @@
+import errno
 import math
+import os
 import sys
 import time
 import types
@@ -1783,6 +1785,99 @@ def test_unwritable_out_under_quiet_raises_after_drawing(monkeypatch, tmp_path):
     assert stub.objects["interactions"] == "object:group"
     assert stub.groups == {"interactions_hbond": "interactions"}
     assert ("set", (HELPER, 0, _sel(3))) in _helper_calls(stub)
+
+
+class _HalfWrite:
+    """A writable file handle that writes half of what it is given, then fails as a full disk would."""
+
+    def __init__(self, handle):
+        self._handle = handle
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self._handle.close()
+
+    def write(self, text):
+        self._handle.write(text[: len(text) // 2])
+        self._handle.flush()
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    def __getattr__(self, attr):
+        return getattr(self._handle, attr)
+
+
+def _fail_mid_write(monkeypatch, m):
+    real_open = Path.open
+
+    def half_open(self, mode="r", *args, **kwargs):
+        handle = real_open(self, mode, *args, **kwargs)
+        return _HalfWrite(handle) if mode in {"w", "x"} else handle
+
+    monkeypatch.setattr(m.Path, "open", half_open)
+
+
+def _fail_call(owner, name):
+    def patch(monkeypatch, m):
+        def fail(*_args):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        monkeypatch.setattr(getattr(m, owner), name, fail)
+
+    return patch
+
+
+@pytest.mark.parametrize(
+    "fail",
+    [_fail_mid_write, _fail_call("os", "fsync"), _fail_call("Path", "replace")],
+    ids=["write", "fsync", "replace"],
+)
+def test_failed_out_write_keeps_the_old_file(monkeypatch, capsys, temp_dir, tmp_path, fail):
+    folder = tmp_path / "kept"
+    folder.mkdir()
+    path = folder / "table.txt"
+    old = b"the previous table\n" * 50
+    path.write_bytes(old)
+    m = load_script()
+    rows = _table_rows(m, 30)
+    fail(monkeypatch, m)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, limit="2000", out=str(path))
+    first, *rest = capsys.readouterr().out.splitlines()
+    assert first.startswith(f"could not write {path}: ")
+    assert "\n".join(rest) == _table(m, rows, result, s)
+    assert path.read_bytes() == old
+    assert [p.name for p in folder.iterdir()] == ["table.txt"]
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_out_replaces_an_existing_file_and_keeps_its_mode(monkeypatch, capsys, temp_dir):
+    path = Path.cwd() / "table.txt"
+    path.write_text("old", encoding="utf-8")
+    path.chmod(0o640)
+    rows = _table_rows(load_script(), 1)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, out="table.txt")
+    assert path.read_text(encoding="utf-8") == _table(m, rows, result, s)
+    assert path.stat().st_mode & 0o777 == 0o640
+    assert [p.name for p in Path.cwd().iterdir()] == ["table.txt"]
+    capsys.readouterr()
+
+
+def test_out_symlink_is_written_through_and_kept(monkeypatch, capsys, temp_dir, tmp_path):
+    folder = tmp_path / "real"
+    folder.mkdir()
+    real = folder / "table.txt"
+    real.write_text("old", encoding="utf-8")
+    link = Path.cwd() / "link.txt"
+    link.symlink_to(real)
+    rows = _table_rows(load_script(), 30)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, limit="2000", out="link.txt")
+    assert link.is_symlink()
+    assert link.readlink() == real
+    assert real.read_text(encoding="utf-8") == _table(m, rows, result, s)
+    assert capsys.readouterr().out.splitlines()[0].endswith(f"full table written to {link}")
+    assert [p.name for p in folder.iterdir()] == ["table.txt"]
+    assert [p.name for p in Path.cwd().iterdir()] == ["link.txt"]
 
 
 def test_out_is_the_eighth_positional_argument(monkeypatch, capsys, temp_dir, tmp_path):
