@@ -79,7 +79,7 @@ Plan notes, departures from the spec's file list that change no decision:
 
 **Interfaces:**
 - Produces, in `pymol_styling.py`:
-  - `RGB = tuple[float, float, float]`; `CmdException` (from `pymol`, or the stand-in class as in the interactions script).
+  - `RGB = tuple[float, float, float]`; `Vec = tuple[float, float, float]`; `CmdException` (from `pymol`, or the stand-in class as in the interactions script).
   - `hex_rgb(code: str) -> RGB`: `"#77AADD"` to channels in 0..1.
   - `blend_white(code: str, t: float = 0.5) -> str`: each 0..255 channel `c + (255 - c) * t`, rounded half up, returned as `"#RRGGBB"`.
   - `COLOURS: dict[str, RGB]`: every name of the spec's Colours table except `hp_st_el_<symbol>` (added in Task 14).
@@ -215,12 +215,13 @@ git commit -m "Add the styling script skeleton with colours and palettes"
   - `write_record(cmd: Any, record: dict[str, Any]) -> None`.
   - `object_own_setting(cmd: Any, name: str, obj: str) -> object | None`: the object's own value, or `None` when it inherits. Reads `cmd.get_object_settings(obj)` (a list of `[index, type, value]`, or `None`) against `pymol.setting._get_index(name)`.
   - `cell_shown(cmd: Any, obj: str) -> bool`: `12 in cmd.get_vis()[obj][2]`.
-  - `class Transaction`: context manager, `Transaction(cmd)`. Methods: `set_global(name: str, value: object) -> None` (records the original in `baseline` only if absent, then `cmd.set`); `set_object(name: str, value: object, obj: str) -> None` (records `object_own_setting` once per object and name in `objects[obj]["settings"]`); `save_atoms(selection: str) -> None` (alters `p.hp_st_color=color`, `p.hp_st_vdw=vdw`, `p.hp_st_ss=ss`, `p.hp_st_reps=reps` on atoms where `p.hp_st_color` is `None`); `set_enabled(obj: str, enabled: bool) -> None` (records the original once in `objects[obj]["enabled"]`); `show_cell(obj: str) -> None` (records `cell_shown` once in `objects[obj]["cell"]`); `record_bond(obj: str, id1: int, id2: int, order: int) -> None` (appends to `objects[obj]["bonds"]`); `add_undo(fn: Callable[[], None]) -> None`. On a normal exit it writes the record. On an exception it runs every undo in reverse order (restoring settings, enabled flags, bonds and the record as they were before the transaction, and clearing `p.hp_st_*` values this transaction wrote), then re-raises the original exception.
-  - `restore_object(cmd: Any, record: dict[str, Any], obj: str) -> list[str]`: restores one object's settings (`cmd.unset(name, obj)` where the original was `None`), atom colours, vdw, ss and reps from `p.hp_st_*` (then clears them), enabled flag, cell, removed bonds (`cmd.bond` by `ID` with the recorded order); returns note lines. An object no longer present is skipped with the note `"<obj>: no longer exists, skipped"`.
+  - `class Transaction`: context manager, `Transaction(cmd)`. Methods: `set_global(name: str, value: object) -> None` (records the original in `baseline` only if absent, then `cmd.set`); `set_object(name: str, value: object, obj: str) -> None` (records `object_own_setting` once per object and name in `objects[obj]["settings"]`); `set_atoms(name: str, value: object, selection: str) -> None` (atom-level settings such as `stick_radius` and `sphere_scale` on a selection: first records each atom's own value, once, in the atom property `p.hp_st_s_<name>` as `repr(value)`, or `""` when the atom inherits, read with `atom_own_values`; then `cmd.set(name, value, selection)`); `save_atoms(selection: str) -> None` (alters `p.hp_st_color=color`, `p.hp_st_vdw=vdw`, `p.hp_st_ss=ss`, `p.hp_st_reps=reps` on atoms where `p.hp_st_color` is `None`); `set_enabled(obj: str, enabled: bool) -> None` (records the original once in `objects[obj]["enabled"]`); `show_cell(obj: str) -> None` (records `cell_shown` once in `objects[obj]["cell"]`); `record_bond(obj: str, id1: int, id2: int, order: int) -> None` (appends to `objects[obj]["bonds"]`); `add_undo(fn: Callable[[], None]) -> None`; `on_commit(fn: Callable[[], None]) -> None` (runs after the outermost transaction exits normally). Transactions nest: a `Transaction` opened while another is active for the same `cmd` joins it, so a command called by another command (`style_ligand` from `style_complex`, `style_surface` from `style_esp`) commits or rolls back with its caller; only the outermost exit writes the record and runs the commit callbacks. On an exception the outermost transaction runs every undo in reverse order (restoring settings, atom-level settings, enabled flags, bonds and the record as they were before, and clearing `p.hp_st_*` values it wrote), then re-raises the original exception.
+  - `atom_own_values(cmd: Any, name: str, selection: str) -> dict[tuple[str, int], object | None]`: each atom's own value of `name`, or `None` when it inherits. One scratch copy of the selection (`cmd.get_unused_name`) gets two different object-level values; atoms whose reading does not change hold their own value. The scratch object is deleted in a `finally`. Generalises `atom_setting` in `pymol_interactions.py:2685-2712` to many atoms with one copy.
+  - `restore_object(cmd: Any, record: dict[str, Any], obj: str) -> list[str]`: restores one object's settings (`cmd.unset(name, obj)` where the original was `None`), atom-level settings from `p.hp_st_s_<name>` (`cmd.unset(name, atom)` for `""`, else the recorded value; then clears the property), atom colours, vdw, ss and reps from `p.hp_st_*` (then clears them), enabled flag, cell, removed bonds (`cmd.bond` by `ID` with the recorded order); returns note lines. An object no longer present is skipped with the note `"<obj>: no longer exists, skipped"`.
   - Commands `style_reset(quiet: str = "0") -> None` and `style_clear(obj: str, quiet: str = "0") -> None`: reset restores the baseline globals (colour space via `cmd.space`, background via `cmd.bg_color`, others via `cmd.set`), every object, then deletes owned output (Task 3 fills that in through `delete_owned`), and empties the record; clear restores and deletes for one object and keeps the rest. Both print one summary line unless quiet; on no record they print `"style_reset: nothing recorded"` (or `style_clear`).
 - Produces, in `tests/support/styling.py`: `StubCmd` and `install_stub(monkeypatch, stub) -> None` (sets `sys.modules["pymol"]` to a namespace with `cmd=stub`, `CmdException`, and `setting` with `_get_index`).
 
-`StubCmd` behaviour (documented in its docstring): `settings` (global name to value), `object_settings` (object to name to value), `objects` (name to type string, `"object:molecule"` etc.), `groups` (member to group), `enabled` (set of names), `cell` (set of objects with the cell shown), `colors` (name to RGB), `atoms` (list of dicts with `model`, `index`, `ID`, `elem`, `name`, `resn`, `resi`, `chain`, `segi`, `color`, `vdw`, `ss`, `reps`, `coord`, `p`), `bonds` (set of `(model, ID1, ID2, order)`), `selections` (selection text without outer parentheses to a list of `(model, index)`; an object name selects its atoms; `all` selects every atom; anything else raises `CmdException("Invalid selection")`), `view` (18 floats), `state` (current state), `_pymol.session`. `iterate` and `alter` exec the expression per selected atom with the atom fields, `p` (an `AtomProperties` as in the adapter test) and the `space` dict; `alter` writes changed fields back. `fail` and `fail_after` inject failures as in `tests/unit/test_interactions_adapter.py:33-80`. Every call is appended to `calls`. Unknown method names raise `AttributeError`.
+`StubCmd` behaviour (documented in its docstring): `settings` (global name to value), `object_settings` (object to name to value), `atom_settings` (`(model, index)` to name to value; `set(name, value, selection)` on a selection that is not an object name writes here, `unset` removes, `iterate` exposes `s.<name>` as the atom value, else the object value, else the global), `objects` (name to type string, `"object:molecule"` etc.), `groups` (member to group), `enabled` (set of names), `cell` (set of objects with the cell shown), `colors` (name to RGB), `atoms` (list of dicts with `model`, `index`, `ID`, `elem`, `name`, `resn`, `resi`, `chain`, `segi`, `color`, `vdw`, `ss`, `reps`, `coord`, `p`), `bonds` (set of `(model, ID1, ID2, order)`), `selections` (selection text without outer parentheses to a list of `(model, index)`; an object name selects its atoms; `all` selects every atom; anything else raises `CmdException("Invalid selection")`), `view` (18 floats), `state` (current state), `_pymol.session`. `iterate` and `alter` exec the expression per selected atom with the atom fields, `p` (an `AtomProperties` as in the adapter test) and the `space` dict; `alter` writes changed fields back. `fail` and `fail_after` inject failures as in `tests/unit/test_interactions_adapter.py:33-80`. Every call is appended to `calls`. Unknown method names raise `AttributeError`.
 
 **Mirror:** `tests/unit/test_interactions_adapter.py:20-293` (stub); `skills/highlighting-interactions/scripts/pymol_interactions.py:2732-2785` (session storage), `3024-3065` (rollback reporting).
 
@@ -289,6 +290,33 @@ def test_record_version(monkeypatch):
     stub._pymol.session.hp_styling = {"version": 0, "baseline": {"ambient": 0.1}}
     assert m.read_record(stub)["owned"] == {} and m.read_record(stub)["baseline"] == {"ambient": 0.1}
 
+def test_nested_transaction_rolls_back_with_its_caller(monkeypatch):
+    m, stub = setup(monkeypatch, settings={"ambient": 0.14, "direct": 0.45})
+    with pytest.raises(RuntimeError):
+        with m.Transaction(stub) as outer:
+            with m.Transaction(stub) as inner:
+                inner.set_global("direct", 0.5)
+            outer.set_global("ambient", 0.45)
+            raise RuntimeError("boom")
+    assert (stub.settings["ambient"], stub.settings["direct"]) == (0.14, 0.45)
+
+def test_commit_callbacks_run_only_after_the_outermost_exit(monkeypatch):
+    m, stub = setup(monkeypatch)
+    ran = []
+    with m.Transaction(stub):
+        with m.Transaction(stub) as inner:
+            inner.on_commit(lambda: ran.append(1))
+        assert ran == []
+    assert ran == [1]
+
+def test_atom_level_settings_restore_own_and_inherited(monkeypatch):
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
+    stub.atom_settings = {("m", 1): {"stick_radius": 0.3}}           # atom 2 inherits
+    with m.Transaction(stub) as tx:
+        tx.set_atoms("stick_radius", 0.15, "m")
+    m.style_reset(quiet="1")
+    assert stub.atom_settings == {("m", 1): {"stick_radius": 0.3}}
+
 def test_reset_without_record(monkeypatch, capsys):
     m, stub = setup(monkeypatch)
     m.style_reset()
@@ -338,7 +366,7 @@ git commit -m "Record styling changes in the session and restore them on reset"
   - `owned_marker(cmd: Any, name: str) -> dict[str, Any]`: `{"type": cmd.get_type(name), ...}` plus, by type: molecule `"token"` (`secrets.token_hex(8)`, written as `p.hp_st_owner` on every atom); map, surface, measurement `"extent"` (`cmd.get_extent(name)` rounded to 0.01); selection `"count"` (`cmd.count_atoms(name)`); group and ramp nothing more.
   - `is_owned(cmd: Any, record: dict[str, Any], name: str) -> bool`: the name is in `record["owned"]`, exists, has the recorded type, and its marker matches (all atoms carry the token; extent or count equal).
   - `claim(cmd: Any, record: dict[str, Any], name: str) -> None`: raises `CmdException(f"'{name}' exists and was not created by styling; rename it or pass name=")` when `name` exists and `is_owned` is false. A recorded name that no longer exists, or fails the marker check, is dropped from `record["owned"]`.
-  - `replace_outputs(tx: Transaction, target: str, command: str, build: Callable[[Callable[[str], str]], Mapping[str, str]]) -> list[str]`: `build` receives `temp(suffix) -> str` returning `_hp_st_tmp_<n>_<suffix>` names, creates the new output under them, and returns a mapping of each temporary name to its final name (final names may only be known after building, as for `symexp` mates). `command` is the key that groups one command's outputs for one target (`"style_surface"`, `"style_esp"`, `"style_lattice"`, `"ts_bond:<ID1>-<ID2>"`, `"style_ts"`). Then: `claim` every final name (a foreign one aborts the whole call); the four steps of the spec's "Owned output and names": rename the previous outputs (owned entries with this `target` and `command` that pass `is_owned`) to `_hp_st_bak_<n>_<suffix>`, rename temporaries to finals and record each in `owned` as `{"target": target, "command": command, "marker": owned_marker(...)}`, delete backups. A failure in build, the claims or the renames deletes temporaries, renames backups back and leaves `owned` unchanged, then re-raises. A failure deleting a backup prints `"styling: left backup objects <names>"`. Returns the final names.
+  - `replace_outputs(tx: Transaction, target: str, command: str, build: Callable[[Callable[[str], str]], Mapping[str, str]]) -> list[str]`: `build` receives `temp(suffix) -> str` returning `_hp_st_tmp_<n>_<suffix>` names, creates the new output under them, and returns a mapping of each temporary name to its final name (final names may only be known after building, as for `symexp` mates). `command` is the key that groups one command's outputs for one target (`"style_surface"`, `"style_esp"`, `"style_lattice"`, `"ts_bond:<ID1>-<ID2>"`, `"style_ts"`). Then: `claim` every final name (a foreign one aborts the whole call); the four steps of the spec's "Owned output and names": rename the previous outputs (owned entries with this `target` and `command` that pass `is_owned`) to `_hp_st_bak_<n>_<suffix>`, rename temporaries to finals and record each in `owned` as `{"target": target, "command": command, "marker": owned_marker(...)}`. The backups are deleted by a `tx.on_commit` callback, so they survive until the whole command, and any command enclosing it, has succeeded. `tx.add_undo` registers the reverse: delete the new finals, rename the backups back, restore the previous `owned` entries. So a failure anywhere later in the transaction (colouring, settings, a nested command) restores the previous output, and a failure inside `replace_outputs` itself deletes its temporaries and re-raises. A failure deleting a backup at commit prints `"styling: left backup objects <names>"`. Returns the final names.
   - `delete_owned(cmd: Any, record: dict[str, Any], target: str | None) -> list[str]`: deletes owned outputs of `target` (all when `None`) that pass `is_owned`; members of an owned group that are not owned move to the top level first (`cmd.group(<group>, <member>, action="remove")` as in `_release_foreign_members`); entries that fail the check are dropped and reported. Called by `style_clear` and `style_reset`.
 
 **Mirror:** `skills/highlighting-interactions/scripts/pymol_interactions.py:2719-2729`, `2799-2853`, `2994-3077`, `3155-3167`.
@@ -413,7 +441,19 @@ def test_foreign_final_found_after_build_aborts_and_cleans_up(monkeypatch):
     assert [n for n in stub.objects if n.startswith(("_hp_st_tmp_", "_hp_st_bak_"))] == []
 ```
 
-`make(stub, name)` adds a two-atom molecule and returns `name`.
+`make(stub, name)` adds a two-atom molecule and returns `name`. Also add:
+
+```python
+def test_failure_after_replacement_in_the_same_command_restores_previous_output(monkeypatch):
+    m, stub, _ = owned_surface(monkeypatch)
+    token_before = first_atom(stub, "m_surf")["p"].hp_st_owner
+    with pytest.raises(RuntimeError):
+        with m.Transaction(stub) as tx:
+            m.replace_outputs(tx, "m", "style_surface", lambda temp: {make(stub, temp("surf")): "m_surf"})
+            raise RuntimeError("colouring failed")
+    assert first_atom(stub, "m_surf")["p"].hp_st_owner == token_before
+    assert [n for n in stub.objects if n.startswith(("_hp_st_tmp_", "_hp_st_bak_"))] == []
+```
 
 - [ ] **Step 2: Run to verify they fail**
 
@@ -451,8 +491,9 @@ git commit -m "Check styling output ownership by marker and replace it through b
   - `PRESETS: dict[str, dict[str, object]]`: the spec's `style_scene` table for `publication`, `goodsell`, `toon`, `rubber`, `xray`, every column with the same 22 keys (all rows except `orthoscopic` and `field_of_view`). `bg_color` is stored under the key `"bg_color"` and applied with `cmd.bg_color`; `space` with `cmd.space`.
   - `preset_settings(preset: str, ortho: bool, fov: float) -> dict[str, object]`: the preset's 22 keys plus `orthoscopic` (1 or 0) and `field_of_view`.
   - Command `style_scene(preset: str = "publication", ortho: str = "0", fov: str = "20", quiet: str = "0") -> None`: defines colours, applies `preset_settings` through `tx.set_global`, stores `record["preset"]`.
-  - Command `style_chains(obj: str, palette: str = "Light", quiet: str = "0") -> dict[str, str]`: per chain of `obj` (`cmd.get_chains`), `tx.save_atoms`, colours carbons, cartoon and surface (`cmd.color(name, f"({obj}) and chain {c} and elem C")`, `cmd.set("cartoon_color", name, ...)`, `cmd.set("surface_color", name, ...)` through `tx.set_object` where object-level); prints `"style_chains: palette repeats for chains I"` when chains repeat; records the colours used in `record["accents"]["on_screen"]` (list of names).
-  - Command `style_ligand(selection: str, accent: str = "", radius: str = "0.22", quiet: str = "0") -> str`: picks `accent` (a name from `ACCENTS`, or `choose_accent` over the on-screen colours, with accents already given to other ligands in `record["accents"]["taken"]`), colours the selection's carbons, sets `stick_radius` on the selection's atoms (`cmd.set("stick_radius", r, selection)` with the original recorded per object through `tx`), returns the accent name.
+  - `note_on_screen(record: dict[str, Any], names: Iterable[str]) -> None`: adds colour names to `record["accents"]["on_screen"]` (no duplicates). Every command that puts colours on screen calls it before any `style_ligand`: `style_chains` (its palette colours), `style_complex` (`hp_st_gray85`, `hp_st_gray70`, `hp_st_water`), `style_surface` (its scheme's colours: the four YRB colours, `hp_st_surface`, or the chain colours). `style_ligand` chooses against `[COLOURS[n] for n in on_screen]`.
+  - Command `style_chains(obj: str, palette: str = "Light", quiet: str = "0") -> dict[str, str]`: `require_molecule(obj)` first; per chain of `obj` (`cmd.get_chains`), `tx.save_atoms`, colours carbons, cartoon and surface (`cmd.color(name, f"({obj}) and chain {c} and elem C")`, `cmd.set("cartoon_color", name, ...)`, `cmd.set("surface_color", name, ...)` through `tx.set_object` where object-level); prints `"style_chains: palette repeats for chains I"` when chains repeat; records the colours used with `note_on_screen`.
+  - Command `style_ligand(selection: str, accent: str = "", radius: str = "0.22", quiet: str = "0") -> str`: picks `accent` (a name from `ACCENTS`, or `choose_accent` over the on-screen colours, with accents already given to other ligands in `record["accents"]["taken"]`), colours the selection's carbons, sets `stick_radius` on the selection's atoms through `tx.set_atoms("stick_radius", r, selection)`, returns the accent name.
 
 **Mirror:** `skills/highlighting-interactions/scripts/pymol_interactions.py:2601-2619` (argument parsing).
 
@@ -501,6 +542,11 @@ def test_style_chains_and_ligand_accent(monkeypatch, capsys):
     assert m.style_ligand("lig2") != "hp_st_accent_2"
     with pytest.raises(m.CmdException, match="accent"):
         m.style_ligand("lig", accent="hp_st_light_1")
+
+def test_style_chains_refuses_a_map(monkeypatch):
+    m, stub = setup(monkeypatch, objects={"mp": "object:map"})
+    with pytest.raises(m.CmdException, match="'mp' is not a molecule object"):
+        m.style_chains("mp")
 ```
 
 `protein_with_chains` builds a `StubCmd` molecule `m` with one carbon per chain and two ligand selections. `cmd.get_chains` on the stub returns the sorted distinct chains of the selection.
@@ -631,13 +677,14 @@ git commit -m "Add style_frame and style_fit"
 **Interfaces:**
 - Consumes: `Transaction.save_atoms`, `fit_distance`, `to_camera` (Tasks 2, 5), `read_record` (`record["preset"]`).
 - Produces:
-  - `short_segments(residues: Sequence[tuple[str, str]], min_len: int) -> list[str]`: `residues` are `(residue key, ss)` in chain order; returns the keys of every run of `H` or `S` shorter than `min_len`.
-  - Command `style_tidy_ss(selection: str, min_len: str = "4") -> int`: `tx.save_atoms`, sets `ss='L'` on the short runs (per chain, by `resi` order), `cmd.rebuild()`, returns the number of residues changed.
+  - `short_segments(residues: Sequence[tuple[str, str]], min_len: int) -> list[str]`: `residues` are `(residue key, ss)` in structural order; returns the keys of every run of `H` or `S` shorter than `min_len`.
+  - `residue_runs(cmd: Any, selection: str) -> list[list[tuple[str, str]]]`: one list per model and chain of `(residue key, ss)`, read with one `cmd.iterate` over `(<selection>) and polymer and name CA` in PyMOL's atom order (which handles insertion codes and negative numbers without sorting), consecutive duplicates removed; the residue key is `model/chain/resi`. Algorithm locked after the plan review (was "by `resi` order").
+  - Command `style_tidy_ss(selection: str, min_len: str = "4") -> int`: `tx.save_atoms`, sets `ss='L'` on the short runs of each list from `residue_runs`, `cmd.rebuild()`, returns the number of residues changed.
   - `outline_gain(scale: float) -> float`: `min(max(0.013 * scale ** -0.63, 0.03), 0.15)`.
   - `image_scale(distance: float, fov_deg: float, height_px: int) -> float`: `2 · distance · tan(fov/2) / height_px`.
   - `SIZES: dict[str, tuple[float, float | None, str]]`: `acs1` (3.33, None, "in"), `acs2` (7, None, "in"), `acs_toc` (3.25, 1.75, "in"), `nature1` (89, None, "mm"), `nature2` (183, None, "mm"), `cell_ga` (1200, 1200, "px").
   - `render_size(size: str, width: str, height: str, dpi: float, aspect: float) -> tuple[int, int]`: px, `in` or `mm` suffixes; missing height from `aspect` (window width / height); nothing given means `acs1`; values rounded with `round`.
-  - Command `style_render(out: str, size: str = "", width: str = "", height: str = "", dpi: str = "300", transparent: str = "0", outline: str = "auto") -> tuple[int, int]`: for the render only sets `ray_opaque_background` (when transparent), `cartoon_sampling` 14, `surface_quality` 1 and `ray_trace_gain` (auto: `outline_gain(image_scale(...))` unless `record["preset"]` is `goodsell` or `toon`), then `cmd.png(out, width=w, height=h, dpi=dpi, ray=1)`, then restores each value it changed (in a `finally`). Never loads the image.
+  - Command `style_render(out: str, size: str = "", width: str = "", height: str = "", dpi: str = "300", transparent: str = "0", outline: str = "auto") -> tuple[int, int]`: for the render only sets `ray_opaque_background` (when transparent), `cartoon_sampling` 14, `surface_quality` 1 and `ray_trace_gain` (auto: `outline_gain(image_scale(...))` unless `record["preset"]` is `goodsell` or `toon`; a number in [0, 1]: that gain; anything else raises `CmdException("outline must be auto or a number")`), then `cmd.png(out, width=w, height=h, dpi=dpi, ray=1)`, then restores each value it changed (in a `finally`). Never loads the image.
   - `blur_offsets(samples: int, aperture: float) -> list[tuple[float, float]]`: for i in 0..samples−1, θ = i·π·110/144, r = ½·aperture·√(i/(samples−1)), offset `(r·cos θ, r·sin θ)` in degrees.
   - Command `style_blur(out: str, focus: str = "", aperture: str = "2.5", samples: str = "24", budget: str = "300", preview: str = "0", width: str = "", height: str = "") -> str`: the spec's five steps; frames go to a `tempfile.mkdtemp()` directory deleted in a `finally`; after frame 1, `elapsed × samples > budget` raises `CmdException("style_blur: estimated <n> s exceeds budget=<budget>")`; numpy and PIL imported inside the function; averages with numpy (float32) and saves with PIL; restores `cmd.set_view(original)` and the light (`light` setting) in a `finally`. `samples` must be at least 2.
 
@@ -684,6 +731,13 @@ def test_render_restores_settings_and_never_loads(monkeypatch, tmp_path):
     assert any(n == "png" and kw["ray"] == 1 for n, _, kw in stub.calls)
     assert not any(n == "load" for n, _, _ in stub.calls)
 
+def test_numeric_outline_is_used_for_the_render(monkeypatch, tmp_path):
+    m, stub = render_stub(monkeypatch, settings={"ray_trace_gain": 0.06, "cartoon_sampling": -1, "surface_quality": 0})
+    m.style_render(str(tmp_path / "f.png"), width="600", height="400", outline="0.09")
+    assert stub.gain_at_png == [0.09] and stub.settings["ray_trace_gain"] == 0.06
+    with pytest.raises(m.CmdException, match="outline must be auto or a number"):
+        m.style_render(str(tmp_path / "f.png"), outline="thick")
+
 def test_goodsell_keeps_its_gain_under_auto(monkeypatch, tmp_path):
     ...  # record["preset"] = "goodsell"; the gain seen at png time is 0.1
 
@@ -697,7 +751,7 @@ def test_blur_budget_and_restore(monkeypatch, tmp_path):
         m.style_blur(str(tmp_path / "b.png"), samples="1")
 ```
 
-`render_stub` adds `png` (writes a tiny file and records `ray_trace_gain` at call time), `get_viewport` returning `(900, 600)`, `rebuild`, and `set_view`. Write `test_goodsell_keeps_its_gain_under_auto` out.
+`render_stub` adds `png` (writes a tiny file and appends `ray_trace_gain` at call time to `stub.gain_at_png`), `get_viewport` returning `(900, 600)`, `rebuild`, and `set_view`. Write `test_goodsell_keeps_its_gain_under_auto` out.
 
 - [ ] **Step 2: Run to verify they fail**
 
@@ -734,8 +788,8 @@ git commit -m "Add style_tidy_ss, style_render and style_blur"
 - Produces:
   - `auto_transparency(covered: float, site_residues: int) -> float`: 0.35 when `covered > 0.30` or `site_residues > 12`, else 0.0.
   - `water_selection(lig: str, site: str) -> str`: `"resn HOH and name O and (within 3.3 of ((<lig>) and elem N+O)) and (within 3.3 of ((<site>) and elem N+O))"`.
-  - Command `style_complex(lig: str, site: str = "", chains: str = "0", palette: str = "Light", transparency: str = "auto", frame: str = "1", quiet: str = "0") -> dict[str, object]`: the spec's bullets. `site` default `byres (polymer.protein within 4 of (<lig>)) and not (<lig>)`. `<lig>` must lie in one object (`single_object`). Cartoon `hp_st_gray85` or `style_chains`; pocket carbons `hp_st_gray70`, `stick_radius` 0.15 on `site`; `style_ligand`; hydrogens `hp_st_white`; waters per `water_selection` as spheres, `sphere_scale` 0.25, `hp_st_water`, other `resn HOH` hidden (`tx.save_atoms` first, so reps restore); never hides backbone atoms and never changes hydrogen visibility. `transparency` is `auto` or a number in [0, 1]; auto uses the covered fraction from `style_frame` (frame=0: covered 0.0). Prints the transparency it chose and why. Returns `{"accent", "transparency", "covered", "waters", "site_residues"}`.
-  - Command `style_grid(objs: str, chains: str = "0") -> None`: objects space-separated; sets `grid_mode` 1 and `orthoscopic` 1 through `tx.set_global`, applies the same cartoon colours (or `style_chains`) to each, and one shared view.
+  - Command `style_complex(lig: str, site: str = "", chains: str = "0", palette: str = "Light", transparency: str = "auto", frame: str = "1", quiet: str = "0") -> dict[str, object]`: the spec's bullets. `site` default `byres (polymer.protein within 4 of (<lig>)) and not (<lig>)`. `<lig>` must lie in one object (`single_object`). `note_on_screen` with `hp_st_gray85`, `hp_st_gray70`, `hp_st_water` before `style_ligand`; cartoon `hp_st_gray85` or `style_chains`; pocket carbons `hp_st_gray70`, `tx.set_atoms("stick_radius", 0.15, site)`; `style_ligand`; hydrogens `hp_st_white`; waters per `water_selection` as spheres, `tx.set_atoms("sphere_scale", 0.25, waters)`, `hp_st_water`, other `resn HOH` hidden (`tx.save_atoms` first, so reps restore); never hides backbone atoms and never changes hydrogen visibility. `transparency` is `auto` or a number in [0, 1]; auto uses the covered fraction from `style_frame` (frame=0: covered 0.0). Prints the transparency it chose and why. Returns `{"accent", "transparency", "covered", "waters", "site_residues"}`.
+  - Command `style_grid(objs: str, chains: str = "0") -> None`: objects space-separated, each checked with `require_molecule` before any change; sets `grid_mode` 1 and `orthoscopic` 1 through `tx.set_global`, applies the same cartoon colours (or `style_chains`) to each, and one shared view.
 
 **Mirror:** none beyond Tasks 4 and 5.
 
@@ -811,7 +865,7 @@ git commit -m "Add style_complex and style_grid"
 - Consumes: every command of Tasks 2-7.
 - Produces: `tests/live/test_live_styling.py` with a `PRELUDE` (as `tests/live/test_live_interactions.py:20-68`: `cmd.run(SCRIPT)`, command handles from `cmd.keyword`, `emit`) and `probe(tmp_path, body)`, extended by Tasks 12, 16 and 20.
 
-- [ ] **Step 1: Add the fixtures.** Download the mmCIF files for 1M17 and 5T35 from `https://files.rcsb.org/download/<CODE>.cif`, gzip them (`gzip -9`), and save as above. PyMOL loads `.cif.gz` directly.
+- [ ] **Step 1: Add the fixtures.** Run `curl -fsSL https://files.rcsb.org/download/1M17.cif | gzip -9 > tests/data/1m17.cif.gz` and the same for `5T35` into `tests/data/5t35.cif.gz`. The proxy variables come from the environment; do not prefix them on the command. In the Bash sandbox the command needs `files.rcsb.org` in its allowed domains. Check with `gzip -t tests/data/1m17.cif.gz tests/data/5t35.cif.gz` (no output means valid). PyMOL loads `.cif.gz` directly.
 
 - [ ] **Step 2: Write the live tests** (each loads fixtures from `tests/data/`, no network):
 
@@ -839,6 +893,10 @@ def test_frame_reports_the_covered_fraction_it_leaves(tmp_path):
 def test_render_size_and_overview_loops_stay_coloured(tmp_path):
     r = probe(tmp_path, BODY_RENDER)  # 5T35 overview with style_fit, style_render outline=auto 999 px; count loop pixels darker than 0.2
     assert r["size"] == [999, 666] and r["dark_loop_fraction"] < 0.5
+
+def test_close_range_outlines_stay_visible(tmp_path):
+    r = probe(tmp_path, BODY_CLOSE)   # 1HSG style_complex framed on MK1, style_render outline=auto 999 px; fraction of ligand-edge pixels darker than 0.2
+    assert r["gain"] == pytest.approx(0.15, abs=0.02) and r["dark_edge_fraction"] > 0.3
 
 def test_blur_writes_restores_and_stops_early(tmp_path):
     r = probe(tmp_path, BODY_BLUR, timeout=300)
@@ -875,7 +933,7 @@ git commit -m "Add the styling-core and styling-complexes skills with live tests
 
 ### Task 9: Stage 1 verification and gallery approval
 
-**Risk tier:** standard — the controller runs this with the user; it edits `~/.pymolrc` only after the user confirms
+**Risk tier:** high — a durable write outside the repository: it edits the user's `~/.pymolrc`, only after the user confirms
 
 **Depends on:** Task 8
 
@@ -888,7 +946,7 @@ git commit -m "Add the styling-core and styling-complexes skills with live tests
 
 - [ ] **Step 3: Wait for the user's gallery approval.** Changes the user asks for become fix tasks before Stage 2 starts.
 
-- [ ] **Step 4: Confirm and edit `~/.pymolrc`.** Ask the user to confirm, then remove the line that loads `pretty.py` and the `setPretty` line, leaving the rest of the file as it is. Show the user the two removed lines.
+- [ ] **Step 4: Confirm and edit `~/.pymolrc`.** Ask the user to confirm. Copy the file to `~/.pymolrc.bak-<date>` first. Remove exactly two lines: the one that loads `pretty.py` and the one that is `setPretty`; refuse and ask the user if either is not found exactly once. Show the user `diff ~/.pymolrc.bak-<date> ~/.pymolrc` (two deleted lines) and the restore command `cp ~/.pymolrc.bak-<date> ~/.pymolrc`.
 
 ## Stage 2: Surfaces
 
@@ -906,7 +964,7 @@ git commit -m "Add the styling-core and styling-complexes skills with live tests
 - Consumes: `require_molecule`, `derived_name`, `claim`, `replace_outputs`, `Transaction`, `style_ligand`, `style_chains` colours.
 - Produces:
   - `yrb_class(resn: str, name: str, elem: str, bonded: Collection[str]) -> str`: in order: `"r"` for ASP OD1/OD2 and GLU OE1/OE2; `"b"` for LYS NZ and ARG NE/NH1/NH2; `"y"` for carbon with no N or O in `bonded`; else `"w"`.
-  - Command `style_surface(obj: str, scheme: str = "yrb", carve: str = "", cutoff: str = "7", ao: str = "10", transparency: str = "0", cavities: str = "0", ligand: str = "", name: str = "") -> str`: builds `<base>_surf` with `replace_outputs(tx, obj, "style_surface", build)` from `cmd.create(temp("surf"), "(<obj>) and polymer and not hydro")`, shows only the surface; `carve` makes the named selection `temp("carve")` mapped to `<base>_carve` (owned) and sets `surface_carve_selection` to the final name `<base>_carve` (it resolves once the renames finish) and `surface_carve_cutoff` on the copy; `two_sided_lighting` 1; `ao` > 0 sets `ambient_occlusion_mode` 1 and `ambient_occlusion_scale`, 0 sets mode 0; `transparency` in [0, 1] sets surface `transparency` on the copy; `cavities=1` sets `surface_cavity_mode` 1; schemes `yrb` (colour atoms of the copy by `yrb_class`, reading bonded elements with `cmd.iterate` over neighbours), `plain` (`hp_st_surface`), `chains` (the chain palette of the source object's chains); `ligand=<sel>` then runs `style_ligand(sel)`. Returns the surface object name. Global settings go through `tx.set_global`, object settings through `tx.set_object`.
+  - Command `style_surface(obj: str, scheme: str = "yrb", carve: str = "", cutoff: str = "7", ao: str = "10", transparency: str = "0", cavities: str = "0", ligand: str = "", name: str = "") -> str`: builds `<base>_surf` with `replace_outputs(tx, obj, "style_surface", build)` from `cmd.create(temp("surf"), "(<obj>) and polymer and not hydro")`, shows only the surface; `carve` makes the named selection `temp("carve")` mapped to `<base>_carve` (owned) and sets `surface_carve_selection` to the final name `<base>_carve` (it resolves once the renames finish) and `surface_carve_cutoff` on the copy; `two_sided_lighting` 1; `ao` > 0 sets `ambient_occlusion_mode` 1 and `ambient_occlusion_scale`, 0 sets mode 0; `transparency` in [0, 1] sets surface `transparency` on the copy; `cavities=1` sets `surface_cavity_mode` 1; schemes `yrb` (colour atoms of the copy by `yrb_class`, reading bonded elements with `cmd.iterate` over neighbours), `plain` (`hp_st_surface`), `chains` (the chain palette of the source object's chains); `note_on_screen` with the scheme's colours; `ligand=<sel>` then runs `style_ligand(sel)`, which joins this command's transaction. Returns the surface object name. Global settings go through `tx.set_global`, object settings through `tx.set_object`.
 
 **Mirror:** Task 3's `replace_outputs` contract.
 
@@ -938,6 +996,12 @@ def test_ligand_is_recoloured_only_when_given(monkeypatch):
     assert not any(n == "color" and "lig" in str(a) for n, a, _ in stub.calls)
     m.style_surface("m", carve="lig", ligand="lig")
     assert any(n == "color" and "lig" in str(a) for n, a, _ in stub.calls)
+
+def test_ligand_accent_avoids_yrb_yellow(monkeypatch):
+    m, stub = surface_stub(monkeypatch)
+    m.style_ligand("lig", accent="hp_st_accent_1")          # bluish green already given to another ligand
+    m.style_surface("m", carve="lig", ligand="lig2")
+    assert m.read_record(stub)["accents"]["taken"][-1] == "hp_st_accent_4"   # orange is 20.9 from YRB yellow, blue 9.7 from YRB blue
 
 def test_ao_and_bad_scheme(monkeypatch):
     m, stub = surface_stub(monkeypatch)
@@ -989,7 +1053,7 @@ git commit -m "Add style_surface with YRB colouring and carved surfaces"
   - `esp_ramp(kind: str, value_range: float) -> tuple[list[float], list[list[float]]]`: `rwb` levels `[-r, 0.0, r]`, colours `#B2182B`, `[1.0, 1.0, 1.0]`, `#2166AB`; `rainbow` levels `[-r, -r/2, 0.0, r/2, r]`, colours (0.85, 0, 0), (1.0, 0.85, 0), (0.1, 0.75, 0.2), (0, 0.7, 0.9), (0, 0.15, 0.85). Every component a Python `float`. `value_range <= 0` raises `CmdException` naming `range`.
   - `find_tool(name: str) -> str | None`: the executable next to `sys.executable`, else `shutil.which(name)`.
   - `run_apbs(cmd: Any, obj: str, workdir: Path, timeout: float = 300) -> Path`: saves `(<obj>) and polymer and not hydro` as PDB, runs `pdb2pqr30 --ff=AMBER --apbs-input <in>.in --keep-chain <pdb> <pqr>` then `apbs <in>.in` with `subprocess.run(..., timeout=remaining, capture_output=True)`; returns the `.dx` path. A missing tool raises `CmdException("style_esp: <tool> not found")`; a non-zero exit or timeout raises `CmdException` ending with the last 20 lines of the tool's output.
-  - Command `style_esp(obj: str, source: str = "apbs", map: str = "", range: str = "5", ramp: str = "rwb", density: str = "", iso: str = "0.002", name: str = "") -> dict[str, object]`: per the spec's `style_esp` bullets. `source=apbs` loads the `.dx` as owned `<base>_esp_map`; `source=map` and `density=` maps are borrowed (only read: never renamed, recoloured or deleted, never added to `owned`). All outputs go through one `replace_outputs(tx, obj, "style_esp", build)`: the map under `temp("esp_map")`, the ramp under `temp("esp_ramp")` (`cmd.ramp_new(temp_ramp, map, levels, colours)` with `esp_ramp` output, `map` being the temporary map name or the borrowed map), the isosurface under `temp("esp_iso")`. `surface_color` is set to the final ramp name after `replace_outputs` returns, because it names the ramp. Checked in PyMOL 3.2: a ramp keeps colouring a surface after both it and its map are renamed with `set_name`. The coloured surface is `<base>_surf` (created via `style_surface(obj, scheme="plain", name=name)` when missing; refused when foreign), or with `density=`, the owned isosurface `<base>_esp_iso` (`cmd.isosurface(temp, density, iso)`). Sets `surface_color` to the ramp and `surface_ramp_above_mode` 1 on the coloured surface. Prints `"style_esp: range ±<r> <units>"` (units `kT/e` for apbs, `au` for maps). On failure nothing it created remains (the transaction and `replace_outputs` roll back; the temporary directory is removed in a `finally`). Returns `{"surface", "map", "ramp", "range"}`.
+  - Command `style_esp(obj: str, source: str = "apbs", map: str = "", range: str = "5", ramp: str = "rwb", density: str = "", iso: str = "0.002", name: str = "") -> dict[str, object]`: per the spec's `style_esp` bullets. `source=apbs` loads the `.dx` as owned `<base>_esp_map`; `source=map` and `density=` maps are borrowed (only read: never renamed, recoloured or deleted, never added to `owned`). All outputs go through one `replace_outputs(tx, obj, "style_esp", build)`: the map under `temp("esp_map")`, the ramp under `temp("esp_ramp")` (`cmd.ramp_new(temp_ramp, map, levels, colours)` with `esp_ramp` output, `map` being the temporary map name or the borrowed map), the isosurface under `temp("esp_iso")`. `surface_color` is set to the final ramp name after `replace_outputs` returns, because it names the ramp. Checked in PyMOL 3.2: a ramp keeps colouring a surface after both it and its map are renamed with `set_name`. The coloured surface is `<base>_surf` (created via `style_surface(obj, scheme="plain", name=name)` when missing, which joins this command's transaction, so a later failure in APBS or the ramp also removes a surface this call created; refused when foreign), or with `density=`, the owned isosurface `<base>_esp_iso` (`cmd.isosurface(temp, density, iso)`). Sets `surface_color` to the ramp and `surface_ramp_above_mode` 1 on the coloured surface. Prints `"style_esp: range ±<r> <units>"` (units `kT/e` for apbs, `au` for maps). On failure nothing it created remains (the transaction and `replace_outputs` roll back; the temporary directory is removed in a `finally`). Returns `{"surface", "map", "ramp", "range"}`.
 
 - [ ] **Step 1: Write the failing tests** (append to `tests/unit/test_styling_surfaces.py`)
 
@@ -1026,7 +1090,8 @@ def test_apbs_failure_reports_tail_and_leaves_nothing(monkeypatch, tmp_path):
     before = set(stub.objects)
     with pytest.raises(m.CmdException, match="apbs"):
         m.style_esp("m")
-    assert set(stub.objects) == before
+    assert set(stub.objects) == before          # "m_surf" did not exist, so the surface made on the way is gone too
+    assert m.read_record(stub)["owned"] == {}
 
 def test_missing_tool(monkeypatch):
     m, stub = surface_stub(monkeypatch)
@@ -1129,7 +1194,7 @@ git commit -m "Add the styling-surfaces skill with live tests"
   - `BONDI: dict[str, float]`: H 1.20, C 1.70, N 1.55, O 1.52, F 1.47, P 1.80, S 1.80, Cl 1.75, Br 1.85, I 1.98, Ar 1.88, As 1.85, Cd 1.58, Cu 1.40, Ga 1.87, Au 1.66, He 1.40, In 1.93, Kr 2.02, Pb 2.02, Li 1.82, Mg 1.73, Hg 1.55, Ne 1.54, Ni 1.63, Pd 1.63, Pt 1.72, K 2.75, Se 1.90, Si 2.10, Ag 1.72, Na 2.27, Te 2.06, Tl 1.96, Sn 2.17, U 1.86, Xe 2.16, Zn 1.39 (pretty.py's table; every other element 2.00 through `bondi_radius`).
   - `bondi_radius(elem: str) -> float`.
   - `ELEMENT_RGB: dict[str, RGB]`: the spec's eight fixed element colours plus every other element's colour in a clean PyMOL, generated once with a headless probe (`pymol -cqk`: for each symbol, a pseudoatom with that `elem`, `util.cbag`-free `cmd.color("atomic", ...)`, read `color` with `iterate`, convert with `cmd.get_color_tuple`) and pasted into the script as literals. `COLOURS` gains `hp_st_el_<symbol>` for each.
-  - Command `style_ts(obj: str, hydrogens: str = "all", keep: str = "", bonds: str = "uniform", vdw_shell: str = "0", name: str = "") -> None`: `tx.save_atoms(obj)`; `alter vdw` to `bondi_radius(elem)` and `cmd.rebuild()`; shows sticks and spheres; `sphere_scale` 0.17 (0.11 on hydrogens), `stick_radius` 0.10; `bonds=uniform` sets `stick_color` `hp_st_gray55` on the object, `element` unsets it; colours C `hp_st_gray70`, H `hp_st_white`, others `hp_st_el_<symbol>`; `valence` 0 on the object; `hydrogens=key` hides `hydro and nbr. elem C` except `keep`; `vdw_shell=1` builds owned `<base>_vdw` through `replace_outputs(tx, obj, "style_ts", build)` (copy, spheres only, `sphere_scale` 1.0, `sphere_transparency` 0.7). Prints a reminder to run `style_scene ortho=1` when `orthoscopic` is 0.
+  - Command `style_ts(obj: str, hydrogens: str = "all", keep: str = "", bonds: str = "uniform", vdw_shell: str = "0", name: str = "") -> None`: `tx.save_atoms(obj)`; `alter vdw` to `bondi_radius(elem)` and `cmd.rebuild()`; shows sticks and spheres; `tx.set_atoms("sphere_scale", 0.17, obj)`, then `tx.set_atoms("sphere_scale", 0.11, f"({obj}) and hydro")`, `tx.set_object("stick_radius", 0.10, obj)`; `bonds=uniform` sets `stick_color` `hp_st_gray55` on the object, `element` unsets it; colours C `hp_st_gray70`, H `hp_st_white`, others `hp_st_el_<symbol>`; `valence` 0 on the object; `hydrogens=key` hides `hydro and nbr. elem C` except `keep`; `vdw_shell=1` builds owned `<base>_vdw` through `replace_outputs(tx, obj, "style_ts", build)` (copy, spheres only, `sphere_scale` 1.0, `sphere_transparency` 0.7). Prints a reminder to run `style_scene ortho=1` when `orthoscopic` is 0.
 
 - [ ] **Step 1: Write the failing tests** in `tests/unit/test_styling_ts.py`
 
@@ -1184,7 +1249,7 @@ git commit -m "Add style_ts with Bondi radii and element colours"
 
 ### Task 15: Partial bonds and labels
 
-**Risk tier:** standard — removes and restores bonds, creates owned objects
+**Risk tier:** high — durable-record writer: adds the `bonds` and `ts_pairs` entries `style_reset` uses to restore the user's bonds
 
 **Depends on:** Task 14
 
@@ -1196,7 +1261,7 @@ git commit -m "Add style_ts with Bondi radii and element colours"
 - Consumes: `Transaction.record_bond`, `single_object`, `claim`, `replace_outputs`, `to_camera`.
 - Produces:
   - `label_offset(a: tuple[float, float], b: tuple[float, float], centre: tuple[float, float], distance: float = 1.5) -> tuple[float, float]`: a screen-space vector of length `distance`, perpendicular to `b − a`, pointing away from `centre` (if the midpoint equals the centre, the +90° perpendicular).
-  - Command `ts_bond(a1: str, a2: str, kind: str = "forming", colour: str = "0", label: str = "1") -> str`: each selection one atom (`CmdException` naming `a1` or `a2`), both in one object; if bonded (`cmd.count_atoms(f"({a1}) and nbr. ({a2})")`), `tx.record_bond` with the order from `get_model` then `cmd.unbond`; creates `<obj>_ts_<n>` (next free n, or the existing object for the same pair, which is replaced) through `replace_outputs(tx, obj, f"ts_bond:{id1}-{id2}", build)` with the IDs in ascending order, in the owned group `<obj>_ts` (created through `replace_outputs(tx, obj, "ts_group", ...)` on first use and kept afterwards); `dash_radius` 0.06, `dash_length` 0.18, `dash_gap` 0.16, `dash_color` `hp_st_gray25`, or with `colour=1` `hp_st_ts_forming` / `hp_st_ts_breaking` by `kind` (`forming` or `breaking`); `label=1` sets `label_distance_digits` 2, `label_font_id` 7, `label_size` 22, `label_color` `hp_st_black`, `label_outline_color` `hp_st_white`, and `label_position` `(dx, dy, 0.0)` from `label_offset` on the atoms' and the molecule centroid's camera coordinates; `label=0` hides labels on it. Returns the object name. Pairs are stored in the record (`objects[obj]["ts_pairs"]`: object name to `[ID1, ID2]`) for `ts_relabel`.
+  - Command `ts_bond(a1: str, a2: str, kind: str = "forming", colour: str = "0", label: str = "1") -> str`: validates everything before any change: arguments, both derived names (`derived_name(obj, "ts")` and `derived_name(obj, f"ts_{n}")`) and `claim` on both; then: each selection one atom (`CmdException` naming `a1` or `a2`), both in one object; if bonded (`cmd.count_atoms(f"({a1}) and nbr. ({a2})")`), `tx.record_bond` with the order from `get_model` then `cmd.unbond`; creates `<obj>_ts_<n>` (next free n, or the existing object for the same pair, which is replaced) through `replace_outputs(tx, obj, f"ts_bond:{id1}-{id2}", build)` with the IDs in ascending order, in the owned group `<obj>_ts` (created through `replace_outputs(tx, obj, "ts_group", ...)` on first use and kept afterwards); `dash_radius` 0.06, `dash_length` 0.18, `dash_gap` 0.16, `dash_color` `hp_st_gray25`, or with `colour=1` `hp_st_ts_forming` / `hp_st_ts_breaking` by `kind` (`forming` or `breaking`); `label=1` sets `label_distance_digits` 2, `label_font_id` 7, `label_size` 22, `label_color` `hp_st_black`, `label_outline_color` `hp_st_white`, and `label_position` `(dx, dy, 0.0)` from `label_offset` on the atoms' and the molecule centroid's camera coordinates; `label=0` hides labels on it. Returns the object name. Pairs are stored in the record (`objects[obj]["ts_pairs"]`: object name to `[ID1, ID2]`) for `ts_relabel`.
   - Command `ts_relabel(obj: str) -> int`: recomputes `label_position` for each recorded pair object of `obj` in the current view; returns the count.
 
 - [ ] **Step 1: Write the failing tests**
@@ -1230,6 +1295,13 @@ def test_ts_bond_argument_errors(monkeypatch):
         m.ts_bond("ts and index 1", "other and index 1")
     with pytest.raises(m.CmdException, match="kind"):
         m.ts_bond("ts and index 1", "ts and index 5", kind="partial")
+
+def test_illegal_target_name_changes_nothing(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 1)])
+    stub.get_legal_name = lambda n: n + "_x"
+    with pytest.raises(m.CmdException, match="not a legal PyMOL name"):
+        m.ts_bond("ts and index 1", "ts and index 2")
+    assert ("ts", 1, 2, 1) in stub.bonds and m.read_record(stub)["objects"] == {}
 
 def test_rerun_on_the_same_pair_replaces(monkeypatch):
     m, stub = ts_stub(monkeypatch)
@@ -1485,7 +1557,7 @@ git commit -m "Add style_lattice with cutaways, interfaces and the unit cell"
 - Modify: `tests/live/test_live_styling.py`
 - Create: `skills/styling-lattices/SKILL.md`
 
-- [ ] **Step 1: Add the fixture**: download `https://files.rcsb.org/download/1UBQ.cif`, `gzip -9`, save as `tests/data/1ubq.cif.gz`.
+- [ ] **Step 1: Add the fixture**: `curl -fsSL https://files.rcsb.org/download/1UBQ.cif | gzip -9 > tests/data/1ubq.cif.gz`, then `gzip -t tests/data/1ubq.cif.gz` (no output means valid). The proxy variables come from the environment; do not prefix them. In the Bash sandbox the command needs `files.rcsb.org` in its allowed domains.
 
 - [ ] **Step 2: Write the live tests**
 
