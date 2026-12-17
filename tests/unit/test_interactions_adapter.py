@@ -1022,7 +1022,7 @@ def test_stage_failure_keeps_old_output(method, n):
     stub.fail = {}
     m.draw(stub, "interactions", _rerun_rows(), _structure())
     _assert_new_output_published(stub)
-    assert not any(n.startswith("_hp_") for n in stub.objects)
+    assert not any(obj.startswith("_hp_") for obj in stub.objects)
 
 
 # Commit step 1 renames interactions_hbond, interactions_centroids, then the group (set_name 1-3);
@@ -1754,9 +1754,14 @@ def test_rerun_sets_an_atom_at_the_index_of_a_removed_one():
 def test_atom_setting_names_a_missing_atom():
     m = load_script()
     stub = StubCmd()
+    stub.get_unused_name = lambda prefix: "_atom_setting01"
+    stub.create = lambda *args, **kwargs: stub._record(
+        "create", args, kwargs, lambda: stub.objects.__setitem__(args[0], "object:molecule")
+    )
     with pytest.raises(m.CmdException, match=r"^no atom with index 7 in m$"):
         m.atom_setting(stub, "x", "m", 7)
-    assert [c[0] for c in stub.calls if c[0] == "delete"] == ["delete"]
+    assert [c[1][0] for c in stub.calls if c[0] == "create"] == ["_atom_setting01"]
+    assert [c[1][0] for c in stub.calls if c[0] == "delete"] == ["_atom_setting01"]
 
 
 @pytest.mark.parametrize("name", ["1bad", "a-b"])

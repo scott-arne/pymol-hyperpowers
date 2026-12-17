@@ -247,10 +247,11 @@ def benzene(first, center, normal, *, side, resn="PHE", resi="1", chain="A"):
 
 def indole(first, *, side, resn="TRP"):
     """Return indole in the xy plane: the benzene ring at the origin and the pyrrole ring on its +x side."""
+    m = load_script()
     atoms = benzene(first, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), side=side, resn=resn)
     a, b = atoms[0], atoms[1]
     mid = ((a.coord[0] + b.coord[0]) / 2, (a.coord[1] + b.coord[1]) / 2, 0.0)
-    out = _unit(load_script(), mid)
+    out = _unit(m, mid)
     side_len = 1.39
     apothem = side_len / (2.0 * math.tan(math.radians(36.0)))
     c5 = (mid[0] + out[0] * apothem, mid[1] + out[1] * apothem, 0.0)

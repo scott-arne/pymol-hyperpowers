@@ -97,6 +97,8 @@ Backlog entry "Pin the cationic thiazolium chalcogen and anion-pi rows". Two uni
 
 Ring perception takes five- and six-membered rings (`_RING_SIZES = (5, 6)`), so the five-membered pair is the test. If a neutral control gives no row, the fixture or the detector is diagnosed; the pair is never swapped for another ring.
 
+Correction (2026-12-17, backlog 3, plan): the chalcogen bullet is already met by `test_chalcogen_ignores_a_positively_charged_ring_n` in `tests/unit/test_interactions_sigma_pi.py`, which uses the same thiazole fixture with `n_charge=1` and a neutral control, so only the anion-pi test is added.
+
 ### 2.6 Style leftovers in the aromatic tests
 
 Backlog entry "Test style leftovers in the aromatic tests". The inline `load_script()` call in `tests/unit/test_interactions_aromatic.py` (at line 253 when this spec was written) uses the module's shared script fixture as the other tests in that module do. In `test_stage_failure_keeps_old_output`, the generator variable that shadows the parameter `n` gets its own name.

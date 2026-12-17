@@ -49,3 +49,31 @@ def result_json(output: str) -> Any:  # the shape is whatever the probe script p
         if line.startswith(RESULT_MARK):
             return json.loads(line[len(RESULT_MARK) :])
     raise AssertionError(f"no {RESULT_MARK} line in the output:\n{output}")
+
+
+def probe_script(script: str, tmp_path: Path, timeout: float = 120) -> Any:  # the shape is whatever the probe emitted
+    """Run ``script`` in PyMOL and return the JSON it printed after ``RESULT_MARK``.
+
+    A nonzero exit and a missing result line already carry the output in their message. A timeout
+    and a result line that is not valid JSON do not, so they are re-raised with the output attached.
+
+    :param script: Python source, run by PyMOL with its own interpreter.
+    :param tmp_path: A directory for ``probe.py``, the output file and PyMOL's temporary files.
+    :param timeout: Seconds to wait before the process is killed.
+    :returns: The decoded JSON value.
+    :raises AssertionError: On a timeout, a nonzero exit, or a missing or invalid result line.
+    """
+    try:
+        output = run_pymol(script, tmp_path, timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(f"PyMOL timed out after {timeout} s:\n{_printed(tmp_path)}") from exc
+    try:
+        return result_json(output)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"the {RESULT_MARK} line is not valid JSON ({exc}):\n{output}") from exc
+
+
+def _printed(tmp_path: Path) -> str:
+    """What the probe process wrote so far; ``run_pymol`` keeps it in ``probe.out``."""
+    log = tmp_path / "probe.out"
+    return log.read_text(errors="replace") if log.exists() else "(no output file)"

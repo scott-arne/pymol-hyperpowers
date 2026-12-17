@@ -446,10 +446,13 @@ def test_sulfur_pi_just_past_the_outer_edges_and_the_90_inclusion():
 # ---------------------------------------------------------------- anion-pi
 
 
-def anion_contact(*, d=3.8, angle=20.0, ring_elems=("N", "C", "C", "C", "C", "C"), anion_side=1, charged=True):
+def anion_contact(
+    *, d=3.8, angle=20.0, ring_elems=("N", "C", "C", "C", "C", "C"), anion_side=1, charged=True, ring_charges=None
+):
     """Build a ring at the origin (normal +z) and a carboxylate whose centroid is ``d`` away at ``angle``.
 
-    Returns module, structure, grid, atoms ordered ring (6), carboxylate C, O (charged), O, CB.
+    ``ring_charges`` maps a ring atom index to its formal charge. Returns module, structure, grid,
+    atoms ordered ring (5 or 6), carboxylate C, O (charged), O, CB.
     """
     m = load_script()
     ring = _ring(list(ring_elems), side=3 - anion_side, resn="LIG")
@@ -460,7 +463,10 @@ def anion_contact(*, d=3.8, angle=20.0, ring_elems=("N", "C", "C", "C", "C", "C"
         ("O", (0.0, -0.35, 1.1), -1 if charged else 0),
         ("O", (0.0, -0.35, -1.1), 0),
     ]
+    for index, charge in (ring_charges or {}).items():
+        ring[index].formal_charge = charge
     atoms = [*ring]
+    n = len(ring)
     for k, (e, off, chg) in enumerate(parts):
         atoms.append(
             atom(
@@ -468,15 +474,21 @@ def anion_contact(*, d=3.8, angle=20.0, ring_elems=("N", "C", "C", "C", "C", "C"
             )
         )
     atoms.append(atom(23, "C", m.add(t, (0.0, 2.2, 0.0)), side=anion_side, name="CB", resn="ASP", resi="7"))
-    bond(atoms, 6, 7, 1)
-    bond(atoms, 6, 8, 2)
-    bond(atoms, 6, 9)
+    bond(atoms, n, n + 1, 1)
+    bond(atoms, n, n + 2, 2)
+    bond(atoms, n, n + 3)
     return (m, *_structure(atoms)[1:], atoms)
 
 
 def _anion_rows(**kwargs):
     m, s, grid, _atoms = anion_contact(**kwargs)
     return m.detect_anion_pi(s, grid)
+
+
+def test_anion_pi_skips_an_n_protonated_thiazolium():
+    thiazole = ("S", "C", "N", "C", "C")
+    assert len(_anion_rows(ring_elems=thiazole)) == 1
+    assert _anion_rows(ring_elems=thiazole, ring_charges={2: 1}) == []
 
 
 def test_anion_pi_criteria_table():
