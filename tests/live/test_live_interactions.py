@@ -477,8 +477,16 @@ def _entry_rows(tmp_path_factory: pytest.TempPathFactory, name: str, resn: str, 
 
 
 @pytest.fixture(scope="module")
-def eqc_rows(tmp_path_factory: pytest.TempPathFactory) -> Any:
-    return _entry_rows(tmp_path_factory, "3eqc", "3BM")
+def eqc(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    # The Mg count shows the site is close enough to the Mg that a missing metal row means something.
+    near = 'emit({{"rows": rows, "mg_near_site": cmd.count_atoms("elem Mg within 6 of site")}})'
+    body = SITE_BODY.replace("emit(rows)", near).format(path=str(DATA / "3eqc_site.cif"), resn="3BM", extra=())
+    return probe(tmp_path_factory.mktemp("3eqc"), body)
+
+
+@pytest.fixture(scope="module")
+def eqc_rows(eqc: dict[str, Any]) -> Any:
+    return eqc["rows"]
 
 
 @pytest.fixture(scope="module")
@@ -492,9 +500,10 @@ def test_3eqc_classes(eqc_rows: list[dict[str, Any]], kind: str) -> None:
     assert [r for r in eqc_rows if r["class"] == kind and r["grade"] in GOOD_OR_MEDIUM]
 
 
-def test_3eqc_ligand_site_has_no_metal_row(eqc_rows: list[dict[str, Any]]) -> None:
+def test_3eqc_ligand_site_has_no_metal_row(eqc: dict[str, Any]) -> None:
     # The Mg is held by Asn195 and Asp208 only, so the ligand does not coordinate it.
-    assert not [r for r in eqc_rows if r["class"] == "metal"]
+    assert eqc["mg_near_site"] == 1
+    assert not [r for r in eqc["rows"] if r["class"] == "metal"]
 
 
 def test_3eqc_halogen_bond_is_not_a_clash(tmp_path: Path) -> None:

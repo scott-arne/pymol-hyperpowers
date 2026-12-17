@@ -179,11 +179,58 @@ class StubCmd:
         self.get_model_selections.append(sel)
         return self.model
 
+    # Every cmd method the script calls. Only these fall through to a recorder, so a misspelled
+    # method in the script fails here as it would in PyMOL instead of being recorded as a call.
+    CMD_METHODS = frozenset(
+        {
+            "count_atoms",
+            "create",
+            "delete",
+            "disable",
+            "distance",
+            "get_color_index",
+            "get_color_tuple",
+            "get_legal_name",
+            "get_model",
+            "get_names",
+            "get_object_list",
+            "get_session",
+            "get_state",
+            "get_type",
+            "get_unused_name",
+            "group",
+            "hide",
+            "index",
+            "iterate",
+            "pseudoatom",
+            "set",
+            "set_color",
+            "set_name",
+            "ungroup",
+            "unset",
+        }
+    )
+
     def __getattr__(self, name):
+        # Only reached for names not set on the instance, so a test may still assign any attribute.
+        if name not in self.CMD_METHODS:
+            raise AttributeError(f"StubCmd has no {name!r}: it is not a cmd method the script calls")
+
         def record(*args, **kwargs):
             self._record(name, args, kwargs)
 
         return record
+
+
+def test_stub_cmd_rejects_unknown_methods():
+    stub = StubCmd()
+    with pytest.raises(AttributeError, match="not_a_cmd_method"):
+        _ = stub.not_a_cmd_method
+    stub.unset("dash_color", "x")
+    assert stub.calls == [("unset", ("dash_color", "x"), {})]
+    # Assigning still works, so a test can stand in its own answer for any method.
+    stub.not_a_cmd_method = lambda: 1
+    assert stub.not_a_cmd_method() == 1
 
 
 def assert_parenthesized(queries, raws):
@@ -1535,18 +1582,18 @@ def _ring(first, center, side, resn, resi):
     return atoms
 
 
-def _all_defaults_structure(swap=False):
-    """One row of each default class, far enough apart that the pieces do not interact."""
+def _all_defaults_atoms():
+    """One row of each default class, far enough apart that the pieces do not interact.
 
-    def sd(side):
-        return (3 - side) if swap else side
-
+    An atom's ``side`` names the selection it belongs to; :func:`_read_sided` turns that into
+    selections for ``read_structure``.
+    """
     atoms = []
     key = [0]
 
     def at(elem, coord, side, **kw):
         key[0] += 1
-        a = atom(key[0], elem, coord, side=sd(side), **kw)
+        a = atom(key[0], elem, coord, side=side, **kw)
         atoms.append(a)
         return a
 
@@ -1577,15 +1624,53 @@ def _all_defaults_structure(swap=False):
     ch = at("C", (63.6, 1.04, 0.0), 2, name="CH", resn="CO", resi="6", chain="B")
     link(oh, ch, 2)
     # Pi-pi: two parallel benzenes, slightly offset.
-    atoms += _ring(100, (90.0, 0.0, 0.0), sd(1), "PHE", "7")
-    atoms += _ring(200, (91.0, 0.0, 3.8), sd(2), "PHE", "8")
+    atoms += _ring(100, (90.0, 0.0, 0.0), 1, "PHE", "7")
+    atoms += _ring(200, (91.0, 0.0, 3.8), 2, "PHE", "8")
     # Cation-pi: a cation over a ring.
-    atoms += _ring(300, (120.0, 0.0, 0.0), sd(2), "TYR", "9")
-    atoms.append(atom(400, "N", (120.0, 0.0, 4.0), side=sd(1), name="NZ", resn="LYS", resi="10", charge=1))
+    atoms += _ring(300, (120.0, 0.0, 0.0), 2, "TYR", "9")
+    atoms.append(atom(400, "N", (120.0, 0.0, 4.0), side=1, name="NZ", resn="LYS", resi="10", charge=1))
     # Metal: Zn on side 1 with a water O on side 2.
-    atoms.append(atom(500, "ZN", (150.0, 0.0, 0.0), side=sd(1), name="ZN", resn="ZN", resi="11"))
-    atoms.append(atom(501, "O", (152.09, 0.0, 0.0), side=sd(2), name="O", resn="HOH", resi="12", water=True))
+    atoms.append(atom(500, "ZN", (150.0, 0.0, 0.0), side=1, name="ZN", resn="ZN", resi="11"))
+    atoms.append(atom(501, "O", (152.09, 0.0, 0.0), side=2, name="O", resn="HOH", resi="12", water=True))
     return atoms
+
+
+def _read_sided(atoms, sel1, sel2):
+    """Read ``atoms`` through ``read_structure`` with ``sel1`` and ``sel2`` as its selections.
+
+    The heavy atoms on side 1 form ``lig`` and those on side 2 ``site``. Hydrogens are in neither,
+    so ``read_structure`` must give each one the side of its heavy atom.
+    """
+    m = load_script()
+    position = {a.key: i for i, a in enumerate(atoms)}
+    model_atoms = [
+        SimpleNamespace(
+            index=a.key[1],
+            symbol=a.elem,
+            name=a.name,
+            resn=a.resn,
+            resi=a.resi,
+            chain=a.chain,
+            coord=list(a.coord),
+            formal_charge=a.formal_charge,
+            vdw=a.vdw,
+        )
+        for a in atoms
+    ]
+    bonds = [
+        SimpleNamespace(index=[i, position[k]], order=order)
+        for i, a in enumerate(atoms)
+        for k, order in a.neighbors
+        if i < position[k]
+    ]
+    index_sets = {
+        "(lig)": [a.key for a in atoms if a.side == 1 and a.elem != "H"],
+        "(site)": [a.key for a in atoms if a.side == 2 and a.elem != "H"],
+        "end:polymer.protein": [],
+        "end:solvent": [a.key for a in atoms if a.is_water],
+    }
+    stub = StubCmd(model=SimpleNamespace(atom=model_atoms, bond=bonds), index_sets=index_sets)
+    return m.read_structure(stub, sel1, sel2, list(m.DEFAULT_CLASSES), 1)
 
 
 def _centroid_key(end):
@@ -1602,10 +1687,9 @@ def _normalise(row, *, flip=False):
     return repr((row.kind, row.grade, atoms1, atoms2, end1, end2, row.side3, measures))
 
 
-def _run_defaults(atoms):
+def _run_defaults(s):
     m = load_script()
-    s = m.Structure(atoms)
-    grid = m.Grid([a for a in atoms if a.side in (1, 2, 3)])
+    grid = m.Grid([a for a in s.atoms if a.side in (1, 2, 3)])
     rows = []
     for name in m.DEFAULT_CLASSES:
         rows.extend(m.DETECTORS[name](s, grid))
@@ -1613,10 +1697,14 @@ def _run_defaults(atoms):
 
 
 def test_swapped_sides_give_mirrored_rows():
-    original = _run_defaults(_all_defaults_structure())
+    atoms = _all_defaults_atoms()
+    s, s_swapped = _read_sided(atoms, "lig", "site"), _read_sided(atoms, "site", "lig")
+    assert {a.key: a.side for a in s.atoms} == {a.key: a.side for a in atoms}
+    assert {a.key: a.side for a in s_swapped.atoms} == {a.key: 3 - a.side for a in atoms}
+    original = _run_defaults(s)
     kinds = {r.kind for r in original}
     assert kinds == set(DEFAULTS)
-    swapped = _run_defaults(_all_defaults_structure(swap=True))
+    swapped = _run_defaults(s_swapped)
     expected = sorted(_normalise(r, flip=True) for r in original)
     assert sorted(_normalise(r) for r in swapped) == expected
     assert len(swapped) == len(original)

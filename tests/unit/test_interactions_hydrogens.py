@@ -401,7 +401,11 @@ def test_perception_context_amide_n():
     peptide = _mol(["N", "C", "C", "O"], [(0, 1, 1), (0, 2, 1), (2, 3, 2)], resn="GLY")
     for a in peptide[1:]:
         a.side = 0
-    assert _count(peptide, 0)[2] == 1
+    s, n, count = _count(peptide, 0)
+    assert count == 1
+    # Only the side-0 carbonyl C's C=O makes the N planar; the count above does not read it.
+    assert m.is_planar_n(s, n)
+    assert len(m.virtual_hydrogens(s, n)) == 1
     ring = _ring(["C"] * 6, [2, 1, 2, 1, 2, 1], resn="PHE")
     for a in ring[3:]:
         a.side = 0
