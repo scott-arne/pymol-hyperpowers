@@ -32,15 +32,16 @@ Build the scene with `using-pymol` first: formal charges, the `byres` site selec
 
 Commands go through `do`, one per line.
 
-1. **Load the script** (the path is relative to this skill's directory): `run <skill dir>/scripts/pymol_interactions.py`. It registers the `interactions` command. Do not improvise Python against `cmd` to find or measure interactions.
+1. **Load the script** (the path is relative to this skill's directory): `run <skill dir>/scripts/pymol_interactions.py`. It registers the `interactions` and `interactions_clear` commands. Do not improvise Python against `cmd` to find or measure interactions.
 2. **Call it:** `interactions lig, site` for a complex, `interactions chain A, chain B` for an interface. The two selections must not overlap. The script parenthesizes the selections, so `resn MK1 or resn HOH` is safe.
    - Add opt-in classes by name: `interactions lig, site, classes=default+water_bridge`, or `classes=all`.
-   - Parameters: `classes` (default `default`), `name` (prefix of every object and the group that holds them, default `interactions`; calling again with the same `name` replaces them), `heavy` (0 or 1), `quiet` (0 or 1), `hydrogens` (`auto`, `explicit` or `heavy`).
+   - Parameters: `classes` (default `default`), `name` (prefix of every object and the group that holds them, default `interactions`; calling again with the same `name` replaces them), `heavy` (0 or 1), `quiet` (0 or 1), `hydrogens` (`auto`, `explicit` or `heavy`), `out` (a file to write the table to as well, for example `out=site_table.txt`; a relative path is resolved against PyMOL's working directory).
 3. **Read the table and report from it.** Name each interaction with its grade and its key measurements, and say what the Poor rows are even though they are not drawn. A row's note is part of the result: pass it on.
-4. **Poor contacts only when asked:** `enable interactions_hbond_poor` (the name is `<name>_<class>_poor`). Poor objects are created disabled; leave them that way otherwise.
-5. **Check:** take a `screenshot`. Confirm that H-bond dashes start at hydrogens, except on rows noted `virtual H` or `graded from heavy atoms` (those start at the donor heavy atom), and that backbone atoms in drawn interactions are attached to their residue (the script turns the side-chain helper off for them and lists what it changed).
+4. **When the output says the table was written to a file, Read that file and report from it.** A table too long for the output is not printed: in its place comes `Table: <n> rows, <c> characters, more than this output allows; full table written to <path>`, then the per-class counts and the footer. The counts alone are not a report; the rows and their notes are in the file. The file is `out` when you set it, otherwise a new file in the temporary directory.
+5. **Poor contacts only when asked:** `enable interactions_hbond_poor` (the name is `<name>_<class>_poor`). Poor objects are created disabled; leave them that way otherwise.
+6. **Check:** take a `screenshot`. Confirm that H-bond dashes start at hydrogens, except on rows noted `virtual H` or `graded from heavy atoms` (those start at the donor heavy atom), and that backbone atoms in drawn interactions are attached to their residue (the script turns the side-chain helper off for them and lists what it changed).
 
-`delete interactions` removes everything the command made, because every object it makes is a member of that group (use your `name` in place of `interactions` if you set one). The backbone helper overrides stay after the delete, since the command sets an atom-level setting, not an object.
+**Remove with `interactions_clear`** (`interactions_clear name=<name>` if you set a `name`). It deletes the objects the command made and the group, and restores the `cartoon_side_chain_helper` values the command changed on backbone atoms. Do not use `delete interactions`: it removes the objects but leaves the backbone atoms the command showed still drawn over the cartoon. Calling `interactions` again with the same `name` also restores the atoms the new run no longer needs. An atom that two names both changed stays changed until both are cleared. After a session (.pse) is loaded or PyMOL is restarted, `interactions_clear` still deletes the objects but has no record of the backbone changes, says so, and leaves the helper values as they are.
 
 ## Reading the table
 
@@ -50,7 +51,7 @@ One row per interaction: class, grade, the side-1 atom or group, the side-2 atom
 
 Use the footer to say how much of the result rests on heavy-atom grading. The call also returns one dict per row (`class`, `grade`, `atoms1`, `atoms2`, `via`, `measures`, `note`, `drawn`, `object`); read those instead of parsing distance objects. Ring and charged-group centroids are pseudoatoms in `<name>_centroids` (hidden); dashes to a ring end there. Distance labels are hidden, since the table has the numbers.
 
-Grades are `good`, `medium`, `poor`. Clashes are `bad` or `ugly` and are both drawn. A metal contact with no target distance is `ungraded`: listed with its distance, not drawn.
+Grades are `good`, `medium`, `poor`. Clashes are `bad` or `ugly` and are both drawn. Clashes are not reported for pairs that already form an H-bond, salt bridge, halogen bond, metal contact, chalcogen bond, aromatic C-H···O/N, C-F···C=O or n→π* contact, whichever classes you asked for. A metal contact with no target distance is `ungraded`: listed with its distance, not drawn.
 
 ### Notes you must report with the row
 
@@ -101,7 +102,8 @@ The first six colours, plus `aromatic_hbond` and the clash colours, follow Maest
 | No hydrogens drawn | `interactions lig, site, heavy=1` |
 | Show Poor contacts | `enable interactions_hbond_poor` |
 | Show distances as labels | `show labels, interactions` |
-| Remove | `delete interactions` |
+| Table to a file as well | `interactions lig, site, out=site_table.txt` |
+| Remove, restoring the backbone helper | `interactions_clear` (`interactions_clear name=<name>` for a named run) |
 
 ## Common mistakes
 
@@ -118,6 +120,8 @@ The first six colours, plus `aromatic_hbond` and the clash colours, follow Maest
 | `hydrogens=explicit` on a structure you protonated with `h_add` | Rotatable H placed arbitrarily misses real H-bonds | Keep `auto` |
 | A ligand with no bond orders (PDB format) | No `cf_carbonyl` or `n_pi_star` rows; `bond orders missing` notes | Load mmCIF, or say the classes could not run |
 | Typing `classes=default, water_bridge` | PyMOL splits arguments on commas | Join with `+` |
+| Removing the output with `delete interactions` | Backbone atoms the command showed stay drawn over the cartoon | `interactions_clear` |
+| Reporting only the counts after `full table written to <path>` | The rows, grades and notes are missing from the answer | Read the file and report from it |
 | Improvising `cmd.get_raw_distances` or parsing distance objects | Non-existent API, failed calls | Use the table and the returned list |
 
 ## When to read criteria.md

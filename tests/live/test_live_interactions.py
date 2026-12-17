@@ -25,6 +25,8 @@ from pymol import cmd
 DATA = {str(DATA)!r}
 cmd.run({str(SCRIPT)!r})
 interactions = cmd.keyword["interactions"][0]
+interactions_clear = cmd.keyword["interactions_clear"][0]
+atom_setting = interactions.__globals__["atom_setting"]
 
 
 def prep(lig_resn, extra=()):
@@ -54,6 +56,13 @@ def endpoints(name):
         elem = min(atoms, key=lambda a: sum((a[1 + i] - point[i]) ** 2 for i in range(3)))[0]
         found.append(elem)
     return found
+
+
+def own_helper(selection):
+    # Each atom, as chain/resi/name, mapped to its own cartoon_side_chain_helper value, or None when it inherits.
+    atoms = []
+    cmd.iterate(selection, "atoms.append((model, index, chain + '/' + resi + '/' + name))", space={{"atoms": atoms}})
+    return {{label: atom_setting(cmd, "cartoon_side_chain_helper", obj, index) for obj, index, label in atoms}}
 
 
 def emit(value):
@@ -209,8 +218,6 @@ prep("MK1")
 cmd.set("cartoon_side_chain_helper", 1)
 cmd.select("lig", "resn MK1")
 cmd.select("site", "byres (polymer.protein within 5 of resn MK1)")
-interactions_clear = cmd.keyword["interactions_clear"][0]
-atom_setting = interactions.__globals__["atom_setting"]
 
 
 def own_values():
@@ -248,6 +255,122 @@ emit({{"before": before, "after": after, "stale": stale, "kept": kept}})
     assert out["kept"].startswith("interactions_clear: restored ")
     assert not out["kept"].startswith("interactions_clear: restored 0 ")
     assert "no record" not in out["kept"]
+
+
+HSG_SETUP = f"""
+cmd.load({str(DATA / "1hsg.cif")!r}, "hsg")
+prep("MK1")
+cmd.set("cartoon_side_chain_helper", 1)
+cmd.select("lig", "resn MK1")
+cmd.select("site", "byres (polymer.protein within 5 of resn MK1)")
+BACKBONE = "site and (name N+CA+C+O or (hydro and nbr. name N))"
+"""
+
+
+def _leftovers(names: list[str]) -> list[str]:
+    """The object names a cleared run must not leave behind."""
+    return [n for n in names if n.startswith(("interactions", "_hp_"))]
+
+
+def test_1hsg_clear_restores_backbone_helper(tmp_path: Path) -> None:
+    # The Gly27 O path (O, C, CA) and the Asp29 N path (N, CA, H) are the overrides test_1hsg_backbone_overrides
+    # pins. Gly27 CA gets its own value before the run, so clearing must give it back rather than unset it.
+    body = (
+        HSG_SETUP
+        + """
+cmd.set("cartoon_side_chain_helper", 1, "hsg and chain B and resi 27 and name CA")
+path = "chain B and ((resi 27 and name O+C+CA) or (resi 29 and (name N+CA or (hydro and nbr. name N))))"
+before = own_helper(path)
+cmd.do("interactions lig, site, quiet=1")
+during = own_helper(path)
+cmd.do("interactions_clear")
+emit({"before": before, "during": during, "after": own_helper(path), "names": cmd.get_names("all")})
+"""
+    )
+    out = probe(tmp_path, body)
+    assert len(out["during"]) == 6
+    assert out["during"] == dict.fromkeys(out["during"], 0)
+    expected = {label: (1 if label == "B/27/CA" else None) for label in out["during"]}
+    assert out["before"] == expected
+    assert out["after"] == expected
+    assert not _leftovers(out["names"])
+
+
+def test_1hsg_rerun_restores_atoms_no_longer_needed(tmp_path: Path) -> None:
+    body = (
+        HSG_SETUP
+        + """
+interactions("lig", "site", classes="all", quiet=1)
+first = own_helper(BACKBONE)
+interactions("lig", "site", classes="hbond", quiet=1)
+emit({"first": first, "second": own_helper(BACKBONE), "names": cmd.get_names("all")})
+"""
+    )
+    out = probe(tmp_path, body)
+    first, second = out["first"], out["second"]
+    dropped = [k for k in first if first[k] == 0 and second[k] is None]
+    assert dropped
+    kept = {k for k in second if second[k] == 0}
+    assert kept
+    assert kept <= {k for k in first if first[k] == 0}
+    assert set(second.values()) == {0, None}
+    assert not [n for n in out["names"] if n.startswith("_hp_")]
+
+
+def test_1hsg_two_names_share_an_atom(tmp_path: Path) -> None:
+    # Not "a" and "b": PyMOL renames an object called "b", a selection keyword, to "b_".
+    body = (
+        HSG_SETUP
+        + """
+shared = "chain B and resi 27 and name CA"
+interactions("lig", "site", name="pair_a", quiet=1)
+interactions("lig", "site", name="pair_b", quiet=1)
+both = own_helper(shared)
+interactions_clear(name="pair_a", quiet=1)
+after_a = own_helper(shared)
+names_a = cmd.get_names("all")
+interactions_clear(name="pair_b", quiet=1)
+after_b = own_helper(shared)
+emit({"both": both, "after_a": after_a, "after_b": after_b, "names_a": names_a, "names_b": cmd.get_names("all")})
+"""
+    )
+    out = probe(tmp_path, body)
+    assert out["both"] == {"B/27/CA": 0}
+    # Output pair_b still needs the atom, so clearing pair_a keeps the override.
+    assert out["after_a"] == {"B/27/CA": 0}
+    assert out["after_b"] == {"B/27/CA": None}
+    assert "pair_b" in out["names_a"]
+    assert not [n for n in out["names_a"] if n.startswith("pair_a")]
+    assert not [n for n in out["names_b"] if n.startswith(("pair_", "_hp_"))]
+
+
+def test_1hsg_interface_spills_to_file(tmp_path: Path) -> None:
+    body = f"""
+import os
+cmd.load({str(DATA / "1hsg.cif")!r}, "hsg")
+prep("MK1")
+# The budget is read at call time, so lowering the limit inside PyMOL forces the spill.
+os.environ["PYMOL_HP_MAX_OUTPUT_CHARS"] = "2000"
+buffer = io.StringIO()
+with contextlib.redirect_stdout(buffer):
+    rows = interactions("chain A", "chain B", classes="all")
+emit({{"text": buffer.getvalue(), "rows": len(rows)}})
+"""
+    out = probe(tmp_path, body)
+    head = out["text"].splitlines()[0]
+    prefix = f"Table: {out['rows']} rows, "
+    marker = " characters, more than this output allows; full table written to "
+    assert head.startswith(prefix)
+    assert marker in head
+    path = Path(head.split(marker, 1)[1])
+    # run_pymol points TMPDIR at tmp_path, so the automatic file lands there.
+    assert path.parent.resolve() == tmp_path.resolve()
+    assert path.stat().st_mode & 0o777 == 0o600
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("class")
+    # The rows run from the header to the blank line before the per-class counts.
+    assert len(lines[1 : lines.index("")]) == out["rows"]
+    assert int(head[len(prefix) :].split(" ", 1)[0]) == len(path.read_text(encoding="utf-8"))
 
 
 def test_1hsg_poor_objects_disabled(hsg):
@@ -512,12 +635,12 @@ def test_hydrogens_typed_and_error(tmp_path):
         + """
 good = {}
 for mode in ("explicit", "heavy"):
-    cmd.delete("interactions*")
+    interactions_clear(quiet=1)
     run_output = io.StringIO()
     with contextlib.redirect_stdout(run_output):
         cmd.do(f"interactions lig, site, hydrogens={mode}")
     good[mode] = {"names": cmd.get_names("all"), "output": run_output.getvalue()}
-cmd.delete("interactions*")
+interactions_clear(quiet=1)
 buffer = io.StringIO()
 with contextlib.redirect_stdout(buffer):
     cmd.do("interactions lig, site, hydrogens=none")
@@ -566,7 +689,7 @@ def test_water_bridge_class_and_object(tmp_path):
         + """
 rows = interactions("lig", "site", classes="default+water_bridge", quiet=1)
 with_objects = cmd.get_names("objects")
-cmd.delete("interactions*")
+interactions_clear(quiet=1)
 interactions("lig", "site", quiet=1)
 emit({"rows": rows, "with": with_objects, "without": cmd.get_names("objects")})
 """
