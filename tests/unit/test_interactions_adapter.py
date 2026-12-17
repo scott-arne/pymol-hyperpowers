@@ -1924,6 +1924,19 @@ def test_entry_whose_group_is_gone_is_dropped(monkeypatch, call):
     assert "gone" not in _drawn_list(stub)
 
 
+def test_entry_whose_group_became_a_non_group_is_dropped():
+    m = load_script()
+    stub = StubCmd(objects={"interactions": "object:molecule"})
+    _set_list(stub, {"interactions": ["interactions_hbond"]})
+    m._prune_drawn_lists(stub)
+    assert "interactions" not in _drawn_list(stub)
+    # Reusing the name for a user group must not revive the stale list: ownership follows the
+    # no-entry rule, which owns a reserved name of the right type and nothing off that list.
+    stub.objects = {"interactions": "object:group", "interactions_halogen": "object:measurement"}
+    stub.groups = {"interactions_halogen": "interactions"}
+    assert m.owned_members(stub, "interactions") == ["interactions_halogen"]
+
+
 def test_prune_writes_only_when_something_changed():
     m = load_script()
     stub = StubCmd(objects={"kept": "object:group"})

@@ -2741,10 +2741,16 @@ def _set_drawn_list(cmd: Any, name: str, objects: Sequence[str] | None) -> None:
 
 
 def _prune_drawn_lists(cmd: Any) -> None:  # noqa: ANN401
-    """Drop the entries whose group no longer exists, writing only when one is dropped."""
+    """Drop the entries whose group no longer exists, writing only when one is dropped.
+
+    An entry is kept only while its name is a group: a name reused for a molecule, or later for a
+    user's own group, must not inherit the stale list.
+    """
     lists = _drawn_lists(cmd)
     present = set(cmd.get_names("all"))
-    kept = {name: objects for name, objects in lists.items() if name in present}
+    kept = {
+        name: objects for name, objects in lists.items() if name in present and cmd.get_type(name) == "object:group"
+    }
     if kept != lists:
         setattr(cmd._pymol.session, _LIST_ATTR, kept)  # noqa: SLF001
 
