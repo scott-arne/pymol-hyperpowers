@@ -1,7 +1,7 @@
 # Styling skills design
 
 Date: 2026-12-17
-Status: design approved section by section by the user on 2026-12-17; spec review pending.
+Status: design approved section by section by the user on 2026-12-17; two Codex review rounds done, with the round 2 findings fixed afterwards at the user's direction; user review of the written spec pending.
 
 Six new skills that tell an agent how to turn a PyMOL scene into a publication figure: a shared core (scene presets, palettes, framing, export, focal blur) and five domains (protein-ligand complexes, surfaces and electrostatics, transition states, crystal lattices, illustrative styles). One script in the core skill does the work for all six.
 
@@ -74,12 +74,13 @@ A command that takes a selection spanning several objects records each object's 
 
 - Every name a command creates is `<target>_<suffix>` (for example `1m17_surf`, `1m17_carve`, `ts_vdw`, `1ubq_mates`). Names are checked against PyMOL's name rules first (`cmd.get_legal_name` must return the name unchanged) and the command refuses a target whose derived name is not legal.
 - A derived name that already exists and is not on the owned list is a foreign object or selection: the command refuses with `'<name>' exists and was not created by styling; rename it or pass name=`. Commands that create output take `name=` to choose another base.
-- A re-run on the same target replaces that command's previous output: the new output is built under temporary names (`_hp_st_tmp_<n>_<suffix>`), then the previous owned objects are deleted and the temporaries renamed with `set_name`, and the owned list is updated last. If building fails, the temporaries are deleted and the previous output stays as it was.
+- Ownership is checked, not taken from the name alone. At creation the command records each output's type (`cmd.get_type`) and a marker: molecule objects get the atom property `p.hp_st_owner` set to a per-output token on every atom (it survives a `.pse` and `set_name`); maps, isosurfaces and measurement objects record their extent (`cmd.get_extent`, rounded to 0.01 Å); named selections record their atom count; groups and ramps record their type. Before replacing or deleting a recorded name, the command checks the type and marker. On a mismatch the name is treated as foreign: a command refuses as above, `style_clear` and `style_reset` skip it and say so, and the entry is dropped from the owned list. A recorded name that no longer exists is dropped too, so an output the user renamed becomes theirs.
+- A re-run on the same target replaces that command's previous output in four steps: build the new output under temporary names (`_hp_st_tmp_<n>_<suffix>`); rename the previous owned outputs to backup names (`_hp_st_bak_<n>_<suffix>`) with `set_name`; rename the temporaries to the final names and update the owned list; delete the backups. If any of the first three steps fails, the command deletes the temporaries, renames the backups back, and restores the owned list, so the previous output is as it was. If deleting a backup fails, the new output stays and the command reports the leftover backup names.
 - Group deletion follows the interactions rule: a group member is deleted only if it is on the owned list; any other member is moved to the top level.
 
 ### Rollback
 
-A command records each original value before it writes. If it fails partway, it restores everything that call changed (all categories in the table, including representation masks and enabled flags) and deletes any temporaries before re-raising.
+A command records each original value before it writes. If it fails partway, it restores everything that call changed (all categories in the table, including representation masks and enabled flags), undoes a replacement as described above, and deletes any temporaries before re-raising.
 
 Styling never touches interaction objects, their colours or the backbone `cartoon_side_chain_helper` overrides that `interactions` records. `interactions_clear` and `style_reset` each undo only their own changes, in either order.
 
@@ -256,11 +257,11 @@ His gets no charge colour, as in the paper (it is treated as neutral): its carbo
 
 ### `style_esp <obj>, source=apbs, map=, range=5, ramp=rwb, density=, iso=0.002`
 
-- The surface coloured is `<obj>_surf`. If it does not exist, the command first creates it as `style_surface <obj>, scheme=plain` would (an owned object); if it exists and is not owned, the command refuses under the foreign-name rule. The map is the owned object `<obj>_esp_map` and the ramp `<obj>_esp_ramp`.
+- The surface coloured is `<obj>_surf`. If it does not exist, the command first creates it as `style_surface <obj>, scheme=plain` would (an owned object); if it exists and is not owned, the command refuses under the foreign-name rule. The ramp is the owned object `<obj>_esp_ramp`. Only `source=apbs` creates a map, the owned object `<obj>_esp_map`. Maps named by `map=` and `density=` are borrowed: the command only reads them, never renames, changes or deletes them, and `style_clear` and `style_reset` leave them alone.
 - `source=apbs`: saves the polymer heavy atoms of `<obj>` to a temporary directory, runs the `pdb2pqr30` (`--ff=AMBER --apbs-input --keep-chain`) and `apbs` executables found in PyMOL's installation (next to the running Python, then on `PATH`), loads the `.dx` map, and colours the surface by it. A missing executable, a non-zero exit, or a run longer than 300 s raises an error ending with the last 20 lines of the tool's output, and leaves no objects behind. Measured: about 20 s for EGFR (1M17, about 300 residues).
 - `source=map, map=<name>`: uses a map already loaded, for example a QM electrostatic-potential cube. With `density=<map>`, the command draws the `iso` (default 0.002 au) isosurface of the density map as the owned object `<obj>_esp_iso` and colours it by the potential map instead of `<obj>_surf`, the usual small-molecule ESP figure.
 - `range` is symmetric about zero and in the map's units (kT/e for APBS, au for a QM cube). The command prints the range so it can go into the figure caption. The skill tells the agent to reuse one range across a series.
-- Ramps, built from RGB lists:
+- Ramps, built from RGB lists whose components the script converts with `float()`. In PyMOL 3.2, `ramp_new` given integer components (`[[1, 0, 0], [1, 1, 1], [0, 0, 1]]`, from Python or the command language) crashed the process; the same colours as floats worked. The `styling-surfaces` skill lists this among its common mistakes for hand-built ramps.
   - `rwb`: −range `#B2182B`, 0 `#FFFFFF`, +range `#2166AB`.
   - `rainbow` (Spartan and Anslyn-Dougherty order, green at zero): red (0.85, 0, 0) at −range, yellow (1.0, 0.85, 0) at −range/2, green (0.1, 0.75, 0.2) at 0, cyan (0, 0.7, 0.9) at +range/2, blue (0, 0.15, 0.85) at +range.
 - Sets `surface_ramp_above_mode 1` on the surface, so the colour is read one solvent radius out, where a ligand atom can be.
@@ -364,8 +365,9 @@ Unit tests (`tests/unit/test_styling_*.py`), using `tests/support/fake_pymol.py`
 - YRB classification on a small residue set (Arg CB yellow, Arg NH1 blue, backbone O white, His CB yellow and His ND1 white);
 - every preset writes the same set of keys, and applying `goodsell` then `publication` gives the same settings as `publication` alone;
 - colours: every colour name the script uses starts with `hp_st_` and is defined at load; the Tint values equal the 50% blend of the Okabe-Ito values;
-- names: a foreign object with the derived name is refused; a re-run replaces the owned output and leaves no temporaries;
-- ramp construction (symmetric, RGB lists, rainbow green at zero);
+- names: a foreign object with the derived name is refused; an owned output the user deleted and replaced with their own object of the same name is refused and survives `style_reset`; a re-run replaces the owned output and leaves no temporaries or backups; a failure during the rename step leaves the previous output as it was;
+- `style_esp source=map` and `density=`: the borrowed maps are unchanged after the command, after a re-run and after `style_reset`;
+- ramp construction (symmetric, RGB lists of floats only, rainbow green at zero);
 - lattice: `segi` encoding, operator tint assignment, cutaway classification from camera-space centres;
 - `style_tidy_ss` length rule and restore;
 - interactions table: object prefix only when the sides span two objects.
