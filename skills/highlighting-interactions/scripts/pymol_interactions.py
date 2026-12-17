@@ -7,7 +7,6 @@ imports with no PyMOL present so that the classifier can be tested on its own.
 
 from __future__ import annotations
 
-import contextlib
 import math
 import os
 import re
@@ -24,6 +23,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, Union
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+    from typing import TextIO
 
 try:
     from pymol import CmdException
@@ -3375,26 +3375,58 @@ def output_budget() -> int:
     return max(int(limit) - _OUTPUT_HEADROOM, 0)
 
 
+def _create_private(path: Path) -> TextIO:
+    """Create ``path``, readable and writable by its owner only, and open it for writing text.
+
+    ``Path.open("x")`` would create the file with the umask's mode, commonly 0644, and another local
+    user could open it while the table is written and keep reading after a later chmod.
+
+    :raises FileExistsError: When ``path`` exists.
+    """
+    # O_BINARY (Windows only) stops the C runtime translating newlines again after the text
+    # wrapper has, as open() does.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        return os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _new_file_mode() -> int:
+    """Return the mode an ordinary new file gets under the current umask."""
+    # The umask can only be read by setting it, so the old value goes straight back.
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
 def _replace_file(table: str, path: Path) -> None:
     """Replace the file at ``path`` with ``table`` in one step, so that a failed write leaves it intact.
 
-    The table goes to a new file beside the destination, is synced, and is then renamed over it. A
-    symlink at ``path`` is followed, so the link survives and its target receives the table.
+    The table goes to a private new file beside the destination, is synced, gets its final mode,
+    and is then renamed over it. A symlink at ``path`` is followed, so the link survives and its
+    target receives the table.
 
     :raises OSError: When any step fails, after the new file is removed.
     """
     target = Path(os.path.realpath(path))
     temp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
     # Opened before the cleanup guard, so that a name collision never removes another file.
-    handle = temp.open("x", encoding="utf-8")
+    handle = _create_private(temp)
     try:
         with handle:
             handle.write(table)
             handle.flush()
             os.fsync(handle.fileno())
-        # Keep the mode the destination had, as writing it in place would have.
-        with contextlib.suppress(FileNotFoundError):
-            temp.chmod(stat.S_IMODE(target.stat().st_mode))
+        # The mode is widened only now that the table is complete. An existing destination keeps
+        # its mode, as writing it in place would have; a new one looks like any file the user makes.
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except FileNotFoundError:
+            mode = _new_file_mode()
+        temp.chmod(mode)
         temp.replace(target)
     except BaseException:
         temp.unlink(missing_ok=True)
@@ -3411,7 +3443,8 @@ def _write_table(table: str, path: Path, *, new: bool = False) -> str | None:
         if not new:
             _replace_file(table, path)
             return None
-        with path.open("x", encoding="utf-8") as handle:
+        # The automatic file stays private: it sits in a shared temporary directory.
+        with _create_private(path) as handle:
             handle.write(table)
     except OSError as error:
         if new and isinstance(error, FileExistsError):

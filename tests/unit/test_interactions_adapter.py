@@ -1,6 +1,7 @@
 import errno
 import math
 import os
+import stat
 import sys
 import time
 import types
@@ -1809,13 +1810,13 @@ class _HalfWrite:
 
 
 def _fail_mid_write(monkeypatch, m):
-    real_open = Path.open
+    real_fdopen = os.fdopen
 
-    def half_open(self, mode="r", *args, **kwargs):
-        handle = real_open(self, mode, *args, **kwargs)
+    def half_fdopen(fd, mode="r", *args, **kwargs):
+        handle = real_fdopen(fd, mode, *args, **kwargs)
         return _HalfWrite(handle) if mode in {"w", "x"} else handle
 
-    monkeypatch.setattr(m.Path, "open", half_open)
+    monkeypatch.setattr(m.os, "fdopen", half_fdopen)
 
 
 def _fail_call(owner, name):
@@ -1860,6 +1861,52 @@ def test_out_replaces_an_existing_file_and_keeps_its_mode(monkeypatch, capsys, t
     assert path.read_text(encoding="utf-8") == _table(m, rows, result, s)
     assert path.stat().st_mode & 0o777 == 0o640
     assert [p.name for p in Path.cwd().iterdir()] == ["table.txt"]
+    capsys.readouterr()
+
+
+@pytest.fixture
+def umask():
+    """Set the process umask to 0o022 for one test, and restore the old one afterwards.
+
+    :returns: A function that sets another umask for the rest of the test.
+    """
+    original = os.umask(0o022)
+    yield os.umask
+    os.umask(original)
+
+
+def test_spill_file_is_private(monkeypatch, capsys, temp_dir, umask):
+    _spill_run(monkeypatch, _table_rows(load_script(), 30), limit="2000")
+    [written] = temp_dir.iterdir()
+    assert stat.S_IMODE(written.stat().st_mode) == 0o600
+    capsys.readouterr()
+
+
+def test_new_out_file_gets_the_ordinary_new_file_mode(monkeypatch, capsys, temp_dir, umask):
+    umask(0o027)
+    _spill_run(monkeypatch, _table_rows(load_script(), 1), out="table.txt")
+    assert stat.S_IMODE((Path.cwd() / "table.txt").stat().st_mode) == 0o640
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
+def test_out_staging_file_is_private_while_written(monkeypatch, capsys, temp_dir, umask, existing):
+    path = Path.cwd() / "table.txt"
+    if existing:
+        path.write_text("old", encoding="utf-8")
+        path.chmod(0o644)
+    m = load_script()
+    modes = []
+    real_fsync = os.fsync
+
+    def recording_fsync(fd):
+        modes.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        real_fsync(fd)
+
+    monkeypatch.setattr(m.os, "fsync", recording_fsync)
+    _spill_run(monkeypatch, _table_rows(m, 1), out="table.txt")
+    assert modes == [0o600]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
     capsys.readouterr()
 
 
