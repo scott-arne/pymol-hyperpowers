@@ -465,7 +465,9 @@ def test_pi_pi_just_past_the_outermost_edges(key, edge):
     # Upper edges are exclusive, so the edge value itself is already past. The angle case reaches
     # 30 exactly through its supplement, 150.
     arg, _good = _PI_KEYS[key]
-    built = place_edge(_pi_edge_build(key), _pi_measure(arg), edge, exact=(key, edge) not in _PI_OFF_FLOAT)
+    built = place_edge(
+        _pi_edge_build(key), _pi_measure(arg), edge, exact=(key, edge) not in _PI_OFF_FLOAT, folded=arg == "plane"
+    )
     assert built[0].detect_pi_pi(built[1], built[2]) == []
 
 
