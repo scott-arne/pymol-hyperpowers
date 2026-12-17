@@ -537,7 +537,7 @@ def test_alkyne_ch_gives_a_ch_pi_row():
 
 **Risk tier:** low — test and test-config changes only
 
-**Depends on:** Task 5
+**Depends on:** Task 3, Task 5
 
 **Files:**
 - Modify: `tests/unit/test_interactions_adapter.py` (`test_stage_failure_keeps_old_output`, ~970)
@@ -609,7 +609,7 @@ def test_band_edge_at_the_grading_seam(cls, measure, edge, at, below):
 
 **Risk tier:** standard — may lead to a fix in the script or the fixture
 
-**Depends on:** Task 3
+**Depends on:** Task 3, Task 7
 
 **Files:**
 - Modify: `tests/live/test_live_interactions.py` (the `hsg` fixture and `probe`, ~79-120)
