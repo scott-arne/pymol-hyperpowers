@@ -851,3 +851,138 @@ emit({"rows": rows, "helper": helper})
     [row] = out["rows"]
     assert row["class"] == "n_pi_star"
     assert out["helper"] == {"C": [False], "CA": [False], "N": [True]}
+
+
+HSG_PATH = 'path = "chain B and ((resi 27 and name O+C+CA) or (resi 29 and (name N+CA or (hydro and nbr. name N))))"\n'
+
+
+def test_1hsg_clear_after_session_load_restores(tmp_path: Path) -> None:
+    # The record lives on the atoms, so it survives a .pse round trip into a fresh session in which
+    # the script is loaded again.
+    session = tmp_path / "s.pse"
+    body = (
+        HSG_SETUP
+        + HSG_PATH
+        + f"""
+cmd.set("cartoon_side_chain_helper", 1, "hsg and chain B and resi 27 and name CA")
+before = own_helper(path)
+cmd.do("interactions lig, site, quiet=1")
+during = own_helper(path)
+cmd.save({str(session)!r})
+cmd.reinitialize()
+cmd.load({str(session)!r})
+cmd.run({str(SCRIPT)!r})
+cmd.do("interactions_clear")
+emit({{"before": before, "during": during, "after": own_helper(path), "names": cmd.get_names("all")}})
+"""
+    )
+    out = probe(tmp_path, body)
+    assert len(out["during"]) == 6
+    assert out["during"] == dict.fromkeys(out["during"], 0)
+    expected = {label: (1 if label == "B/27/CA" else None) for label in out["during"]}
+    assert out["before"] == expected
+    assert out["after"] == expected
+    assert not _leftovers(out["names"])
+
+
+def test_1hsg_recreated_hydrogen_is_left_alone(tmp_path: Path) -> None:
+    # A hydrogen removed and re-created by h_add is a new atom: it carries no claim, so clearing must
+    # not give it a prior. The atoms that kept their claim are restored.
+    body = (
+        HSG_SETUP
+        + HSG_PATH
+        + """
+cmd.do("interactions lig, site, quiet=1")
+cmd.remove("hsg and hydro")
+cmd.h_add("hsg and chain B and resi 29")
+hydrogen = "chain B and resi 29 and hydro and nbr. name N"
+marks = []
+cmd.iterate(hydrogen, "marks.append(p.hp_ix_mark)", space={"marks": marks})
+before_clear = own_helper(hydrogen)
+cmd.do("interactions_clear")
+after_marks = []
+cmd.iterate(hydrogen, "after_marks.append(p.hp_ix_mark)", space={"after_marks": after_marks})
+emit({
+    "marks": marks,
+    "before_clear": before_clear,
+    "after": own_helper(path),
+    "after_marks": after_marks,
+})
+"""
+    )
+    out = probe(tmp_path, body)
+    assert out["marks"] == [None]
+    assert out["after_marks"] == [None]
+    # The new hydrogen's name is whatever h_add chose, so match it by what it is.
+    assert list(out["before_clear"].values()) == [None]
+    assert len(out["after"]) == 6
+    assert list(out["after"].values()) == [None] * 6
+
+
+def test_1hsg_user_halogen_measurement_survives_clear(tmp_path: Path) -> None:
+    # A measurement the user made under a reserved name and grouped into the output group is not on the
+    # drawn-object list of the run, so clearing moves it out of the group instead of deleting it.
+    session = tmp_path / "s.pse"
+    body = (
+        HSG_SETUP
+        + f"""
+cmd.do("interactions lig, site, quiet=1")
+cmd.save({str(session)!r})
+cmd.reinitialize()
+cmd.load({str(session)!r})
+cmd.run({str(SCRIPT)!r})
+cmd.distance(
+    "interactions_halogen",
+    "hsg and chain B and resi 27 and name CA",
+    "hsg and chain B and resi 29 and name CA",
+)
+cmd.group("interactions", "interactions_halogen")
+cmd.do("interactions_clear")
+names = cmd.get_names("all")
+emit({{
+    "names": names,
+    "group": group_of("interactions_halogen") if "interactions_halogen" in names else None,
+}})
+"""
+    )
+    out = probe(tmp_path, body)
+    assert "interactions_halogen" in out["names"]
+    assert out["group"] == ""
+    assert [n for n in out["names"] if n.startswith("interactions") and n != "interactions_halogen"] == []
+
+
+def test_restore_on_a_large_object_is_fast(tmp_path: Path) -> None:
+    # Restoring reads the claims with one iterate over the marked atoms, so its cost does not grow with the
+    # atom count of the object.
+    body = f"""
+cmd.load({str(DATA / "1hsg.cif")!r}, "hsg")
+names = []
+for i in range(60):
+    cmd.create(f"copy{{i}}", "hsg", 1, 1)
+    cmd.alter(f"copy{{i}}", f"segi = 'S{{i:02d}}'")
+cmd.create("big", " or ".join(f"copy{{i}}" for i in range(60)), 1, 1)
+for i in range(60):
+    cmd.delete(f"copy{{i}}")
+g = interactions.__globals__
+atoms = []
+cmd.iterate(
+    "big and chain A and resi 1-3 and name CA",
+    "atoms.append((model, index, name, resn, resi, chain))",
+    space={{"atoms": atoms}},
+)
+claim = [
+    g["Atom"]((obj, idx), "C", name, resn, resi, chain, (0.0, 0.0, 0.0))
+    for obj, idx, name, resn, resi, chain in atoms[:10]
+]
+total = cmd.count_atoms("big")
+g["apply_overrides"](cmd, "big_run", claim)
+start = time.perf_counter()
+restored = g["restore_overrides"](cmd, "big_run")
+elapsed = time.perf_counter() - start
+emit({{"total": total, "claimed": len(claim), "restored": restored, "elapsed": elapsed}})
+"""
+    out = probe(tmp_path, body, timeout=300)
+    assert out["total"] >= 100_000
+    assert out["claimed"] == 10
+    assert out["restored"] == 10
+    assert out["elapsed"] < 2.0
