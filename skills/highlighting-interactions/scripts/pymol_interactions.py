@@ -3512,6 +3512,24 @@ def output_budget() -> int:
     return max(int(limit) - _OUTPUT_HEADROOM, 0)
 
 
+def _create_exclusive(path: Path, mode: int) -> TextIO:
+    """Create ``path`` with ``mode``, less the umask, and open it for writing text.
+
+    :param path: The file to create.
+    :param mode: The permission bits passed to ``os.open``; the kernel clears those in the umask.
+    :raises FileExistsError: When ``path`` exists.
+    """
+    # O_BINARY (Windows only) stops the C runtime translating newlines again after the text
+    # wrapper has, as open() does.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, mode)
+    try:
+        return os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _create_private(path: Path) -> TextIO:
     """Create ``path``, readable and writable by its owner only, and open it for writing text.
 
@@ -3520,45 +3538,83 @@ def _create_private(path: Path) -> TextIO:
 
     :raises FileExistsError: When ``path`` exists.
     """
-    # O_BINARY (Windows only) stops the C runtime translating newlines again after the text
-    # wrapper has, as open() does.
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    fd = os.open(path, flags, 0o600)
-    try:
-        return os.fdopen(fd, "w", encoding="utf-8")
-    except BaseException:
-        os.close(fd)
-        raise
+    return _create_exclusive(path, 0o600)
 
 
-def _replace_file(table: str, path: Path) -> None:
-    """Replace the file at ``path`` with ``table`` in one step, so that a failed write leaves it intact.
+def _destination_mode(target: Path) -> tuple[str, str]:
+    """Return how the table reaches ``target``, an ``out`` path already resolved by ``os.path.realpath``.
 
-    The table goes to a private new file beside the destination, is synced, and is then renamed
-    over it. An existing destination's mode is kept; a new destination stays owner-only, as the
-    automatic file does. A symlink at ``path`` is followed, so the link survives and its target
-    receives the table.
+    ``replace`` writes a staging file and renames it over the destination. ``in_place`` opens the
+    destination itself: renaming over a hard link, another user's file or a special file would
+    split the link, change the owner or turn a device or pipe into a regular file. ``refuse``
+    writes nothing.
 
-    :raises OSError: When any step fails, after the new file is removed.
+    :returns: The mode, ``replace``, ``in_place`` or ``refuse``, and the reason for a refusal, or
+        ``""`` for the other modes.
     """
-    target = Path(os.path.realpath(path))
+    try:
+        info = target.stat()
+    except FileNotFoundError:
+        return "replace", ""
+    if stat.S_ISDIR(info.st_mode):
+        return "refuse", "Is a directory"
+    if not stat.S_ISREG(info.st_mode):
+        return "in_place", ""
+    if not os.access(target, os.W_OK):
+        return "refuse", "Permission denied"
+    # Windows has no os.getuid, and no owner a rename could change.
+    other_owner = hasattr(os, "getuid") and info.st_uid != os.getuid()
+    if info.st_nlink > 1 or other_owner:
+        return "in_place", ""
+    return "replace", ""
+
+
+def _write_in_place(table: str, target: Path) -> None:
+    """Write ``table`` into the existing ``target`` itself, which keeps its links, owner and kind.
+
+    A failure partway through can leave the file truncated, the cost of not replacing it.
+
+    :raises OSError: When opening or writing fails.
+    """
+    with target.open("w", encoding="utf-8") as handle:
+        handle.write(table)
+
+
+def _replace_file(table: str, target: Path) -> None:
+    """Replace the file at ``target`` with ``table`` in one step, so that a failed write leaves it intact.
+
+    The table goes to a new file beside the destination, is synced, and is then renamed over it.
+    An existing destination's mode is kept; a new destination gets the umask's mode, as a file
+    ``open`` creates would. When the directory refuses the new file and the destination exists,
+    the table is written in place instead.
+
+    :param target: The destination, already resolved by ``os.path.realpath``.
+    :raises OSError: When any step fails, after the new file is removed.
+    :raises ValueError: When ``target`` has no name to build the new file's name from.
+    """
     temp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
-    # Opened before the cleanup guard, so that a name collision never removes another file.
-    handle = _create_private(temp)
+    try:
+        existing: os.stat_result | None = target.stat()
+    except FileNotFoundError:
+        existing = None
+    # A new destination is created with 0666, so that the kernel applies the umask: reading the
+    # umask with os.umask would set it process-wide, and briefly give files other PyMOL threads
+    # create a world-writable mode. An existing destination's mode is applied only once the table
+    # is complete, so the staging file starts owner-only.
+    try:
+        # Opened before the cleanup guard, so that a name collision never removes another file.
+        handle = _create_exclusive(temp, 0o666 if existing is None else 0o600)
+    except PermissionError:
+        if existing is None:
+            raise
+        _write_in_place(table, target)
+        return
     try:
         with handle:
             handle.write(table)
             handle.flush()
             os.fsync(handle.fileno())
-        # The mode is widened only now that the table is complete. An existing destination keeps
-        # its mode, as writing it in place would have. A new one keeps 0600: matching the umask
-        # would mean reading it, and os.umask can only read it by setting it process-wide, which
-        # would briefly give files other PyMOL threads create a world-writable mode.
-        try:
-            existing = target.stat()
-        except FileNotFoundError:
-            pass
-        else:
+        if existing is not None:
             temp.chmod(stat.S_IMODE(existing.st_mode))
         temp.replace(target)
     except BaseException:
@@ -3567,23 +3623,36 @@ def _replace_file(table: str, path: Path) -> None:
 
 
 def _write_table(table: str, path: Path, *, new: bool = False) -> str | None:
-    """Write ``table`` to ``path``, which must not exist when ``new`` and is replaced otherwise.
+    """Write ``table`` to ``path``, which must not exist when ``new``.
+
+    Otherwise a symlink at ``path`` is followed, so the link survives and its target receives the
+    table, which then reaches it as :func:`_destination_mode` says.
 
     :returns: The ``could not write`` line when writing failed, otherwise ``None``.
     :raises FileExistsError: When ``new`` and ``path`` exists.
     """
     try:
-        if not new:
-            _replace_file(table, path)
+        if new:
+            # The automatic file stays private: it sits in a shared temporary directory.
+            with _create_private(path) as handle:
+                handle.write(table)
             return None
-        # The automatic file stays private: it sits in a shared temporary directory.
-        with _create_private(path) as handle:
-            handle.write(table)
+        target = Path(os.path.realpath(path))
+        mode, reason = _destination_mode(target)
+        if mode == "refuse":
+            return f"could not write {path}: {reason}"
+        if mode == "in_place":
+            _write_in_place(table, target)
+        else:
+            _replace_file(table, target)
     except OSError as error:
         if new and isinstance(error, FileExistsError):
             # Only exclusive creation of ``path`` gets here; the caller picks the next name.
             raise
         return f"could not write {path}: {error.strerror or error}"
+    except ValueError as error:
+        # A path the OS cannot take, such as one holding a NUL character.
+        return f"could not write {path}: {error}"
     return None
 
 
@@ -3627,7 +3696,7 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
     heavy: object = 0,
     quiet: object = 0,
     hydrogens: object = "auto",
-    out: str = "",
+    out: str | None = "",
 ) -> list[dict[str, Any]]:
     """Classify, grade and draw the non-covalent interactions between two selections.
 
@@ -3643,7 +3712,7 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
     :param hydrogens: ``auto``, ``explicit`` or ``heavy``; ``heavy`` reads the structure without
         hydrogens, so every class works from heavy atoms.
     :param out: A file to write the table to, relative to the working directory, with ``~``
-        expanded to the home directory; empty for none.
+        expanded to the home directory; empty or ``None`` for none.
         A long table goes here in place of an automatic file in the temporary directory.
     :returns: One dict per interaction, with the keys ``class``, ``grade``, ``atoms1``,
         ``atoms2``, ``via``, ``measures``, ``note``, ``drawn`` and ``object``.
@@ -3656,6 +3725,10 @@ def interactions(  # noqa: PLR0917  # the command's positional signature is the 
     be_quiet = parse_flag(quiet, "quiet")
     mode = parse_hydrogens(hydrogens)
     chosen = parse_classes(classes)
+    if out is None:
+        out = ""
+    elif not isinstance(out, str):
+        raise CmdException("out must be a file path")
     _prune_drawn_lists(cmd)
     validate_name(cmd, name)
     validate(cmd, sel1, sel2)

@@ -4,6 +4,7 @@ import math
 import os
 import stat
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -2526,9 +2527,18 @@ def test_spill_file_is_private(monkeypatch, capsys, temp_dir, umask):
     capsys.readouterr()
 
 
-def test_new_out_file_is_private(monkeypatch, capsys, temp_dir, umask):
-    _spill_run(monkeypatch, _table_rows(load_script(), 1), out="table.txt")
-    assert stat.S_IMODE((Path.cwd() / "table.txt").stat().st_mode) == 0o600
+@pytest.mark.parametrize(("mask", "mode"), [(0o022, 0o644), (0o077, 0o600)])
+def test_new_out_file_follows_the_umask(monkeypatch, capsys, temp_dir, mask, mode):
+    original = os.umask(mask)
+    try:
+        _spill_run(monkeypatch, _table_rows(load_script(), 1), out="table.txt")
+        _spill_run(monkeypatch, _table_rows(load_script(), 30), limit="2000")
+    finally:
+        os.umask(original)
+    assert stat.S_IMODE((Path.cwd() / "table.txt").stat().st_mode) == mode
+    # The automatic file sits in the shared temporary directory, so it stays private.
+    [spilled] = temp_dir.iterdir()
+    assert stat.S_IMODE(spilled.stat().st_mode) == 0o600
     capsys.readouterr()
 
 
@@ -2568,8 +2578,10 @@ def test_out_staging_file_is_private_while_written(monkeypatch, capsys, temp_dir
 
     monkeypatch.setattr(m.os, "fsync", recording_fsync)
     _spill_run(monkeypatch, _table_rows(m, 1), out="table.txt")
-    assert modes == [0o600]
-    assert stat.S_IMODE(path.stat().st_mode) == (0o644 if existing else 0o600)
+    # A new file is created with the umask's mode, which it keeps; an existing file's mode is
+    # copied onto the staging file only once the table is complete.
+    assert modes == ([0o600] if existing else [0o644])
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
     capsys.readouterr()
 
 
@@ -2588,6 +2600,176 @@ def test_out_symlink_is_written_through_and_kept(monkeypatch, capsys, temp_dir, 
     assert capsys.readouterr().out.splitlines()[0].endswith(f"full table written to {link}")
     assert [p.name for p in folder.iterdir()] == ["table.txt"]
     assert [p.name for p in Path.cwd().iterdir()] == ["link.txt"]
+
+
+def test_out_must_be_a_path_or_none(monkeypatch):
+    m = load_script()
+    stub = _session()
+    with pytest.raises(m.CmdException, match=r"^out must be a file path$"):
+        _spill_run(monkeypatch, _table_rows(m, 1), out=5, stub=stub)
+    assert not [c for c in stub.calls if c[0] in {"distance", "pseudoatom", "set_name"}]
+
+
+def test_out_none_means_no_file(monkeypatch, capsys, temp_dir):
+    rows = _table_rows(load_script(), 1)
+    _spill_run(monkeypatch, rows, out="")
+    empty = capsys.readouterr().out
+    _spill_run(monkeypatch, rows, out=None)
+    assert capsys.readouterr().out == empty
+    assert list(Path.cwd().iterdir()) == []
+    assert list(temp_dir.iterdir()) == []
+
+
+def _fake_stat(mode, *, nlink=1, uid=None):
+    return SimpleNamespace(st_mode=mode, st_nlink=nlink, st_uid=os.getuid() if uid is None else uid)
+
+
+_DESTINATIONS = {
+    "dir": (_fake_stat(stat.S_IFDIR | 0o755), True),
+    "fifo": (_fake_stat(stat.S_IFIFO | 0o644), True),
+    "readonly": (_fake_stat(stat.S_IFREG | 0o444), False),
+    "hardlink": (_fake_stat(stat.S_IFREG | 0o644, nlink=2), True),
+    "other_owner": (_fake_stat(stat.S_IFREG | 0o666, uid=os.getuid() + 1), True),
+    "plain": (_fake_stat(stat.S_IFREG | 0o644), True),
+}
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("missing", ("replace", "")),
+        ("dir", ("refuse", "Is a directory")),
+        ("fifo", ("in_place", "")),
+        ("readonly", ("refuse", "Permission denied")),
+        ("hardlink", ("in_place", "")),
+        ("other_owner", ("in_place", "")),
+        ("plain", ("replace", "")),
+    ],
+)
+def test_destination_mode(monkeypatch, case, expected):
+    m = load_script()
+    real_stat, real_access = os.stat, os.access
+    target = Path("/x")
+
+    # os is shared with pytest, so only the target is faked and every other path is passed on.
+    def fake_stat(path, *args, **kwargs):
+        if path != target:
+            return real_stat(path, *args, **kwargs)
+        if case == "missing":
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+        return _DESTINATIONS[case][0]
+
+    def fake_access(path, mode, *args, **kwargs):
+        if path != target:
+            return real_access(path, mode, *args, **kwargs)
+        assert mode == os.W_OK
+        return _DESTINATIONS[case][1]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(m.os, "stat", fake_stat)
+        patch.setattr(m.os, "access", fake_access)
+        result = m._destination_mode(target)
+    assert result == expected
+
+
+@pytest.mark.parametrize("out", ["/", "<tmp dir>"])
+def test_out_directory_is_refused(monkeypatch, capsys, temp_dir, out):
+    out = str(temp_dir) if out == "<tmp dir>" else out
+    rows = _table_rows(load_script(), 1)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, out=out)
+    first, *rest = capsys.readouterr().out.splitlines()
+    assert first == f"could not write {out}: Is a directory"
+    assert "\n".join(rest) == _table(m, rows, result, s)
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_out_dev_null_reports_no_failure(monkeypatch, capsys, temp_dir):
+    rows = _table_rows(load_script(), 1)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, out="/dev/null")
+    assert capsys.readouterr().out == _table(m, rows, result, s) + "\n"
+
+
+def test_out_symlink_to_dev_null(monkeypatch, capsys, temp_dir):
+    link = Path.cwd() / "link"
+    link.symlink_to("/dev/null")
+    rows = _table_rows(load_script(), 1)
+    _spill_run(monkeypatch, rows, out="link")
+    assert "could not write" not in capsys.readouterr().out
+    assert link.is_symlink()
+    assert link.readlink() == Path("/dev/null")
+    assert [p.name for p in Path.cwd().iterdir()] == ["link"]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes on this platform")
+def test_out_fifo_receives_the_table(monkeypatch, capsys, temp_dir):
+    path = Path.cwd() / "pipe"
+    os.mkfifo(path)
+    received = []
+
+    def read():
+        with path.open(encoding="utf-8") as handle:
+            received.append(handle.read())
+
+    # Started first, so that the command's open for writing finds a reader and never blocks.
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    rows = _table_rows(load_script(), 1)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, out="pipe")
+    reader.join(timeout=10)
+    if reader.is_alive() and stat.S_ISFIFO(path.stat().st_mode):
+        # Release the waiting reader, so that a failure here never leaves a thread blocked.
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+    assert not reader.is_alive()
+    assert received == [_table(m, rows, result, s)]
+    assert stat.S_ISFIFO(path.stat().st_mode)
+    capsys.readouterr()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write a 0444 file")
+def test_out_read_only_file_is_refused(monkeypatch, capsys, temp_dir):
+    path = Path.cwd() / "table.txt"
+    path.write_text("old", encoding="utf-8")
+    path.chmod(0o444)
+    try:
+        rows = _table_rows(load_script(), 1)
+        m, _stub, s, result = _spill_run(monkeypatch, rows, out="table.txt")
+        first, *rest = capsys.readouterr().out.splitlines()
+        assert first == f"could not write {path}: Permission denied"
+        assert "\n".join(rest) == _table(m, rows, result, s)
+        assert path.read_text(encoding="utf-8") == "old"
+        assert [p.name for p in Path.cwd().iterdir()] == ["table.txt"]
+    finally:
+        path.chmod(0o644)
+
+
+def test_out_through_a_hard_link(monkeypatch, capsys, temp_dir):
+    a, b = Path.cwd() / "a", Path.cwd() / "b"
+    a.write_text("old", encoding="utf-8")
+    os.link(a, b)
+    rows = _table_rows(load_script(), 1)
+    m, _stub, s, result = _spill_run(monkeypatch, rows, out="a")
+    table = _table(m, rows, result, s)
+    assert a.read_text(encoding="utf-8") == table
+    assert b.read_text(encoding="utf-8") == table
+    assert a.stat().st_ino == b.stat().st_ino
+    assert sorted(p.name for p in Path.cwd().iterdir()) == ["a", "b"]
+    capsys.readouterr()
+
+
+def test_out_file_in_read_only_directory(monkeypatch, capsys, temp_dir, tmp_path):
+    folder = tmp_path / "locked"
+    folder.mkdir()
+    path = folder / "table.txt"
+    path.write_text("old", encoding="utf-8")
+    folder.chmod(0o555)
+    try:
+        rows = _table_rows(load_script(), 1)
+        m, _stub, s, result = _spill_run(monkeypatch, rows, out=str(path))
+        assert capsys.readouterr().out == _table(m, rows, result, s) + "\n"
+        assert path.read_text(encoding="utf-8") == _table(m, rows, result, s)
+        assert [p.name for p in folder.iterdir()] == ["table.txt"]
+    finally:
+        folder.chmod(0o755)
 
 
 def test_out_is_the_eighth_positional_argument(monkeypatch, capsys, temp_dir, tmp_path):
