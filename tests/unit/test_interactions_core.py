@@ -5,7 +5,7 @@ import pytest
 from test_interactions_polar import hbond_pair
 from test_interactions_sigma_pi import _ring
 
-from support.interactions import SCRIPT_PATH, UNREACHABLE_ANGLES, atom, bond, load_script
+from support.interactions import SCRIPT_PATH, UNREACHABLE_ANGLES, atom, bond, load_script, place_edge
 from support.py310 import python310
 
 IMPORT_BY_PATH = (
@@ -116,6 +116,20 @@ def test_unreachable_angles_have_no_float_cosine():
         while cosine <= high:
             assert math.degrees(math.acos(cosine)) != edge
             cosine = math.nextafter(cosine, 1.0)
+
+
+def test_place_edge_rejects_an_edge_a_folded_measure_reaches_through_its_supplement():
+    # 20 is unreachable as a plain angle, but a folded measure reads 20 from an angle of exactly 160.
+    with pytest.raises(AssertionError, match="supplement"):
+        place_edge(_unused_build, _unused_measure, 20.0, exact=False, folded=True)
+
+
+def _unused_build(_value):
+    raise AssertionError("the guard must refuse before building")
+
+
+def _unused_measure(_built):
+    raise AssertionError("the guard must refuse before measuring")
 
 
 def test_script_compiles_under_python_310():

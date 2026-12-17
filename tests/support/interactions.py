@@ -140,7 +140,9 @@ def _above_edge(build: Callable[[float], Built], measure: Measure, edge: float) 
     raise AssertionError(f"could not place a value just above {edge}")
 
 
-def place_edge(build: Callable[[float], Built], measure: Measure, edge: float, *, exact: bool = True) -> Built:
+def place_edge(
+    build: Callable[[float], Built], measure: Measure, edge: float, *, exact: bool = True, folded: bool = False
+) -> Built:
     """Return a built case measured exactly on ``edge`` (:func:`on_edge`), or just above it.
 
     The caller chooses, not the outcome of a search, so that a detector that misgrades the edge
@@ -148,13 +150,16 @@ def place_edge(build: Callable[[float], Built], measure: Measure, edge: float, *
     the case takes the first value above it, the closest a float comes to that edge.
 
     :param exact: Whether the edge must be placed exactly; ``False`` only for an edge in
-        ``UNREACHABLE_ANGLES``.
+        ``UNREACHABLE_ANGLES`` (and, when ``folded``, its supplement too).
+    :param folded: Whether the measure folds an angle ``a`` to ``min(a, 180 - a)``. Such a measure
+        also equals ``edge`` when the angle is exactly ``180 - edge``, so the guard checks both.
     :raises AssertionError: When the value cannot be placed, or ``exact`` is false for an edge
         that a float angle can equal.
     """
     if exact:
         return on_edge(build, measure, edge)
     assert edge in UNREACHABLE_ANGLES, f"{edge} can be placed exactly"
+    assert not folded or 180.0 - edge in UNREACHABLE_ANGLES, f"{edge} can be placed exactly through its supplement"
     return _above_edge(build, measure, edge)
 
 
@@ -165,18 +170,20 @@ def rows_at_edge(
     edge: float,
     *,
     exact: bool = True,
+    folded: bool = False,
 ) -> tuple[Built, list[Any]]:
     """Place the detector's own ``key`` measure on ``edge`` with :func:`place_edge`; return the case and its rows.
 
     :param detect: Called as ``detect(structure, grid)``.
     :param exact: As for :func:`place_edge`; when true, the first row must measure exactly ``edge``.
+    :param folded: As for :func:`place_edge`.
     """
 
     def measure(built: Built) -> float | None:
         rows = detect(built[1], built[2])
         return rows[0].measures.get(key) if rows else None
 
-    built = place_edge(build, measure, edge, exact=exact)
+    built = place_edge(build, measure, edge, exact=exact, folded=folded)
     rows = detect(built[1], built[2])
     if exact:
         assert rows[0].measures[key] == edge
@@ -185,5 +192,7 @@ def rows_at_edge(
 
 # Angles (degrees) that ``math.degrees(math.acos(c))`` returns for no float ``c``, so no geometry
 # measures them exactly as a plain angle; ``test_unreachable_angles_have_no_float_cosine`` checks it.
-# A measure derived from another angle (90 minus it, or 180 minus it) may still reach them.
+# A measure derived from another angle (90 minus it, or 180 minus it) may still reach them: a folded
+# angle ``min(a, 180 - a)`` equals 20 when ``a`` is exactly 160, which a float angle can be. Pass
+# ``folded=True`` to :func:`place_edge` for such a measure so the guard checks the supplement too.
 UNREACHABLE_ANGLES = frozenset({20.0, 25.0, 30.0, 40.0, 60.0, 120.0})

@@ -391,14 +391,22 @@ _PI_KEYS = {
 # A centroid distance of 0 would put the rings on top of each other, so the two dcc floors use
 # an in-band stand-in (still Poor and short); the offsets and angles at 0 place exactly.
 _PI_FLOORS = {("parallel_dcc", 0.0): 3.0, ("t_dcc", 0.0): 4.0}
-# The folded angle between the normals is the measured angle itself here, and no float angle is
-# exactly 20, 30 or 60 degrees (nor 120, its supplement), so these edges take the nearest angle above.
-_PI_OFF_FLOAT = {("parallel_angle", 20.0), ("parallel_angle", 30.0), ("t_angle", 60.0)}
+# No float angle is exactly 60 degrees, nor 120, the supplement the folded angle could reach it
+# through, so this edge takes the nearest angle above.
+_PI_OFF_FLOAT = {("t_angle", 60.0)}
 
 
 def _pi_build(key, value):
     arg, good = _PI_KEYS[key]
     return pi_pair(**{**good, arg: value})
+
+
+def _pi_edge_build(key):
+    # No float angle is exactly 20 or 30 degrees, but 160 and 150 are, and the detector folds them
+    # to 180 minus themselves exactly; so the parallel angle edges tilt ring 2 by the supplement.
+    if key == "parallel_angle":
+        return lambda v: _pi_build(key, 180.0 - v)
+    return lambda v: _pi_build(key, v)
 
 
 def _pi_measure(arg):
@@ -431,7 +439,12 @@ def test_pi_pi_band_edges(key, grade, low):
     else:
         detect = load_script().detect_pi_pi
         _built, rows = rows_at_edge(
-            lambda v: _pi_build(key, v), detect, measure_key, low, exact=(key, low) not in _PI_OFF_FLOAT
+            _pi_edge_build(key),
+            detect,
+            measure_key,
+            low,
+            exact=(key, low) not in _PI_OFF_FLOAT,
+            folded=arg == "plane",
         )
     assert [r.grade for r in rows] == [grade]
     if stand_in is None:
@@ -449,10 +462,10 @@ def test_pi_pi_band_edges(key, grade, low):
     ],
 )
 def test_pi_pi_just_past_the_outermost_edges(key, edge):
-    # Upper edges are exclusive, so the edge value itself is already past. No float angle is
-    # exactly 30 degrees, so the angle case takes the nearest angle above it.
+    # Upper edges are exclusive, so the edge value itself is already past. The angle case reaches
+    # 30 exactly through its supplement, 150.
     arg, _good = _PI_KEYS[key]
-    built = place_edge(lambda v: _pi_build(key, v), _pi_measure(arg), edge, exact=(key, edge) not in _PI_OFF_FLOAT)
+    built = place_edge(_pi_edge_build(key), _pi_measure(arg), edge, exact=(key, edge) not in _PI_OFF_FLOAT)
     assert built[0].detect_pi_pi(built[1], built[2]) == []
 
 
@@ -616,7 +629,11 @@ def test_cation_pi_band_edges(key, grade, low):
 @pytest.mark.parametrize(("key", "edge"), [("d", 6.0), ("angle", 60.0)])
 def test_cation_pi_just_past_the_outermost_edges(key, edge):
     built = place_edge(
-        lambda v: cation_pair(**{**_CATION_GOOD, key: v}), _cation_measure(key), edge, exact=key != "angle"
+        lambda v: cation_pair(**{**_CATION_GOOD, key: v}),
+        _cation_measure(key),
+        edge,
+        exact=key != "angle",
+        folded=key == "angle",
     )
     assert built[0].detect_cation_pi(built[1], built[2]) == []
 
