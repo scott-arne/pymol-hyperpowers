@@ -2732,17 +2732,11 @@ _DESTINATIONS = {
 )
 def test_destination_mode(monkeypatch, case, expected):
     m = load_script()
-    real_stat, real_access = os.stat, os.access
+    real_access = os.access
     target = Path("/x")
+    info = None if case == "missing" else _DESTINATIONS[case][0]
 
     # os is shared with pytest, so only the target is faked and every other path is passed on.
-    def fake_stat(path, *args, **kwargs):
-        if path != target:
-            return real_stat(path, *args, **kwargs)
-        if case == "missing":
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
-        return _DESTINATIONS[case][0]
-
     def fake_access(path, mode, *args, **kwargs):
         if path != target:
             return real_access(path, mode, *args, **kwargs)
@@ -2750,10 +2744,143 @@ def test_destination_mode(monkeypatch, case, expected):
         return _DESTINATIONS[case][1]
 
     with monkeypatch.context() as patch:
-        patch.setattr(m.os, "stat", fake_stat)
         patch.setattr(m.os, "access", fake_access)
-        result = m._destination_mode(target)
+        result = m._destination_mode(target, info)
     assert result == expected
+
+
+def test_in_place_refuses_a_file_swapped_in_after_classification(tmp_path):
+    m = load_script()
+    target = tmp_path / "out.txt"
+    target.write_text("old", encoding="utf-8")
+    info = target.stat()
+    target.unlink()
+    target.write_text("other", encoding="utf-8")  # a new inode at the same path
+    with pytest.raises(OSError, match="destination changed before writing"):
+        m._write_in_place("table", target, info)
+    assert target.read_text(encoding="utf-8") == "other"
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="no O_NOFOLLOW on this platform")
+def test_in_place_refuses_a_symlink_swapped_in_after_classification(tmp_path):
+    m = load_script()
+    target, victim = tmp_path / "out.txt", tmp_path / "victim.txt"
+    target.write_text("old", encoding="utf-8")
+    victim.write_text("keep", encoding="utf-8")
+    info = target.stat()
+    target.unlink()
+    target.symlink_to(victim)
+    with pytest.raises(OSError, match="symbolic links") as caught:
+        m._write_in_place("table", target, info)
+    assert caught.value.errno == errno.ELOOP
+    assert victim.read_text(encoding="utf-8") == "keep"
+
+
+def test_in_place_without_o_nofollow_refuses_a_swapped_symlink(monkeypatch, tmp_path):
+    m = load_script()
+    target, victim = tmp_path / "out.txt", tmp_path / "victim.txt"
+    target.write_text("old", encoding="utf-8")
+    victim.write_text("keep", encoding="utf-8")
+    info = target.stat()
+    target.unlink()
+    target.symlink_to(victim)
+    monkeypatch.setattr(m.os, "O_NOFOLLOW", 0, raising=False)
+    with pytest.raises(OSError, match="destination changed before writing"):
+        m._write_in_place("table", target, info)
+    assert victim.read_text(encoding="utf-8") == "keep"
+
+
+def test_in_place_does_not_recreate_a_deleted_destination(tmp_path):
+    m = load_script()
+    target = tmp_path / "out.txt"
+    target.write_text("old", encoding="utf-8")
+    info = target.stat()
+    target.unlink()
+    with pytest.raises(FileNotFoundError):
+        m._write_in_place("table", target, info)
+    assert not target.exists()
+
+
+def test_write_table_reports_a_destination_deleted_after_classification(monkeypatch, tmp_path):
+    m = load_script()
+    target, other = tmp_path / "a", tmp_path / "b"
+    target.write_text("old", encoding="utf-8")
+    os.link(target, other)  # two links, so the destination is classified in_place
+    real_mode = m._destination_mode
+
+    def classify_then_delete(path, info):
+        result = real_mode(path, info)
+        target.unlink()
+        return result
+
+    monkeypatch.setattr(m, "_destination_mode", classify_then_delete)
+    message = m._write_table("table", target)
+    assert message == f"could not write {target}: No such file or directory"
+    assert not target.exists()
+    assert other.read_text(encoding="utf-8") == "old"
+
+
+def test_replace_fallback_refuses_a_file_swapped_in_after_classification(monkeypatch, tmp_path):
+    m = load_script()
+    target = tmp_path / "out.txt"
+    target.write_text("old", encoding="utf-8")
+    info = target.stat()
+    target.unlink()
+    target.write_text("other", encoding="utf-8")
+
+    def refuse(path, mode):
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(m, "_create_exclusive", refuse)
+    with pytest.raises(OSError, match="destination changed before writing"):
+        m._replace_file("table", target, info)
+    assert target.read_text(encoding="utf-8") == "other"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes on this platform")
+def test_in_place_never_truncates_a_fifo(monkeypatch, tmp_path):
+    m = load_script()
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+    truncated = []
+    monkeypatch.setattr(m.os, "ftruncate", lambda fd, length: truncated.append(fd))
+    try:
+        m._write_in_place("table", pipe, pipe.stat())
+        assert os.read(reader, 100) == b"table"
+    finally:
+        os.close(reader)
+    assert truncated == []
+
+
+def test_in_place_open_flags_include_o_binary(monkeypatch, tmp_path):
+    m = load_script()
+    target = tmp_path / "out.txt"
+    target.write_text("old", encoding="utf-8")
+    bit = 1 << 30
+    monkeypatch.setattr(m.os, "O_BINARY", bit, raising=False)
+    seen = []
+    real_open = os.open
+
+    def spy(path, flags, *args):
+        seen.append(flags)
+        return real_open(path, flags & ~bit, *args)
+
+    monkeypatch.setattr(m.os, "open", spy)
+    m._write_in_place("table", target, target.stat())
+    assert seen
+    assert seen[0] & bit
+    assert target.read_text(encoding="utf-8") == "table"
+
+
+def test_out_with_a_nul_character_is_reported(monkeypatch, temp_dir):
+    rows = _table_rows(load_script(), 1)
+    m = load_script()
+    stub = _session()
+    with pytest.raises(m.CmdException, match=r"^could not write "):
+        _spill_run(monkeypatch, rows, quiet=1, out="bad\0name.txt", stub=stub)
+    assert stub.objects["interactions"] == "object:group"
+    assert list(temp_dir.iterdir()) == []
 
 
 @pytest.mark.parametrize("out", ["/", "<tmp dir>"])

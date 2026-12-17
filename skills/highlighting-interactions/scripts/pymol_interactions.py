@@ -3627,7 +3627,7 @@ def _create_private(path: Path) -> TextIO:
     return _create_exclusive(path, 0o600)
 
 
-def _destination_mode(target: Path) -> tuple[str, str]:
+def _destination_mode(target: Path, info: os.stat_result | None) -> tuple[str, str]:
     """Return how the table reaches ``target``, an ``out`` path already resolved by ``os.path.realpath``.
 
     ``replace`` writes a staging file and renames it over the destination. ``in_place`` opens the
@@ -3635,12 +3635,12 @@ def _destination_mode(target: Path) -> tuple[str, str]:
     split the link, change the owner or turn a device or pipe into a regular file. ``refuse``
     writes nothing.
 
+    :param info: The ``os.stat`` of ``target``, read once by the caller so that the decision and
+        the write concern the same file, or ``None`` when ``target`` does not exist.
     :returns: The mode, ``replace``, ``in_place`` or ``refuse``, and the reason for a refusal, or
         ``""`` for the other modes.
     """
-    try:
-        info = target.stat()
-    except FileNotFoundError:
+    if info is None:
         return "replace", ""
     if stat.S_ISDIR(info.st_mode):
         return "refuse", "Is a directory"
@@ -3655,34 +3655,53 @@ def _destination_mode(target: Path) -> tuple[str, str]:
     return "replace", ""
 
 
-def _write_in_place(table: str, target: Path) -> None:
+def _write_in_place(table: str, target: Path, expected: os.stat_result) -> None:
     """Write ``table`` into the existing ``target`` itself, which keeps its links, owner and kind.
 
-    A failure partway through can leave the file truncated, the cost of not replacing it.
+    The file opened must be the one ``expected`` describes: the path is opened without following a
+    symlink where the platform allows and without creating it, and the open descriptor's device and
+    inode are compared with ``expected``, so an entry swapped in since the classification is never
+    written. Only a regular file is truncated; a pipe or device is written as it is. A failure
+    partway through can leave the file truncated, the cost of not replacing it.
 
-    :raises OSError: When opening or writing fails.
+    :param expected: The ``os.stat`` the destination was classified from.
+    :raises OSError: When opening or writing fails, or when the destination is no longer the file
+        ``expected`` describes (``destination changed before writing``).
     """
-    with target.open("w", encoding="utf-8") as handle:
+    # O_NOFOLLOW is absent on Windows, where the identity check below refuses a swapped-in link.
+    # O_BINARY is explained in _create_exclusive.
+    flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(target, flags)
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino):
+            raise OSError("destination changed before writing")  # noqa: TRY301 - inside the guard that closes fd
+        # O_TRUNC is left out of the flags so that a pipe or device is never truncated.
+        if stat.S_ISREG(opened.st_mode):
+            os.ftruncate(fd, 0)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
         handle.write(table)
 
 
-def _replace_file(table: str, target: Path) -> None:
+def _replace_file(table: str, target: Path, existing: os.stat_result | None) -> None:
     """Replace the file at ``target`` with ``table`` in one step, so that a failed write leaves it intact.
 
     The table goes to a new file beside the destination, is synced, and is then renamed over it.
     An existing destination's mode is kept; a new destination gets the umask's mode, as a file
     ``open`` creates would. When the directory refuses the new file and the destination exists,
-    the table is written in place instead.
+    the table is written in place instead, bound to ``existing``.
 
     :param target: The destination, already resolved by ``os.path.realpath``.
+    :param existing: The ``os.stat`` of ``target`` the caller classified it from, or ``None`` when
+        it did not exist.
     :raises OSError: When any step fails, after the new file is removed.
     :raises ValueError: When ``target`` has no name to build the new file's name from.
     """
     temp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
-    try:
-        existing: os.stat_result | None = target.stat()
-    except FileNotFoundError:
-        existing = None
     # A new destination is created with 0666, so that the kernel applies the umask: reading the
     # umask with os.umask would set it process-wide, and briefly give files other PyMOL threads
     # create a world-writable mode. An existing destination's mode is applied only once the table
@@ -3693,7 +3712,7 @@ def _replace_file(table: str, target: Path) -> None:
     except PermissionError:
         if existing is None:
             raise
-        _write_in_place(table, target)
+        _write_in_place(table, target, existing)
         return
     try:
         with handle:
@@ -3712,7 +3731,8 @@ def _write_table(table: str, path: Path, *, new: bool = False) -> str | None:
     """Write ``table`` to ``path``, which must not exist when ``new``.
 
     Otherwise a symlink at ``path`` is followed, so the link survives and its target receives the
-    table, which then reaches it as :func:`_destination_mode` says.
+    table, which then reaches it as :func:`_destination_mode` says. The resolved target is
+    stat-ed once, and that stat serves the classification and binds the write to the same file.
 
     :returns: The ``could not write`` line when writing failed, otherwise ``None``.
     :raises FileExistsError: When ``new`` and ``path`` exists.
@@ -3724,13 +3744,18 @@ def _write_table(table: str, path: Path, *, new: bool = False) -> str | None:
                 handle.write(table)
             return None
         target = Path(os.path.realpath(path))
-        mode, reason = _destination_mode(target)
+        try:
+            info: os.stat_result | None = target.stat()
+        except FileNotFoundError:
+            info = None
+        mode, reason = _destination_mode(target, info)
         if mode == "refuse":
             return f"could not write {path}: {reason}"
         if mode == "in_place":
-            _write_in_place(table, target)
+            assert info is not None  # noqa: S101 - in_place is only decided from an existing file
+            _write_in_place(table, target, info)
         else:
-            _replace_file(table, target)
+            _replace_file(table, target, info)
     except OSError as error:
         if new and isinstance(error, FileExistsError):
             # Only exclusive creation of ``path`` gets here; the caller picks the next name.

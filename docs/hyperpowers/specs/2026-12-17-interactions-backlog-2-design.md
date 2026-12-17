@@ -153,7 +153,7 @@ A new function `_destination_mode(target: Path) -> tuple[str, str]` returns `(mo
 | any other regular file | `replace` |
 
 - **`replace`** is the existing atomic write in `_replace_file`. When creating the staging file fails with `PermissionError` and the destination exists (a directory you cannot write), the write falls back to `in_place`.
-- **`in_place`** opens the destination with `open(target, "w")` and writes the table. A failure partway through can leave a truncated file. That is the cost of keeping links, owners and special files intact, and it applies only in the `in_place` cases.
+- **`in_place`** opens the destination with `open(target, "w")` and writes the table. A failure partway through can leave a truncated file. That is the cost of keeping links, owners and special files intact, and it applies only in the `in_place` cases. Correction (2026-12-17, backlog 3): the in-place write opens the resolved target without following a symlink and without creating it, checks that it is the file that was classified (same device and inode), truncates only a regular file, and refuses with `destination changed before writing` otherwise; the in-place fallback of the atomic replace is bound the same way; a symlink present when the command starts is still followed.
 - **`refuse`** writes nothing and returns `could not write <path>: <reason>`.
 - A `ValueError` from building the staging name (as `out="/"` raised) is caught and reported the same way.
 
