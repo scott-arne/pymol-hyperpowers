@@ -104,7 +104,7 @@ Deciding which group members are the command's own, for a re-run and for `intera
 
 - **The name has a list entry:** a member is owned when it is on the list and it passes the existing type check (`_is_own_output`).
 - **The name has no entry:** a member is owned when it has a reserved name and passes the type check. This is the rule before this spec. It covers groups drawn by an earlier build and groups whose list a merge load replaced.
-- Every member that is not owned is moved to the top level, as now.
+- Every member that is not owned is moved to the top level, as now. One exception: a member that is not owned, has a reserved name, and has the name of an object this run would draw. Moving it out would leave two objects competing for that name. So once the staging step has finished, the run deletes its staged objects and raises `CmdException("object '<obj>' in group '<name>' was not created by this command; choose another name")`. That is the message `validate_name` already gives for a reserved member of the wrong type. The old output stays as it was.
 - `interactions_clear` removes the name's entry after it deletes the group.
 - Each `interactions` and `interactions_clear` call first drops the list entries whose group no longer exists.
 
@@ -117,6 +117,7 @@ Tests (unit):
 
 - a user measurement named `<name>_halogen` (a reserved name) moved into a group whose run drew no halogen bonds is moved out by both a re-run and `interactions_clear`, and is not deleted;
 - with no list entry, the same `<name>_halogen` user measurement is deleted (the older rule);
+- a re-run that would draw `<name>_hbond` while a user measurement of that name, not on the list, sits in the group raises the message above, leaving the old output and the user object as they were;
 - a missing attribute, a non-dict value and a malformed entry each read as no entry, without raising;
 - a session object whose attribute assignment raises leaves the new output published and the error propagating;
 - the list after a run equals the drawn objects;
