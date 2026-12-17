@@ -3388,9 +3388,9 @@ def reconcile_overrides(cmd: Any, name: str, atoms: Sequence[Atom]) -> int:  # n
 
     Every needed atom that is already claimed gains ``name`` before any other PyMOL call, so a
     failure in a later call cannot leave such an atom held only by another name, which clearing
-    that name would then restore under the published output. Then the atoms ``name`` no longer
-    needs are restored, and last the needed atoms are set. An atom needed both before and after
-    keeps its value and its recorded prior.
+    that name would then restore under the published output (a failure inside this loop leaves
+    the atoms after it without ``name``). Then the atoms ``name`` no longer needs are restored,
+    and last the needed atoms are set; one needed before and after keeps its value and prior.
 
     :returns: The number of atoms this call restored or claimed for the first time.
     """
