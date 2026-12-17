@@ -2871,17 +2871,27 @@ def _delete_staged(cmd: Any, staged: Sequence[str]) -> None:  # noqa: ANN401
             cmd.delete(obj)
 
 
+def _restore_colours(cmd: Any, saved: Mapping[str, Sequence[float]]) -> None:  # noqa: ANN401
+    for colour, rgb in saved.items():
+        cmd.set_color(colour, list(rgb))
+
+
 def _stage(
     cmd: Any,  # noqa: ANN401
     name: str,
     rows: Sequence[Interaction],
     prefix: str,
     staged: list[str],
+    *,
+    saved_colours: dict[str, Sequence[float]],
 ) -> tuple[dict[int, str | None], dict[str, str]]:
     """Draw ``rows`` as objects named ``<prefix>new_<suffix>``, coloured and with Poor ones disabled.
 
     :param staged: Receives each staged name before the call that creates it, so a call that
         fails part way still has its object deleted.
+    :param saved_colours: Receives the RGB each ``hp_*`` colour had before this run first
+        redefined it, for colours that already existed. The previous output refers to these
+        colours by name, so a failed run restores them.
     :returns: The final object name of each row by position, or ``None`` for a row that is not
         drawn; and the staged name of each final group member, in group order.
     """
@@ -2924,8 +2934,11 @@ def _stage(
         cmd.hide("labels", staged_name(obj))
         colour_of.setdefault(obj, _color_key(row))
     for obj, key in colour_of.items():
-        cmd.set_color(f"hp_{key}", list(COLORS[key]))
-        cmd.set("dash_color", f"hp_{key}", staged_name(obj))
+        colour = f"hp_{key}"
+        if colour not in saved_colours and cmd.get_color_index(colour) != -1:
+            saved_colours[colour] = cmd.get_color_tuple(colour)
+        cmd.set_color(colour, list(COLORS[key]))
+        cmd.set("dash_color", colour, staged_name(obj))
     members = list(colour_of)
     if centroid_names:
         members.append(centroid_object)
@@ -2950,7 +2963,8 @@ def draw(
     The new objects are staged under a fresh prefix, then published by renaming: the previous
     output is renamed aside, the staged objects take their final names and are grouped, and only
     then is the previous output deleted. A failure before the previous output is deleted is undone,
-    so the previous output stays under its own names.
+    so the previous output stays under its own names and the ``hp_*`` colours it uses keep their
+    previous RGB.
 
     :param publish: Called once the new output is published and the previous output deleted. A
         failure there leaves the new output in place.
@@ -2961,10 +2975,12 @@ def draw(
     owned = validate_name(cmd, name)
     prefix = _fresh_prefix(cmd)
     staged: list[str] = []
+    saved_colours: dict[str, Sequence[float]] = {}
+    restore_colours = partial(_restore_colours, cmd, saved_colours)
     try:
-        drawn, staged_of = _stage(cmd, name, rows, prefix, staged)
+        drawn, staged_of = _stage(cmd, name, rows, prefix, staged, saved_colours=saved_colours)
     except Exception as error:
-        _roll_back(cmd, prefix, error, [partial(_delete_staged, cmd, staged)])
+        _roll_back(cmd, prefix, error, [partial(_delete_staged, cmd, staged), restore_colours])
         raise
     backups = {obj: f"{prefix}old_{obj.removeprefix(name + '_')}" for obj in owned}
     old_group = f"{prefix}old_group"
@@ -2996,7 +3012,12 @@ def draw(
             grouping = True
             cmd.group(name, " ".join(staged_of))
     except Exception as error:
-        _roll_back(cmd, prefix, error, [drop_new_group, *reversed(undo), partial(_delete_staged, cmd, staged)])
+        _roll_back(
+            cmd,
+            prefix,
+            error,
+            [drop_new_group, *reversed(undo), partial(_delete_staged, cmd, staged), restore_colours],
+        )
         raise
     for backup in backups.values():
         cmd.delete(backup)

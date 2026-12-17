@@ -14,7 +14,8 @@ class StubCmd:
     """Records every call, and answers the few queries the adapter makes from tables.
 
     The calls that create, rename, group or delete objects also update ``objects`` and ``groups``
-    as PyMOL would. ``fail`` maps a method to n: its n-th call raises before it acts.
+    as PyMOL would, and ``set_color`` updates ``colors``, which maps a defined colour name to its
+    RGB. ``fail`` maps a method to n: its n-th call raises before it acts.
     ``fail_after`` does the same after the call has acted, as a ``group`` that groups and then
     raises.
     """
@@ -28,11 +29,13 @@ class StubCmd:
         objects=None,
         *,
         groups=None,
+        colors=None,
         fail=None,
         fail_after=None,
     ):
         self.objects = objects or {}
         self.groups = groups or {}
+        self.colors = colors or {}
         self.counts = counts or {}
         self.model = model
         self.index_sets = index_sets or {}
@@ -84,6 +87,16 @@ class StubCmd:
                 self.groups[member] = args[0]
 
         self._record("group", args, kwargs, act)
+
+    def set_color(self, *args, **kwargs):
+        self._record("set_color", args, kwargs, lambda: self.colors.__setitem__(args[0], tuple(args[1])))
+
+    def get_color_index(self, name):
+        # PyMOL answers -1 for a name that is not a defined colour.
+        return list(self.colors).index(name) if name in self.colors else -1
+
+    def get_color_tuple(self, name):
+        return self.colors[name]
 
     def ungroup(self, *args, **kwargs):
         self._record("ungroup", args, kwargs, lambda: self.groups.pop(args[0], None))
@@ -862,6 +875,40 @@ def test_commit_failure_rolls_back(fail, fail_after):
     m.draw(stub, "interactions", _rerun_rows(), _structure())
     _assert_new_output_published(stub)
     assert not any(n.startswith("_hp_") for n in stub.objects)
+
+
+CUSTOM_HBOND = (0.1, 0.2, 0.3)
+
+
+# Stage colours hp_hbond twice (hbond, hbond_poor), then hp_pi_pi (set_color 3), then disables.
+@pytest.mark.parametrize(
+    ("fail", "fail_after"),
+    [
+        ({"set_color": 3}, {}),
+        ({"disable": 1}, {}),
+        ({"set_name": 4}, {}),
+        ({"group": 1}, {}),
+        ({}, {"group": 1}),
+    ],
+)
+def test_failed_run_restores_redefined_colours(fail, fail_after):
+    # The previous output's dashes refer to hp_hbond by name, so a user's custom RGB for it must
+    # survive a run that fails, whether in staging or in the commit.
+    m = load_script()
+    stub = _previous_run(colors={"hp_hbond": CUSTOM_HBOND}, fail=fail, fail_after=fail_after)
+    with pytest.raises(m.CmdException, match="injected"):
+        m.draw(stub, "interactions", _rerun_rows(), _structure())
+    assert ("set_color", ("hp_hbond", [255, 255, 0]), {}) in stub.calls
+    assert stub.colors["hp_hbond"] == CUSTOM_HBOND
+    _assert_old_output_intact(stub)
+
+
+def test_successful_run_redefines_colours():
+    m = load_script()
+    stub = _previous_run(colors={"hp_hbond": CUSTOM_HBOND})
+    m.draw(stub, "interactions", _rerun_rows(), _structure())
+    assert stub.colors["hp_hbond"] == (255, 255, 0)
+    assert stub.colors["hp_pi_pi"] == tuple(m.COLORS["pi_pi"])
 
 
 def test_failed_undo_lists_leftover_objects():
