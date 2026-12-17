@@ -2036,6 +2036,7 @@ def test_out_receives_a_long_table_and_is_printed_absolute(monkeypatch, capsys, 
     path = Path.cwd() / "long.txt"
     assert path.read_text(encoding="utf-8") == _table(m, rows, result, s)
     assert capsys.readouterr().out.splitlines()[0].endswith(f"full table written to {path}")
+    assert list(temp_dir.iterdir()) == []
 
 
 def test_out_expands_the_home_directory(monkeypatch, capsys, temp_dir, tmp_path):
