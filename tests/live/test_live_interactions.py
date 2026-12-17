@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-# pytest puts tests/ on sys.path (pythonpath in pyproject.toml); mypy run on this file alone does not.
+# pytest and mypy find support/ through tests/ on their paths (pythonpath and mypy_path in pyproject.toml).
 from support.pymol_script import RESULT_MARK, result_json, run_pymol
 
 pytestmark = pytest.mark.live
