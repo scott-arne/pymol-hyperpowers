@@ -3060,6 +3060,9 @@ def _override_atoms(s: Structure, anchor: Atom) -> list[Atom]:
 # and the overrides it set earlier must still be restorable.
 _STATE_MODULE = "pymol_interactions_state"
 _HELPER = "cartoon_side_chain_helper"
+# The attribute of PyMOL's session storage that carries the registry's generation (see
+# _session_registry); a .pse saves it with the rest of the storage.
+_GENERATION_ATTR = "hp_interactions_overrides"
 
 
 @dataclass
@@ -3077,15 +3080,40 @@ class OverrideEntry:
 def _override_registry() -> dict[str, Any]:
     """Return the registry of backbone helper overrides shared by every output name in this process.
 
-    It holds ``entries``, mapping each atom key to its :class:`OverrideEntry`, and ``ran``, the
-    output names whose overrides it records. It is lost when PyMOL restarts or loads a session.
+    It holds ``entries``, mapping each atom key to its :class:`OverrideEntry`; ``ran``, the
+    output names whose overrides it records; and ``origin`` and ``generation``, which tie it to
+    the loaded session. It is lost when PyMOL restarts. Use :func:`_session_registry` to read or
+    write it, which also discards it after a session load.
     """
     state = sys.modules.get(_STATE_MODULE)
     if state is None:
         state = types.ModuleType(_STATE_MODULE, "Backbone helper overrides of the interactions command.")
-        vars(state)["registry"] = {"entries": {}, "ran": set()}
+        # The origin is random so that a .pse saved by another PyMOL process, whose counter may
+        # have reached the same number, never matches this registry.
+        vars(state)["registry"] = {"entries": {}, "ran": set(), "origin": secrets.token_hex(8), "generation": 0}
         sys.modules[_STATE_MODULE] = state
     registry: dict[str, Any] = state.registry
+    return registry
+
+
+def _session_registry(cmd: Any) -> dict[str, Any]:  # noqa: ANN401
+    """Return the override registry of the loaded session, ready for the caller to write.
+
+    Loading a session (.pse), a merge load included, replaces PyMOL's session storage but not
+    the registry, and the loaded session's atom indices can name other atoms. So the registry's
+    generation is mirrored into the storage, and a registry whose generation the storage does not
+    carry is emptied without a PyMOL call. A .pse saved after the last write carries the current
+    generation and keeps the record. Every call moves to a new generation, because every caller
+    writes, so a .pse saved before a write no longer matches. ``reinitialize`` and ``delete all``
+    keep the storage, so they do not discard the record.
+    """
+    registry = _override_registry()
+    session = cmd._pymol.session  # noqa: SLF001
+    if getattr(session, _GENERATION_ATTR, None) != f"{registry['origin']}:{registry['generation']}":
+        registry["entries"].clear()
+        registry["ran"].clear()
+    registry["generation"] += 1
+    setattr(session, _GENERATION_ATTR, f"{registry['origin']}:{registry['generation']}")
     return registry
 
 
@@ -3102,7 +3130,7 @@ def apply_overrides(cmd: Any, name: str, atoms: Sequence[AtomKey]) -> int:  # no
 
     :returns: The number of atoms whose helper value this call changed.
     """
-    entries: dict[AtomKey, OverrideEntry] = _override_registry()["entries"]
+    entries: dict[AtomKey, OverrideEntry] = _session_registry(cmd)["entries"]
     changed = 0
     for key in dict.fromkeys(atoms):
         entry = entries.get(key)
@@ -3126,7 +3154,7 @@ def restore_overrides(cmd: Any, name: str, *, keep: Collection[AtomKey] = ()) ->
     :param keep: Atoms ``name`` still holds, which are neither released nor restored.
     :returns: The number of atoms whose helper value this call changed.
     """
-    entries: dict[AtomKey, OverrideEntry] = _override_registry()["entries"]
+    entries: dict[AtomKey, OverrideEntry] = _session_registry(cmd)["entries"]
     present = set(cmd.get_names("objects"))
     changed = 0
     for key, entry in list(entries.items()):
@@ -3157,7 +3185,7 @@ def reconcile_overrides(cmd: Any, name: str, atoms: Sequence[AtomKey]) -> int:  
 
     :returns: The number of atoms whose helper value this call changed.
     """
-    entries: dict[AtomKey, OverrideEntry] = _override_registry()["entries"]
+    entries: dict[AtomKey, OverrideEntry] = _session_registry(cmd)["entries"]
     needed = list(dict.fromkeys(atoms))
     for key in needed:
         if key in entries:
@@ -3193,7 +3221,7 @@ def apply_backbone_overrides(
                     needed.setdefault(a.key, a)
     # The name is recorded before any call, so that interactions_clear knows the registry speaks
     # for it even when a call below fails part way.
-    _override_registry()["ran"].add(name)
+    _session_registry(cmd)["ran"].add(name)
     reconcile_overrides(cmd, name, list(needed))
     return [a.label() for a in needed.values()]
 
@@ -3343,7 +3371,8 @@ def interactions_clear(name: str = "interactions", quiet: object = 0) -> None:
 
     Objects with reserved names outside the group, and objects a user put into the group, are
     never deleted; the latter are moved to the top level. The record of backbone changes lives in
-    this PyMOL process, so after a restart or a session load the helper values are left as they are.
+    this PyMOL process and is discarded when a session is loaded, so after a restart or a session
+    load the helper values are left as they are.
 
     :param name: The ``name`` the output was drawn with.
     :param quiet: 1 to suppress the summary line.
@@ -3358,7 +3387,7 @@ def interactions_clear(name: str = "interactions", quiet: object = 0) -> None:
     grouped = name in cmd.get_names("all")
     if grouped and cmd.get_type(name) != "object:group":
         raise CmdException(f"name {name!r} is an existing object that is not a group")
-    registry = _override_registry()
+    registry = _session_registry(cmd)
     recorded = name in registry["ran"]
     restored = restore_overrides(cmd, name)
     registry["ran"].discard(name)

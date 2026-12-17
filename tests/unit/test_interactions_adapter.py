@@ -47,6 +47,8 @@ class StubCmd:
         self.calls = []
         self.model_states = []
         self.get_model_selections = []
+        # PyMOL's per-session storage, ``cmd._pymol.session``: loading a .pse replaces it.
+        self._pymol = SimpleNamespace(session=SimpleNamespace())
 
     def _record(self, name, args, kwargs, effect=None):
         self.calls.append((name, args, kwargs))
@@ -1082,9 +1084,9 @@ def _session(**kwargs):
     return StubCmd({"has:m and index": 1}, objects=objects, **kwargs)
 
 
-def _seed(m, *entries, ran=()):
-    """Write ``(index, prior, names)`` entries for atoms of ``m`` into the registry, in order."""
-    registry = m._override_registry()
+def _seed(m, stub, *entries, ran=()):
+    """Write ``(index, prior, names)`` entries for atoms of ``m`` into the registry of ``stub``'s session, in order."""
+    registry = m._session_registry(stub)
     for index, prior, names in entries:
         registry["entries"][("m", index)] = m.OverrideEntry(prior, set(names))
     registry["ran"].update(ran)
@@ -1162,7 +1164,7 @@ def test_prior_value_comes_back(monkeypatch):
 def test_restore_drops_the_entry_of_a_missing_atom():
     m = load_script()
     stub = StubCmd(objects={"m": "object:molecule"})
-    _seed(m, (1, None, {"a"}), (2, None, {"a"}))
+    _seed(m, stub, (1, None, {"a"}), (2, None, {"a"}))
     stub.counts = {_sel(1): 0, _sel(2): 1}
     assert m.restore_overrides(stub, "a") == 1
     assert _helper_calls(stub) == [("unset", (HELPER, _sel(2)))]
@@ -1186,7 +1188,7 @@ def test_failed_apply_leaves_entry_unchanged(failing):
 def test_failed_restore_after_shared_entry(prior, method):
     m = load_script()
     stub = _session(fail={method: 1})
-    entries = _seed(m, (1, None, {"a", "b"}), (2, prior, {"a"}))["entries"]
+    entries = _seed(m, stub, (1, None, {"a", "b"}), (2, prior, {"a"}))["entries"]
     with pytest.raises(m.CmdException, match=f"injected {method}"):
         m.restore_overrides(stub, "a")
     assert entries[("m", 1)] == m.OverrideEntry(None, {"b"})
@@ -1202,7 +1204,7 @@ def test_failed_restore_after_committed_restore(prior_p, prior_q, failing):
     methods = ["unset" if prior is None else "set" for prior in (prior_p, prior_q)]
     n = 0 if failing == "P" else 1
     stub = _session(fail={methods[n]: methods[: n + 1].count(methods[n])})
-    entries = _seed(m, (1, prior_p, {"a"}), (2, prior_q, {"a"}))["entries"]
+    entries = _seed(m, stub, (1, prior_p, {"a"}), (2, prior_q, {"a"}))["entries"]
     with pytest.raises(m.CmdException, match="injected"):
         m.restore_overrides(stub, "a")
     selections = [args[-1] for _, args in _helper_calls(stub)]
@@ -1246,7 +1248,7 @@ def test_failed_override_set_after_publish_keeps_new_output(monkeypatch):
     # Set call 1 is the staged object's dash_color, so call 3 is the helper set on the second atom.
     stub = _session(objects=dict(PREVIOUS_RUN), groups=dict(PREVIOUS_GROUPS), fail={"set": 3})
     # ``ran`` starts empty so that the last assertion shows this run recorded the name.
-    registry = _seed(m, (4, None, {"interactions"}))
+    registry = _seed(m, stub, (4, None, {"interactions"}))
     with pytest.raises(m.CmdException, match="injected set"):
         _rerun_with_backbone_row(monkeypatch, stub)
     assert _helper_calls(stub) == [
@@ -1263,7 +1265,7 @@ def test_failed_override_restore_after_publish_keeps_new_output(monkeypatch):
     m = load_script()
     # The previous run recorded atoms 4 and 10 (C and CA of ALA 30), which the new rows do not need.
     stub = _session(objects=dict(PREVIOUS_RUN), groups=dict(PREVIOUS_GROUPS), fail={"unset": 2})
-    registry = _seed(m, (4, None, {"interactions"}), (10, None, {"interactions"}))
+    registry = _seed(m, stub, (4, None, {"interactions"}), (10, None, {"interactions"}))
     with pytest.raises(m.CmdException, match="injected unset"):
         _rerun_with_backbone_row(monkeypatch, stub)
     assert _helper_calls(stub) == [("unset", (HELPER, _sel(4))), ("unset", (HELPER, _sel(10)))]
@@ -1279,7 +1281,7 @@ def test_failed_override_set_keeps_a_later_shared_atom(monkeypatch, capsys, held
     # Set call 1 is the staged object's dash_color, so call 2 is the helper set on atom 3, the
     # first new atom; atom 9 (CA of ASP 29) comes later in the new rows and output b also holds it.
     stub = _session(objects=dict(PREVIOUS_RUN), groups=dict(PREVIOUS_GROUPS), fail={"set": 2})
-    registry = _seed(m, (9, None, held_by), ran=("b",))
+    registry = _seed(m, stub, (9, None, held_by), ran=("b",))
     with pytest.raises(m.CmdException, match="injected set"):
         _rerun_with_backbone_row(monkeypatch, stub)
     assert registry["entries"] == {("m", 9): m.OverrideEntry(None, {"interactions", "b"})}
@@ -1354,7 +1356,7 @@ def test_clear_messages(monkeypatch, capsys, grouped, recorded, expected):
     m = load_script()
     stub = _session(objects=dict(OUTPUT) if grouped else {}, groups=dict(OUTPUT_GROUPS) if grouped else {})
     if recorded:
-        _seed(m, *((i, None, {"interactions"}) for i in (1, 2, 3)), ran={"interactions"})
+        _seed(m, stub, *((i, None, {"interactions"}) for i in (1, 2, 3)), ran={"interactions"})
     _clear(monkeypatch, stub)
     assert capsys.readouterr().out == expected + "\n"
     assert m._override_registry()["entries"] == {}
@@ -1370,7 +1372,7 @@ def test_clear_quiet_prints_nothing(monkeypatch, capsys):
 def test_clear_refuses_a_non_group_name(monkeypatch):
     m = load_script()
     stub = _session(objects={"interactions": "object:molecule"})
-    entries = _seed(m, (1, None, {"interactions"}), ran={"interactions"})["entries"]
+    entries = _seed(m, stub, (1, None, {"interactions"}), ran={"interactions"})["entries"]
     with pytest.raises(m.CmdException, match="not a group"):
         _clear(monkeypatch, stub)
     assert stub.calls == []
@@ -1388,7 +1390,7 @@ def test_clear_refuses_an_unsafe_name(monkeypatch, name):
 
 def test_registry_survives_reloading_the_script(monkeypatch):
     m = load_script()
-    _seed(m, (1, 1, {"a"}), ran={"a"})
+    _seed(m, _session(), (1, 1, {"a"}), ran={"a"})
     monkeypatch.delitem(sys.modules, m.__name__)
     reloaded = load_script()
     assert reloaded is not m
@@ -1396,6 +1398,51 @@ def test_registry_survives_reloading_the_script(monkeypatch):
     assert set(registry["entries"]) == {("m", 1)}
     assert registry["entries"][("m", 1)].prior == 1
     assert registry["ran"] == {"a"}
+
+
+def _saved_session(stub):
+    """A copy of ``stub``'s session storage, as a .pse saved now would carry it."""
+    return SimpleNamespace(**vars(stub._pymol.session))
+
+
+@pytest.mark.parametrize("load", ["new session", "older pse"])
+def test_session_load_discards_the_record(monkeypatch, capsys, load):
+    m = load_script()
+    stub = _session(objects=dict(OUTPUT), groups=dict(OUTPUT_GROUPS))
+    _seed(m, stub, (1, None, {"interactions"}), ran={"interactions"})
+    older = _saved_session(stub)
+    _seed(m, stub, (2, 1, {"interactions"}))
+    # Loading a .pse replaces the session storage: with a fresh one, or with the one the file saved.
+    stub._pymol.session = SimpleNamespace() if load == "new session" else older
+    _clear(monkeypatch, stub)
+    assert _helper_calls(stub) == []
+    deleted = "deleted 2 objects and group interactions"
+    assert capsys.readouterr().out == f"interactions_clear: restored 0 backbone atoms; {deleted}{NO_RECORD}\n"
+    assert m._override_registry()["entries"] == {}
+
+
+def test_reloading_a_pse_saved_after_the_last_write_keeps_the_record(monkeypatch, capsys):
+    m = load_script()
+    stub = _session(objects=dict(OUTPUT), groups=dict(OUTPUT_GROUPS))
+    _seed(m, stub, *((i, None, {"interactions"}) for i in (1, 2, 3)), ran={"interactions"})
+    stub._pymol.session = _saved_session(stub)
+    _clear(monkeypatch, stub)
+    assert _helper_calls(stub) == [("unset", (HELPER, _sel(i))) for i in (1, 2, 3)]
+    assert capsys.readouterr().out == f"{RESTORED}; deleted 2 objects and group interactions\n"
+
+
+@pytest.mark.usefixtures("inherited_settings")
+def test_rerun_after_a_session_load_applies_with_fresh_priors():
+    m = load_script()
+    s = _backbone_structure()
+    stub = _session()
+    _seed(m, stub, (3, 1, {"t"}), (4, 1, {"t"}), ran={"t"})
+    stub._pymol.session = SimpleNamespace()
+    m.apply_backbone_overrides(stub, "t", [_ix(m, "hbond", "good", 3, 6)], s)
+    # The old record would have kept atom 3's prior 1 and restored atom 4 of the loaded session.
+    assert _helper_calls(stub) == [("set", (HELPER, 0, _sel(i))) for i in (3, 8, 9)]
+    assert m._override_registry()["entries"] == {("m", i): m.OverrideEntry(None, {"t"}) for i in (3, 8, 9)}
+    assert m._override_registry()["ran"] == {"t"}
 
 
 def _ring(first, center, side, resn, resi):

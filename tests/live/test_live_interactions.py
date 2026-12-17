@@ -198,6 +198,58 @@ def test_1hsg_backbone_overrides(hsg):
         assert helper[key] == [False], key
 
 
+def test_1hsg_session_load_discards_the_override_record(tmp_path):
+    # The .pse is saved between two runs, so the loaded session holds an output group and backbone
+    # atoms whose own value 0 differs from the recorded prior (none): a stale restore would unset them.
+    between = tmp_path / "between_runs.pse"
+    latest = tmp_path / "after_last_run.pse"
+    body = f"""
+cmd.load({str(DATA / "1hsg.cif")!r}, "hsg")
+prep("MK1")
+cmd.set("cartoon_side_chain_helper", 1)
+cmd.select("lig", "resn MK1")
+cmd.select("site", "byres (polymer.protein within 5 of resn MK1)")
+interactions_clear = cmd.keyword["interactions_clear"][0]
+atom_setting = interactions.__globals__["atom_setting"]
+
+
+def own_values():
+    keys = cmd.index("site and (name N+CA+C+O or (hydro and nbr. name N))")
+    return [atom_setting(cmd, "cartoon_side_chain_helper", obj, index) for obj, index in keys]
+
+
+def clear_output():
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        interactions_clear()
+    return buffer.getvalue()
+
+
+interactions("lig", "site", quiet=1)
+cmd.save({str(between)!r})
+interactions("lig", "site", quiet=1)
+cmd.load({str(between)!r})
+before = own_values()
+stale = clear_output()
+after = own_values()
+interactions("lig", "site", quiet=1)
+cmd.save({str(latest)!r})
+cmd.load({str(latest)!r})
+kept = clear_output()
+emit({{"before": before, "after": after, "stale": stale, "kept": kept}})
+"""
+    out = probe(tmp_path, body)
+    assert 0 in out["before"]
+    assert out["after"] == out["before"]
+    no_record = "; no record of backbone changes for interactions, so they were left as they are\n"
+    assert out["stale"].startswith("interactions_clear: restored 0 backbone atoms; deleted ")
+    assert out["stale"].endswith(no_record)
+    # A .pse saved after the last run carries the record's generation, so the record still applies.
+    assert out["kept"].startswith("interactions_clear: restored ")
+    assert not out["kept"].startswith("interactions_clear: restored 0 ")
+    assert "no record" not in out["kept"]
+
+
 def test_1hsg_poor_objects_disabled(hsg):
     poor = [n for n in hsg["objects"] if n.endswith("_poor")]
     assert poor
