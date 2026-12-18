@@ -1,5 +1,7 @@
 """Tests for style_complex and style_grid."""
 
+import inspect
+
 import pytest
 
 from support.styling import AtomProperties, StubCmd, install_stub, load_script
@@ -194,13 +196,62 @@ def test_auto_transparency_reason_names_the_coverage_limit(monkeypatch, capsys, 
     m, stub = complex_stub(monkeypatch)
     # A large site must not change the choice or the reason.
     _grow_site(stub)
-    # The stub cannot frame, so the covered share style_frame would report is supplied directly.
-    monkeypatch.setattr(m, "style_frame", lambda *args, **kwargs: covered)
-    m.style_complex(LIG)
+    # The stub cannot frame, so the share ligand_coverage would measure is supplied directly, and
+    # style_frame's own covered fraction, which must not decide, is set to the opposite side.
+    monkeypatch.setattr(m, "style_frame", lambda *args, **kwargs: 1.0 - covered)
+    monkeypatch.setattr(m, "ligand_coverage", lambda cmd, ligand: covered)
+    result = m.style_complex(LIG)
     out = capsys.readouterr().out
     line = f"style_complex: cartoon transparency {chosen}, {covered * 100:.0f}% of the ligand covered ({reason})\n"
     assert line in out
     assert "14 site residues" in out
+    assert result["covered"] == covered
+
+
+# The protein backbone of the ligand's object, pocket included, as ligand_coverage selects it.
+BACKBONE = f"(byobj ({LIG})) and polymer.protein and name N+CA+C+O"
+VIEW = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -50, 0, 0, 0, 40, 60, 0]
+
+
+def coverage_stub(monkeypatch, backbone_coord):
+    """``complex_stub`` with a camera, and a pocket backbone atom (index 10) at ``backbone_coord``.
+
+    The view looks down -z from 50 A with clip planes at 40 and 60 A, so z = 3 lies inside the slab.
+    """
+    m, stub = complex_stub(monkeypatch)
+    stub.atoms.append(_atom("m", 10, "C", "CA", "ALA", backbone_coord) | {"p": AtomProperties()})
+    stub.selections[SITE].append(("m", 10))
+    stub.selections[BACKBONE] = [("m", 1), ("m", 2), ("m", 10)]
+    stub.settings["field_of_view"] = 20.0
+    stub.view = list(VIEW)
+    stub.get_view = lambda *args, **kwargs: tuple(stub.view)
+    stub.get_state = lambda *args, **kwargs: 1
+    stub.get_coords = lambda selection, *args, **kwargs: [a["coord"] for a in stub._selected_atoms(selection)] or None
+    # The framing context leaves the pocket out, so style_frame alone would find nothing covered.
+    monkeypatch.setattr(m, "style_frame", lambda *args, **kwargs: 0.0)
+    return m, stub
+
+
+def test_transparency_counts_pocket_backbone(monkeypatch):
+    # In front of all three ligand atoms (3, 0, 0), (4, 0, 0) and (4, 1, 0), within 1.5 A on screen.
+    m, _stub = coverage_stub(monkeypatch, (3.5, 0.3, 3.0))
+    result = m.style_complex(LIG, quiet="1")
+    assert result["covered"] == 1.0
+    assert result["transparency"] == 0.35
+
+
+def test_transparency_ignores_backbone_the_view_removes(monkeypatch):
+    # Over the ligand on screen, but 35 A from the camera, in front of the front clip plane.
+    m, _stub = coverage_stub(monkeypatch, (3.5, 0.3, 15.0))
+    result = m.style_complex(LIG, quiet="1")
+    assert result["covered"] == 0.0
+    assert result["transparency"] == 0.0
+
+
+def test_ligand_coverage_projects_at_the_frame_size():
+    m = load_script()
+    params = inspect.signature(m.style_frame).parameters
+    assert (str(m.FRAME_WIDTH), str(m.FRAME_HEIGHT)) == (params["width"].default, params["height"].default)
 
 
 def test_ligand_spanning_objects_is_refused(monkeypatch):

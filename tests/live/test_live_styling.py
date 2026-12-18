@@ -443,6 +443,7 @@ emit({
     "loop_radius": seen[0]["cartoon_loop_radius"],
     "size": list(size),
     "transparency": result["transparency"],
+    "fog_start": float(cmd.get("fog_start")),
     "edge_pixels": int(edge.sum()),
     "dark_edge_fraction": float((edge & dark).sum() / edge.sum()),
 })
@@ -487,6 +488,9 @@ for obj in cmd.get_names("objects", enabled_only=1):
         if depth > 0 and abs(ex) <= depth * half * width / height and abs(ey) <= depth * half:
             in_frame += 1
             cut += depth < view[15]
+# Fog starts 1 A behind the farthest ligand atom, as a fraction of the clip slab.
+far = max(-(to_camera(view, p)[2] + view[11]) for p in cmd.get_coords("lig").tolist())
+fog_expected = min(max((far + 1.0 - view[15]) / (view[16] - view[15]), 0.0), 1.0)
 img = np.asarray(Image.open(out).convert("RGB"), dtype=float) / 255.0
 dark = img.mean(axis=2) < 0.1
 rows, cols = dark.shape
@@ -500,6 +504,8 @@ emit({
     "in_frame": in_frame,
     "cut": cut,
     "patch_fraction": float(patch.mean()),
+    "fog_start": float(cmd.get("fog_start")),
+    "fog_expected": fog_expected,
     "covered": result["covered"],
     "transparency": result["transparency"],
 })
@@ -512,6 +518,9 @@ def test_site_front_clip_cuts_nothing_in_frame(tmp_path: Path) -> None:
     assert r["in_frame"] > 100, r
     assert r["cut"] == 0, r
     assert r["patch_fraction"] < 0.001, r
+    assert r["fog_start"] == pytest.approx(r["fog_expected"], abs=1e-4), r
+    # The preset's 0.45 would fog the ligand; the site's fog starts behind it.
+    assert r["fog_start"] > 0.45, r
 
 
 # style_complex frames at style_frame's 900 x 640 default; styling-complexes re-frames for the final size.
@@ -525,6 +534,7 @@ cmd.viewport(900, 600)
 style_scene(quiet="1")
 result = style_complex("lig", quiet="1")
 transparency = float(cmd.get("cartoon_transparency", "hsg"))
+rotation = list(cmd.get_view())[:9]
 reported = style_frame("lig", "site", width="1200", height="1200", quiet="1")
 context = (
     "polymer and name N+CA+C+O and "
@@ -555,6 +565,8 @@ emit({
     "complex_transparency": result["transparency"],
     "transparency": transparency,
     "transparency_after": float(cmd.get("cartoon_transparency", "hsg")),
+    "rotation": rotation,
+    "rotation_after": list(cmd.get_view())[:9],
     "reported": reported,
     "recomputed": G["covered_fraction"](f, c),
     "pixels": pixels,
@@ -570,8 +582,11 @@ def test_reframe_for_a_square_render_after_complex(tmp_path: Path) -> None:
     assert r["size"] == [1200, 1200]
     assert r["returned"] == r["size"]
     assert r["reported"] == pytest.approx(r["recomputed"], abs=1e-6)
+    # The flap backbone lies over MK1, so the cartoon turns transparent.
+    assert r["complex_covered"] > 0.30, r
+    assert r["complex_transparency"] == 0.35, r
     # The re-frame turns to the same view and leaves the transparency style_complex chose.
-    assert r["reported"] == pytest.approx(r["complex_covered"], abs=1e-6)
+    assert r["rotation_after"] == pytest.approx(r["rotation"], abs=1e-4)
     assert r["transparency"] == pytest.approx(r["complex_transparency"])
     assert r["transparency_after"] == pytest.approx(r["transparency"])
     outside = [p for p in r["pixels"] if not (0.0 <= p[0] <= 1200.0 and 0.0 <= p[1] <= 1200.0)]

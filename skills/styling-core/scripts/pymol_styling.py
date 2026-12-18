@@ -1335,6 +1335,12 @@ FRAME_Y_STEPS = (-30, -15, 0, 15, 30)
 # through a cartoon shows its unlit inside as black patches.
 SITE_FRONT_CLIP = 1.0
 SITE_REAR_CLIP = 12.0
+# The front clip can deepen the slab enough to put the focus in the depth-cue fog, so in site mode
+# the fog starts this far behind the farthest focus atom instead.
+SITE_FOG_GAP = 1.0
+# style_frame's default image size, at which style_complex frames and so measures the ligand's coverage.
+FRAME_WIDTH = 900
+FRAME_HEIGHT = 640
 FIT_CLIP_MARGIN = 5.0
 FIT_MIN_HALF_EXTENT = 2.0
 
@@ -1583,6 +1589,9 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     :param quiet: ``1`` to skip the summary line.
     :returns: The fraction of the focus covered in the chosen view, by the context atoms it draws.
     :raises CmdException: When an argument is invalid or the focus holds no atoms.
+
+    In ``site`` mode it also sets ``fog_start`` so that the depth-cue fog begins 1 A behind the
+    farthest focus atom, recorded so that ``style_reset`` restores it.
     """
     cmd = _cmd()
     ensure_session(cmd)
@@ -1621,9 +1630,15 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     else:
         # Fit every object holding a focus atom, not just the first, so none is cropped.
         style_fit(f"byobj ({focus})", width, height)
+    view = list(cmd.get_view())
+    if kind == "site":
+        # fog_start is the fraction of the front-to-back clip distance at which the fog begins.
+        far = max(-(to_camera(view, p)[2] + view[11]) for p in focus_points)
+        start = (far + SITE_FOG_GAP - view[15]) / (view[16] - view[15])
+        with Transaction(cmd) as tx:
+            tx.set_global("fog_start", min(max(start, 0.0), 1.0))
     # Counted again in the placed view, so that a context atom the clip planes or the image border
     # remove does not count as covering the focus.
-    view = list(cmd.get_view())
     fov = float(cmd.get("field_of_view"))
     kept = [c for c in (to_camera(view, p) for p in context_points) if kept_by_view(view, c, fov, w / h)]
     covered = covered_fraction([to_camera(view, p) for p in focus_points], kept)
@@ -2149,10 +2164,34 @@ AUTO_COVERED_LIMIT = 0.30
 def auto_transparency(covered: float) -> float:
     """Choose the cartoon transparency from how much of the ligand the view leaves covered.
 
-    :param covered: The covered fraction of the ligand, from ``style_frame``.
+    :param covered: The covered fraction of the ligand, from :func:`ligand_coverage`.
     :returns: 0.35 when more than 30% is covered, else 0.0.
     """
     return 0.35 if covered > AUTO_COVERED_LIMIT else 0.0
+
+
+def ligand_coverage(cmd: Any, ligand: str) -> float:  # noqa: ANN401
+    """Return the share of ligand atoms that the protein backbone covers in the current view.
+
+    A ligand atom is covered when a backbone atom (``N``, ``CA``, ``C`` or ``O`` of the protein in the
+    ligand's object, pocket residues included, as the cartoon draws them) lies within 1.5 A of it on
+    screen and nearer the camera. Only backbone atoms the view keeps count: inside the image and
+    between the clip planes. Unlike ``style_frame``'s context this includes the pocket, as a
+    transparent cartoon only helps where cartoon covers the ligand.
+
+    The image is taken at ``style_frame``'s default size, 900 x 640, the size at which
+    ``style_complex`` frames, not at the viewport's aspect.
+
+    :param cmd: The PyMOL command module.
+    :param ligand: The ligand selection.
+    :returns: A fraction from 0 to 1; 0 when the ligand holds no atoms.
+    """
+    view = list(cmd.get_view())
+    fov = float(cmd.get("field_of_view"))
+    aspect = FRAME_WIDTH / FRAME_HEIGHT
+    backbone = f"(byobj ({ligand})) and polymer.protein and name N+CA+C+O"
+    kept = [c for c in (to_camera(view, p) for p in _coords(cmd, backbone)) if kept_by_view(view, c, fov, aspect)]
+    return covered_fraction([to_camera(view, p) for p in _coords(cmd, f"({ligand})")], kept)
 
 
 def water_selection(lig: str, site: str) -> str:
@@ -2209,7 +2248,8 @@ def style_complex(  # noqa: PLR0917  # PyMOL passes command arguments positional
     :param site: The pocket selection; empty for the protein residues within 4 A of the ligand.
     :param chains: ``1`` to colour each chain from ``palette`` instead of grey.
     :param palette: ``Light``, ``Muted``, ``Tint`` or ``Bright``, used with ``chains=1``.
-    :param transparency: ``auto``, or a cartoon transparency from 0 to 1.
+    :param transparency: ``auto`` to decide from :func:`ligand_coverage` after framing (0 without
+        framing), or a cartoon transparency from 0 to 1.
     :param frame: ``1`` to frame the ligand with ``style_frame``.
     :param quiet: ``1`` to skip the summary lines.
     :returns: ``accent``, ``transparency``, ``covered``, ``waters`` and ``site_residues``.
@@ -2231,19 +2271,23 @@ def style_complex(  # noqa: PLR0917  # PyMOL passes command arguments positional
         raise CmdException(f"site selects no atoms: {pocket}")
     residues: set[tuple[object, ...]] = set()
     cmd.iterate(f"({pocket})", "residues.add((model, segi, chain, resi, resn))", space={"residues": residues})
-    covered = style_frame(ligand, "site", quiet="1") if do_frame else 0.0
-    if fixed is not None:
-        chosen, reason = fixed, "set by the transparency argument"
-    else:
-        chosen = auto_transparency(covered)
-        side = "above" if covered > AUTO_COVERED_LIMIT else "within"
-        limit = f"{AUTO_COVERED_LIMIT * 100:.0f}%"
-        reason = f"{covered * 100:.0f}% of the ligand covered ({side} the {limit} coverage limit)"
     waters = water_selection(ligand, pocket)
     protein = f"({obj}) and polymer.protein"
     # Every object that holds a ligand or site atom, as the bridging query is not limited to one.
     all_waters = f"resn HOH and (byobj (({ligand}) or ({pocket})))"
     with Transaction(cmd) as tx:
+        covered = 0.0
+        if do_frame:
+            # Inside the transaction, so that a failure later rolls back the fog start it sets.
+            style_frame(ligand, "site", quiet="1")
+            covered = ligand_coverage(cmd, ligand)
+        if fixed is not None:
+            chosen, reason = fixed, "set by the transparency argument"
+        else:
+            chosen = auto_transparency(covered)
+            side = "above" if covered > AUTO_COVERED_LIMIT else "within"
+            limit = f"{AUTO_COVERED_LIMIT * 100:.0f}%"
+            reason = f"{covered * 100:.0f}% of the ligand covered ({side} the {limit} coverage limit)"
         if by_chain:
             cartoon = list(style_chains(obj, palette, quiet="1").values())
         else:
