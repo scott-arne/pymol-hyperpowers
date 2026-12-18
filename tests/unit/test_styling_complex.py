@@ -248,6 +248,62 @@ def test_transparency_ignores_backbone_the_view_removes(monkeypatch):
     assert result["transparency"] == 0.0
 
 
+# Camera 50 A from the origin with a 20 degree field of view and clip planes at 1 and 100 A, so every
+# atom below lies inside the slab and inside the 900 x 640 image.
+WIDE_SLAB_VIEW = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -50, 0, 0, 0, 1, 100, 0]
+OFF_AXIS_LIGAND = (4.0, 0.0, 0.0)
+# 20 A nearer the camera than the ligand, with the ligand's camera-space x and y.
+SAME_XY_BACKBONE = (4.0, 0.0, 20.0)
+# 30 A from the camera against the ligand's 50 A, so x = 4 * 30 / 50 projects onto the ligand.
+PROJECTED_BACKBONE = (2.4, 0.0, 20.0)
+
+
+def projection_coverage(backbone_coord, orthoscopic):
+    """Measure ``ligand_coverage`` for the off-axis ligand atom and one backbone atom."""
+    stub = StubCmd(
+        atoms=[
+            _atom("m", 1, "C", "C1", "MK1", OFF_AXIS_LIGAND),
+            _atom("m", 2, "C", "CA", "ALA", backbone_coord),
+        ],
+        objects={"m": "object:molecule"},
+        selections={LIG: [("m", 1)], BACKBONE: [("m", 2)]},
+        settings={"field_of_view": 20.0, "orthoscopic": orthoscopic},
+        view=list(WIDE_SLAB_VIEW),
+    )
+    stub.get_view = lambda *args, **kwargs: tuple(stub.view)
+    stub.get_state = lambda *args, **kwargs: 1
+    stub.get_coords = lambda selection, *args, **kwargs: [a["coord"] for a in stub._selected_atoms(selection)] or None
+    return load_script().ligand_coverage(stub, LIG)
+
+
+def test_coverage_uses_projected_positions_off_axis():
+    # Under perspective the nearer atom with equal x and y lands 2.7 A from the ligand on the focal
+    # plane, and the atom at x = 2.4, 1.6 A away in raw x, lands on it.
+    assert projection_coverage(SAME_XY_BACKBONE, "off") == 0.0
+    assert projection_coverage(PROJECTED_BACKBONE, "off") == 1.0
+
+
+def test_coverage_orthoscopic_compares_raw_positions():
+    assert projection_coverage(SAME_XY_BACKBONE, "on") == 1.0
+    assert projection_coverage(PROJECTED_BACKBONE, "on") == 0.0
+
+
+@pytest.mark.parametrize(
+    ("point", "perspective", "orthoscopic"),
+    [
+        # 30 A from the camera: perspective shows 5.3 A above the axis, orthoscopic 8.8 A at every depth.
+        ((0.0, 7.0, 20.0), False, True),
+        # 70 A from the camera: perspective shows 12.3 A above the axis.
+        ((0.0, 10.0, -20.0), True, False),
+    ],
+)
+def test_in_image_orthoscopic(point, perspective, orthoscopic):
+    m = load_script()
+    aspect = m.FRAME_WIDTH / m.FRAME_HEIGHT
+    assert m.in_image(WIDE_SLAB_VIEW, point, 20.0, aspect) is perspective
+    assert m.in_image(WIDE_SLAB_VIEW, point, 20.0, aspect, ortho=True) is orthoscopic
+
+
 def test_ligand_coverage_projects_at_the_frame_size():
     m = load_script()
     params = inspect.signature(m.style_frame).parameters

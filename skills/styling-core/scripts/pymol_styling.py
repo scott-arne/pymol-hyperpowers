@@ -1386,34 +1386,57 @@ def rotate_xy(points: Sequence[Vec], x_deg: float, y_deg: float) -> list[Vec]:
     return rotated
 
 
-def in_image(view: Sequence[float], c: Vec, fov_deg: float, aspect: float) -> bool:
+def in_image(view: Sequence[float], c: Vec, fov_deg: float, aspect: float, *, ortho: bool = False) -> bool:
     """Tell whether a camera-space point lies in front of the camera and projects inside the image.
 
     :param view: The 18-number view the point was computed with.
     :param c: A camera-space point, from :func:`to_camera`.
     :param fov_deg: Vertical field of view in degrees.
     :param aspect: Image width divided by height.
-    :returns: ``True`` when the perspective projection of the point falls within the image.
+    :param ortho: ``True`` for PyMOL's ``orthoscopic`` camera, whose image is as tall at every depth
+        as the perspective image at the origin of rotation.
+    :returns: ``True`` when the projection of the point falls within the image.
     """
     # The camera sits view[9:12] from the origin of rotation and looks down -z.
     depth = -(c[2] + view[11])
     if depth <= 0:
         return False
-    half_height = depth * math.tan(math.radians(fov_deg) / 2.0)
+    half_height = (abs(view[11]) if ortho else depth) * math.tan(math.radians(fov_deg) / 2.0)
     return abs(c[0] + view[9]) <= half_height * aspect and abs(c[1] + view[10]) <= half_height
 
 
-def kept_by_view(view: Sequence[float], c: Vec, fov_deg: float, aspect: float) -> bool:
+def kept_by_view(view: Sequence[float], c: Vec, fov_deg: float, aspect: float, *, ortho: bool = False) -> bool:
     """Tell whether a camera-space point is drawn: inside the image and between the clip planes.
 
     :param view: The 18-number view the point was computed with.
     :param c: A camera-space point, from :func:`to_camera`.
     :param fov_deg: Vertical field of view in degrees.
     :param aspect: Image width divided by height.
+    :param ortho: ``True`` for PyMOL's ``orthoscopic`` camera.
     :returns: ``True`` when neither the image border nor a clip plane removes the point.
     """
     depth = -(c[2] + view[11])
-    return in_image(view, c, fov_deg, aspect) and view[15] <= depth <= view[16]
+    return in_image(view, c, fov_deg, aspect, ortho=ortho) and view[15] <= depth <= view[16]
+
+
+def to_focal_plane(view: Sequence[float], c: Vec, *, ortho: bool = False) -> Vec:
+    """Move a camera-space point along its line of sight onto the plane through the origin of rotation.
+
+    Points that share a screen position then share x and y, so on-screen distances read in angstroms
+    at the origin's depth. The depth z is kept, for nearer-the-camera tests.
+
+    :param view: The 18-number view the point was computed with.
+    :param c: A camera-space point, from :func:`to_camera`.
+    :param ortho: ``True`` for PyMOL's ``orthoscopic`` camera, whose lines of sight are parallel.
+    :returns: The projected point.
+    """
+    depth = -(c[2] + view[11])
+    # A point at or behind the camera has no projection, and lies behind every point drawn, so
+    # leaving it in place cannot make it covered.
+    if ortho or depth <= 0:
+        return c
+    scale = abs(view[11]) / depth
+    return ((c[0] + view[9]) * scale - view[9], (c[1] + view[10]) * scale - view[10], c[2])
 
 
 def covered_fraction(focus: Sequence[Vec], context: Sequence[Vec], radius: float = 1.5) -> float:
@@ -2138,9 +2161,11 @@ def ligand_coverage(cmd: Any, ligand: str) -> float:  # noqa: ANN401
 
     A ligand atom is covered when a backbone atom (``N``, ``CA``, ``C`` or ``O`` of the protein in the
     ligand's object, pocket residues included, as the cartoon draws them) lies within 1.5 A of it on
-    screen and nearer the camera. Only backbone atoms the view keeps count: inside the image and
-    between the clip planes. Unlike ``style_frame``'s context this includes the pocket, as a
-    transparent cartoon only helps where cartoon covers the ligand.
+    screen and nearer the camera. Screen distances are measured at the depth of the origin of
+    rotation, under the perspective or ``orthoscopic`` camera the session uses. Only backbone atoms
+    the view keeps count: inside the image and between the clip planes. Unlike ``style_frame``'s
+    context this includes the pocket, as a transparent cartoon only helps where cartoon covers the
+    ligand.
 
     The image is taken at ``style_frame``'s default size, 900 x 640, the size at which
     ``style_complex`` frames, not at the viewport's aspect.
@@ -2151,10 +2176,14 @@ def ligand_coverage(cmd: Any, ligand: str) -> float:  # noqa: ANN401
     """
     view = list(cmd.get_view())
     fov = float(cmd.get("field_of_view"))
+    # PyMOL answers "on" or "off" for a boolean setting.
+    ortho = str(cmd.get("orthoscopic")).lower() in {"on", "1"}
     aspect = FRAME_WIDTH / FRAME_HEIGHT
     backbone = f"(byobj ({ligand})) and polymer.protein and name N+CA+C+O"
-    kept = [c for c in (to_camera(view, p) for p in _coords(cmd, backbone)) if kept_by_view(view, c, fov, aspect)]
-    return covered_fraction([to_camera(view, p) for p in _coords(cmd, f"({ligand})")], kept)
+    cams = (to_camera(view, p) for p in _coords(cmd, backbone))
+    kept = [to_focal_plane(view, c, ortho=ortho) for c in cams if kept_by_view(view, c, fov, aspect, ortho=ortho)]
+    focus = [to_focal_plane(view, to_camera(view, p), ortho=ortho) for p in _coords(cmd, f"({ligand})")]
+    return covered_fraction(focus, kept)
 
 
 def water_selection(lig: str, site: str) -> str:
