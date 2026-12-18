@@ -171,7 +171,7 @@ The framing search, verified on 1HSG, 1M17 and the 1UBQ crystal interface:
 4. Apply the best rotation.
 5. `mode=site`: fit the focus plus `buffer` (default 4 Å) and set the front clip plane 3 Å in front of the focus and the back plane 12 Å behind it. The front plane removes foreground the framing search does not score. Where it cuts cartoon, the cut faces show `ray_interior_color` (`hp_st_gray70`, set by every preset) instead of PyMOL's black. (2026-12-18, stage 1 gallery: a front plane in front of every atom in the frame removed 1HSG's black patches but kept foreground that hid 1M17's ligand and pushed the ligand into the fog; the user chose the 3 Å plane with grey cut faces.) `mode=overview`: keep the direction and fit the whole object containing the focus by its projected extent (`style_fit`).
 
-`context` defaults to the backbone atoms (N, CA, C, O) of polymers within 12 Å of the focus that are not in the focus's pocket, the residues with any atom within 4 Å of the focus (`byres (polymer within 4 of <focus>)`). The command prints the covered fraction of the chosen view, which `style_complex` uses for `transparency=auto`.
+`context` defaults to the backbone atoms (N, CA, C, O) of polymers within 12 Å of the focus that are not in the focus's pocket, the residues with any atom within 4 Å of the focus (`byres (polymer within 4 of <focus>)`). The command prints the covered fraction of the chosen view, measured against this context before the front plane removes anything. `style_complex` does not use it for `transparency=auto`; it measures the backbone the view keeps (see `style_complex`).
 
 ### `style_fit <sel>, width, height, margin=0.06`
 
