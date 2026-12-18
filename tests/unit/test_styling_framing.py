@@ -182,6 +182,19 @@ def test_fit_centres_and_sets_clips(monkeypatch):
     assert view[16] == pytest.approx(expected - 0 + 5)
 
 
+@pytest.mark.parametrize(
+    "points", [[(0.0, 0.0, 0.0)], [(0.0, 0.0, 0.0), (0.0, 0.0, -8.0)]], ids=["one-atom", "on-axis"]
+)
+def test_fit_keeps_zero_area_selections_between_the_clips(monkeypatch, points):
+    m, stub = framing_stub(monkeypatch)
+    stub.coords["pt"] = points
+    m.style_fit("pt")
+    view = stub.view
+    for p in points:
+        away = -view[11] - m.to_camera(view, p)[2]
+        assert view[15] < away < view[16]
+
+
 def test_fit_accepts_a_margin_below_one(monkeypatch):
     m, stub = framing_stub(monkeypatch)
     m.style_fit("lig", margin="0.95")

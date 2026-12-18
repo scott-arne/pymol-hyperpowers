@@ -940,6 +940,7 @@ FRAME_Y_STEPS = (-30, -15, 0, 15, 30)
 SITE_FRONT_CLIP = 3.0
 SITE_REAR_CLIP = 12.0
 FIT_CLIP_MARGIN = 5.0
+FIT_MIN_HALF_EXTENT = 2.0
 
 
 def to_camera(view: Sequence[float], point: Vec) -> Vec:
@@ -1086,9 +1087,10 @@ def _place_camera(
     cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
     z_near, z_far = max(zs), min(zs)
     fov = float(cmd.get("field_of_view"))
-    distance = fit_distance(
-        (max(xs) - min(xs)) / 2 + pad, (max(ys) - min(ys)) / 2 + pad, z_near + pad, fov, width / height, margin
-    )
+    # Floor the half-extents: a single atom or collinear selection would otherwise put the camera on the atom.
+    half_width = max((max(xs) - min(xs)) / 2 + pad, FIT_MIN_HALF_EXTENT)
+    half_height = max((max(ys) - min(ys)) / 2 + pad, FIT_MIN_HALF_EXTENT)
+    distance = fit_distance(half_width, half_height, z_near + pad, fov, width / height, margin)
     # Only x and y are recentred: the origin keeps its depth, so the rotation centre stays put.
     view[12:15] = camera_to_model(view, (cx, cy, 0.0))
     view[9:12] = [0.0, 0.0, -distance]
