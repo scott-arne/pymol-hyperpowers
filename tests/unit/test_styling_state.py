@@ -301,6 +301,7 @@ COMMANDS = {
     "style_complex": ("m",),
     "style_grid": ("m",),
     "style_surface": ("m",),
+    "style_esp": ("m",),
 }
 
 

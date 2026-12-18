@@ -1,4 +1,6 @@
-"""Tests for yrb_class and style_surface."""
+"""Tests for yrb_class, style_surface and style_esp."""
+
+import shutil
 
 import pytest
 
@@ -27,11 +29,14 @@ def _atom(model, index, elem, name, resn, chain="A"):  # noqa: PLR0917  # one pa
     }
 
 
-def surface_stub(monkeypatch):
+def surface_stub(monkeypatch, *, maps=None, foreign_surf=False, second_molecule=""):
     """A molecule ``m`` of five polymer atoms and two ligand atoms, ``lig`` and ``lig2``, with their selections.
 
     Polymer atoms 1 to 5 are Arg CB (yellow), Arg NH1 (blue), Ala O (white), Asp OD1 (red) and Ser CB,
     which is bonded to an oxygen (white).
+
+    ``maps`` adds objects (name to type, such as ``object:map``); ``foreign_surf`` adds a user molecule
+    ``m_surf``; ``second_molecule`` adds a molecule of that name with two polymer atoms of its own.
     """
     atoms = [
         _atom("m", 1, "C", "CB", "ARG"),
@@ -42,16 +47,24 @@ def surface_stub(monkeypatch):
         _atom("m", 6, "C", "C1", "MK1", "B"),
         _atom("m", 7, "C", "C1", "MK2", "B"),
     ]
-    stub = StubCmd(
-        atoms=atoms,
-        objects={"m": "object:molecule"},
-        selections={
-            POLYMER: [("m", i) for i in range(1, 6)],
-            POLAR_CARBONS: [("m_surf", 5)],
-            "lig": [("m", 6)],
-            "lig2": [("m", 7)],
-        },
-    )
+    objects = {"m": "object:molecule", **(maps or {})}
+    selections = {
+        POLYMER: [("m", i) for i in range(1, 6)],
+        POLAR_CARBONS: [("m_surf", 5)],
+        "lig": [("m", 6)],
+        "lig2": [("m", 7)],
+    }
+    if foreign_surf:
+        objects["m_surf"] = "object:molecule"
+        atoms.append(_atom("m_surf", 1, "C", "CB", "ALA"))
+    if second_molecule:
+        n = second_molecule
+        objects[n] = "object:molecule"
+        atoms += [_atom(n, 1, "C", "CB", "ALA"), _atom(n, 2, "N", "N", "GLY")]
+        selections[f"({n}) and polymer and not hydro"] = [(n, 1), (n, 2)]
+        for copy_name in (f"{n}_surf", "shared_surf"):  # the second is the name the tests pass as ``name=``
+            selections[f"({copy_name}) and elem C and neighbor (({copy_name}) and elem N+O)"] = []
+    stub = StubCmd(atoms=atoms, objects=objects, selections=selections)
     install_stub(monkeypatch, stub)
     return load_script(), stub
 
@@ -200,3 +213,57 @@ def test_surface_reset_removes_copy_and_selection(monkeypatch):
     m.style_reset(quiet="1")
     assert "m_surf" not in stub.objects
     assert "m_carve" not in stub.objects
+
+
+def test_ramps_are_float_lists_and_symmetric():
+    m = load_script()
+    levels, colours = m.esp_ramp("rwb", 5)
+    assert levels == [-5.0, 0.0, 5.0]
+    assert colours[1] == [1.0, 1.0, 1.0]
+    levels, colours = m.esp_ramp("rainbow", 0.05)
+    assert levels == pytest.approx([-0.05, -0.025, 0.0, 0.025, 0.05])
+    assert colours[2] == [0.1, 0.75, 0.2]
+    assert all(type(c) is float for rgb in colours for c in rgb)
+    with pytest.raises(m.CmdException, match="range"):
+        m.esp_ramp("rwb", 0)
+
+
+def test_borrowed_maps_are_untouched_through_rerun_and_reset(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map", "dens": "object:map"})
+    m.style_esp("m", source="map", map="pot", density="dens", range="0.05")
+    m.style_esp("m", source="map", map="pot", density="dens", range="0.05")
+    m.style_reset(quiet="1")
+    assert {"pot", "dens"} <= set(stub.objects)
+    assert not any(n in ("delete", "set_name") and a and a[0] in ("pot", "dens") for n, a, _ in stub.calls)
+
+
+def test_esp_creates_the_surface_when_missing_and_refuses_a_foreign_one(monkeypatch):
+    m, _stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    assert m.style_esp("m", source="map", map="pot")["surface"] == "m_surf"
+    m2, _stub2 = surface_stub(monkeypatch, maps={"pot": "object:map"}, foreign_surf=True)
+    with pytest.raises(m2.CmdException, match="'m_surf' exists and was not created by styling"):
+        m2.style_esp("m", source="map", map="pot")
+
+
+def test_esp_refuses_another_targets_surface_under_the_same_base(monkeypatch):
+    m, _stub = surface_stub(monkeypatch, maps={"pot": "object:map"}, second_molecule="n")
+    m.style_surface("n", name="shared")
+    with pytest.raises(m.CmdException, match="'shared_surf' belongs to styling of n"):
+        m.style_esp("m", source="map", map="pot", name="shared")
+
+
+def test_apbs_failure_reports_tail_and_leaves_nothing(monkeypatch, tmp_path):
+    m, stub = surface_stub(monkeypatch)
+    monkeypatch.setattr(m, "find_tool", lambda n: shutil.which("false") if n == "apbs" else shutil.which("true"))
+    before = set(stub.objects)
+    with pytest.raises(m.CmdException, match="apbs"):
+        m.style_esp("m")
+    assert set(stub.objects) == before  # "m_surf" did not exist, so the surface made on the way is gone too
+    assert m.read_record(stub)["owned"] == {}
+
+
+def test_missing_tool(monkeypatch):
+    m, _stub = surface_stub(monkeypatch)
+    monkeypatch.setattr(m, "find_tool", lambda n: None)
+    with pytest.raises(m.CmdException, match="pdb2pqr30 not found"):
+        m.style_esp("m")

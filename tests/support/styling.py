@@ -526,6 +526,34 @@ class StubCmd:
 
         self._record("create", (name, selection, *args), kwargs, act)
 
+    def load(self, filename, object="", *args, **kwargs):  # noqa: A002 - PyMOL's name
+        """Load a map: the only thing the script loads."""
+
+        def act():
+            self.objects[object] = "object:map"
+            self.enabled.add(object)
+            self.extents[object] = [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]
+
+        self._record("load", (filename, object, *args), kwargs, act)
+
+    def ramp_new(self, name, map, range=None, color=None, *args, **kwargs):  # noqa: A002 - PyMOL's names
+        def act():
+            if map not in self.objects:
+                raise load_script().CmdException(f"ramp_new: map {map!r} not found")
+            self.objects[name] = "object:ramp"
+
+        self._record("ramp_new", (name, map, range, color, *args), kwargs, act)
+
+    def isosurface(self, name, map, level=1.0, *args, **kwargs):  # noqa: A002 - PyMOL's names
+        def act():
+            if map not in self.objects:
+                raise load_script().CmdException(f"isosurface: map {map!r} not found")
+            self.objects[name] = "object:surface"
+            self.enabled.add(name)
+            self.extents[name] = [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]
+
+        self._record("isosurface", (name, map, level, *args), kwargs, act)
+
     def delete(self, name, *args, **kwargs):
         self._record("delete", (name, *args), kwargs, lambda: self._delete(name))
 
@@ -651,7 +679,7 @@ class StubCmd:
         )
 
     # Calls the stub only records: they change nothing the script reads back.
-    RECORDED = frozenset({"bg_color", "extend", "rebuild", "space"})
+    RECORDED = frozenset({"bg_color", "extend", "rebuild", "save", "space"})
 
     def __getattr__(self, name):
         # Only reached for names not set on the instance, so a test may still assign any attribute.

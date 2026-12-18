@@ -10,8 +10,11 @@ from __future__ import annotations
 import ast
 import copy
 import math
+import os
 import secrets
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -2453,6 +2456,193 @@ def style_surface(  # noqa: PLR0917  # PyMOL passes command arguments positional
     return surf
 
 
+def esp_ramp(kind: str, value_range: float) -> tuple[list[float], list[list[float]]]:
+    """Return the levels and colours of an electrostatic ramp, symmetric about zero.
+
+    Every component is a Python ``float``: PyMOL 3.2 crashes in ``ramp_new`` on integer components.
+
+    :param kind: ``rwb`` (red, white, blue) or ``rainbow`` (red, yellow, green at zero, cyan, blue).
+    :param value_range: The largest magnitude on the ramp, in the map's units.
+    :returns: The levels and the matching RGB lists.
+    :raises CmdException: When ``value_range`` is not above zero.
+    """
+    r = float(value_range)
+    if not r > 0:
+        raise CmdException(f"range must be a number > 0, not {value_range!r}")
+    if kind == "rwb":
+        levels = [-r, 0.0, r]
+        colours = [list(hex_rgb("#B2182B")), [1.0, 1.0, 1.0], list(hex_rgb("#2166AB"))]
+    else:
+        levels = [-r, -r / 2, 0.0, r / 2, r]
+        colours = [[0.85, 0.0, 0.0], [1.0, 0.85, 0.0], [0.1, 0.75, 0.2], [0.0, 0.7, 0.9], [0.0, 0.15, 0.85]]
+    return levels, [[float(c) for c in rgb] for rgb in colours]
+
+
+def find_tool(name: str) -> str | None:
+    """Find an executable next to the running Python (PyMOL's own install), else on ``PATH``.
+
+    :param name: The executable's name.
+    :returns: Its path, or ``None``.
+    """
+    beside = Path(sys.executable).parent / name
+    if beside.is_file() and os.access(beside, os.X_OK):
+        return str(beside)
+    return shutil.which(name)
+
+
+def _tail(text: str, lines: int = 20) -> str:
+    return "\n".join(text.strip().splitlines()[-lines:])
+
+
+def _run_tool(name: str, argv: Sequence[str], workdir: Path, deadline: float) -> None:
+    """Run one tool in ``workdir`` until ``deadline`` (a ``time.monotonic`` value), or raise with its output tail."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CmdException(f"style_esp: {name} not started, the time limit was used up")
+    try:
+        done = subprocess.run(  # noqa: S603  # the arguments are paths and fixed options
+            list(argv), cwd=workdir, timeout=remaining, capture_output=True, text=True, check=False
+        )
+    except OSError as error:
+        raise CmdException(f"style_esp: {name} could not run: {error}") from error
+    except subprocess.TimeoutExpired as error:
+        partial = error.stdout or b""
+        extra = error.stderr or b""
+        output = "".join(x.decode(errors="replace") if isinstance(x, bytes) else x for x in (partial, extra))
+        raise CmdException(f"style_esp: {name} timed out\n{_tail(output)}") from error
+    if done.returncode != 0:
+        raise CmdException(
+            f"style_esp: {name} failed with exit status {done.returncode}\n{_tail(done.stdout + done.stderr)}"
+        )
+
+
+def run_apbs(cmd: Any, obj: str, workdir: Path, timeout: float = 300) -> Path:  # noqa: ANN401
+    """Compute the electrostatic potential of the polymer heavy atoms of ``obj`` with ``pdb2pqr30`` and ``apbs``.
+
+    :param cmd: The PyMOL command module.
+    :param obj: A molecule object.
+    :param workdir: An existing directory for the files; the caller removes it.
+    :param timeout: Seconds for both tools together.
+    :returns: The path of the ``.dx`` map.
+    :raises CmdException: When a tool is missing, exits non-zero or runs out of time; the message ends
+        with the last 20 lines of the tool's output.
+    """
+    deadline = time.monotonic() + timeout
+    tools: dict[str, str] = {}
+    for tool in ("pdb2pqr30", "apbs"):
+        found = find_tool(tool)
+        if found is None:
+            raise CmdException(f"style_esp: {tool} not found")
+        tools[tool] = found
+    pdb, pqr, apbs_input = workdir / "esp.pdb", workdir / "esp.pqr", workdir / "esp.in"
+    cmd.save(str(pdb), f"({obj}) and polymer and not hydro")
+    _run_tool(
+        "pdb2pqr30",
+        [tools["pdb2pqr30"], "--ff=AMBER", "--apbs-input", str(apbs_input), "--keep-chain", str(pdb), str(pqr)],
+        workdir,
+        deadline,
+    )
+    _run_tool("apbs", [tools["apbs"], str(apbs_input)], workdir, deadline)
+    maps = sorted(workdir.glob("*.dx"))
+    if not maps:
+        raise CmdException("style_esp: apbs wrote no .dx map")
+    return maps[0]
+
+
+def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
+    obj: str,
+    source: str = "apbs",
+    map: str = "",  # noqa: A002  # the documented argument name
+    range: str = "5",  # noqa: A002  # the documented argument name
+    ramp: str = "rwb",
+    density: str = "",
+    iso: str = "0.002",
+    name: str = "",
+) -> dict[str, object]:
+    """Colour a surface by an electrostatic potential map, from APBS or a loaded map.
+
+    The coloured surface is ``<obj>_surf`` (created as ``style_surface`` with the plain scheme when
+    missing), or with ``density`` the owned isosurface ``<obj>_esp_iso``. The ramp ``<obj>_esp_ramp``
+    and, for ``source=apbs``, the map ``<obj>_esp_map`` are owned outputs. Maps given by ``map`` and
+    ``density`` are only read.
+
+    :param obj: A molecule object.
+    :param source: ``apbs`` to compute the map, or ``map`` to use the one named by ``map``.
+    :param map: A loaded map, for ``source=map``.
+    :param range: The ramp's largest magnitude, in kT/e for APBS and in the map's units otherwise.
+    :param ramp: ``rwb`` or ``rainbow``.
+    :param density: A density map to draw the ``iso`` isosurface of and colour instead of the surface.
+    :param iso: The isosurface level of ``density``.
+    :param name: A base name replacing ``obj`` in the output names.
+    :returns: ``surface``, ``map``, ``ramp`` and ``range``.
+    :raises CmdException: When an argument is invalid, a tool fails or a name is taken; nothing is left.
+    """
+    cmd = _cmd()
+    ensure_session(cmd)
+    target = str(obj).strip()
+    require_molecule(cmd, target)
+    origin = parse_choice(source, "source", ("apbs", "map"))
+    kind = parse_choice(ramp, "ramp", ("rwb", "rainbow"))
+    limit = parse_number(range, "range")
+    if limit <= 0:
+        raise CmdException(f"range must be a number > 0, not {range!r}")
+    level = parse_number(iso, "iso")
+    if level <= 0:
+        raise CmdException(f"iso must be a number > 0, not {iso!r}")
+    borrowed_map = str(map).strip()
+    density_map = str(density).strip()
+    if origin == "map" and not borrowed_map:
+        raise CmdException("map is required when source=map")
+    for argument, given in (("map", borrowed_map if origin == "map" else ""), ("density", density_map)):
+        if given and (given not in cmd.get_names("all") or cmd.get_type(given) != "object:map"):
+            raise CmdException(f"{argument} is not a loaded map: {given}")
+    levels, colours = esp_ramp(kind, limit)
+    map_name = derived_name(cmd, target, "esp_map", name)
+    ramp_name = derived_name(cmd, target, "esp_ramp", name)
+    iso_name = derived_name(cmd, target, "esp_iso", name)
+    surf = derived_name(cmd, target, "surf", name)
+    units = "kT/e" if origin == "apbs" else "au"
+
+    with Transaction(cmd) as tx:
+        if not density_map:
+            if surf in cmd.get_names("all") or surf in tx.record["owned"]:
+                claim(cmd, tx.record, surf, target, "style_surface")
+            if surf not in cmd.get_names("all"):
+                # Joins this transaction, so a later failure removes the surface as well.
+                style_surface(target, scheme="plain", name=name)
+
+        def build(temp: Callable[[str], str]) -> dict[str, str]:
+            outputs: dict[str, str] = {}
+            potential = borrowed_map
+            if origin == "apbs":
+                potential = temp("esp_map")
+                with tempfile.TemporaryDirectory(prefix="hp_st_esp_") as workdir:
+                    dx = run_apbs(cmd, target, Path(workdir))
+                    cmd.load(str(dx), potential, format="dx")
+                outputs[potential] = map_name
+            staged_ramp = temp("esp_ramp")
+            cmd.ramp_new(staged_ramp, potential, levels, colours)
+            outputs[staged_ramp] = ramp_name
+            if density_map:
+                staged_iso = temp("esp_iso")
+                cmd.isosurface(staged_iso, density_map, level)
+                outputs[staged_iso] = iso_name
+            return outputs
+
+        replace_outputs(tx, target, "style_esp", build)
+        coloured = iso_name if density_map else surf
+        # The ramp's final name is only known now, and the temporary ramp is gone by then.
+        tx.set_object("surface_color", ramp_name, coloured)
+        tx.set_object("surface_ramp_above_mode", 1, coloured)
+    print(f"style_esp: range \u00b1{limit:g} {units}")
+    return {
+        "surface": coloured,
+        "map": map_name if origin == "apbs" else borrowed_map,
+        "ramp": ramp_name,
+        "range": limit,
+    }
+
+
 def style_grid(objs: str, chains: str = "0") -> None:
     """Compare aligned complexes side by side with the same colours and one shared view.
 
@@ -2501,3 +2691,4 @@ else:
     _pymol_cmd.extend("style_complex", style_complex)
     _pymol_cmd.extend("style_grid", style_grid)
     _pymol_cmd.extend("style_surface", style_surface)
+    _pymol_cmd.extend("style_esp", style_esp)
