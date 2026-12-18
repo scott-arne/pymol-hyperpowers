@@ -10,10 +10,11 @@ from __future__ import annotations
 import ast
 import copy
 import math
+import secrets
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
     from types import TracebackType
 
 try:
@@ -560,6 +561,7 @@ class Transaction:
         self._root: Transaction = self
         self._undo: list[Callable[[], None]] = []
         self._commit: list[Callable[[], None]] = []
+        self._checked: set[str] = set()
 
     def __enter__(self) -> Transaction:  # noqa: PYI034 - typing.Self needs Python 3.11
         """Open the transaction, or join the one already open for the same ``cmd``."""
@@ -612,6 +614,12 @@ class Transaction:
         self._root._commit.append(fn)  # noqa: SLF001
 
     def _object(self, obj: str) -> dict[str, Any]:
+        checked = self._root._checked  # noqa: SLF001
+        if obj not in checked:
+            checked.add(obj)
+            # A user's replacement under an owned output's name must have its own originals
+            # recorded, not the stale output's, and reset must not drop them with the output's.
+            _drop_replaced(self.cmd, self.record, [obj])
         entry: dict[str, Any] = self.record["objects"].setdefault(obj, {})
         entry.setdefault("settings", {})
         return entry
@@ -805,7 +813,8 @@ def copied_atom_records(cmd: Any, record: dict[str, Any]) -> dict[str, list[str]
     """Find molecules outside the record whose atoms carry ``p.hp_st_*`` records.
 
     ``create`` copies atom properties, so a copy of a styled object holds its source's originals
-    without having an entry of its own. Owned output is left to its own deletion.
+    without having an entry of its own. Owned output is left to its own deletion, and a molecule
+    carrying ``p.hp_st_owner`` under another name is an output the user renamed and now owns.
 
     :param cmd: The PyMOL command module.
     :param record: The styling record.
@@ -819,9 +828,14 @@ def copied_atom_records(cmd: Any, record: dict[str, Any]) -> dict[str, list[str]
         marks: set[str] = set()
         cmd.iterate(
             f"({obj})",
-            f"marks.update(k for k in p.all if k == 'hp_st_color' or k.startswith('{_ATOM_SETTING_PREFIX}'))",
+            f"marks.update(k for k in p.all if k in ('hp_st_color', '{_OWNER_PROP}') "
+            f"or k.startswith('{_ATOM_SETTING_PREFIX}'))",
             space={"marks": marks},
         )
+        # An owned output the user renamed keeps its owner token and the records it copied from its
+        # source; restoring those would undo the user's own edits to what is now their object.
+        if _OWNER_PROP in marks:
+            continue
         if marks:
             found[obj] = sorted(k[len(_ATOM_SETTING_PREFIX) :] for k in marks if k.startswith(_ATOM_SETTING_PREFIX))
     return found
@@ -868,6 +882,343 @@ def restore_object(cmd: Any, record: dict[str, Any], obj: str) -> list[str]:  # 
     return notes
 
 
+# The atom property holding an owned molecule's token. PyMOL keeps it through a .pse and set_name.
+_OWNER_PROP = "hp_st_owner"
+_TEMP_PREFIX = "_hp_st_tmp_"
+_BACKUP_PREFIX = "_hp_st_bak_"
+# Object types whose marker is their extent: they hold no atoms to carry a token.
+_EXTENT_TYPES = ("object:map", "object:surface", "object:measurement")
+
+
+def require_molecule(cmd: Any, obj: str) -> None:  # noqa: ANN401
+    """Refuse a target that is not a molecule object.
+
+    :param cmd: The PyMOL command module.
+    :param obj: The target name.
+    :raises CmdException: When ``obj`` does not exist or is not a molecule object.
+    """
+    if obj not in cmd.get_names("objects") or cmd.get_type(obj) != "object:molecule":
+        raise CmdException(f"'{obj}' is not a molecule object")
+
+
+def single_object(cmd: Any, selection: str, argument: str) -> str:  # noqa: ANN401
+    """Return the one object holding a selection's atoms.
+
+    :param cmd: The PyMOL command module.
+    :param selection: The selection.
+    :param argument: The command argument the selection came from, for the error message.
+    :returns: The object name.
+    :raises CmdException: When the selection matches no atoms or atoms of more than one object.
+    """
+    models: list[str] = []
+    cmd.iterate(f"({selection})", "models.append(model)", space={"models": models})
+    found = list(dict.fromkeys(models))
+    if not found:
+        raise CmdException(f"{argument} matches no atoms: {selection}")
+    if len(found) > 1:
+        raise CmdException(f"{argument} must select atoms of one object, not {len(found)}: {', '.join(found)}")
+    return found[0]
+
+
+def derived_name(cmd: Any, target: str, suffix: str, base: str = "") -> str:  # noqa: ANN401
+    """Return the output name ``<base or target>_<suffix>``.
+
+    :param cmd: The PyMOL command module.
+    :param target: The target object name.
+    :param suffix: The output's suffix, such as ``surf``.
+    :param base: The ``name=`` argument, replacing the target as the base when given.
+    :returns: The name.
+    :raises CmdException: When PyMOL would not keep the name as it is.
+    """
+    name = f"{base or target}_{suffix}"
+    if cmd.get_legal_name(name) != name:
+        raise CmdException(f"'{name}' is not a legal PyMOL name; pass name=")
+    return name
+
+
+def _rounded_extent(cmd: Any, name: str) -> list[list[float]]:  # noqa: ANN401
+    return [[round(float(v), 2) for v in corner] for corner in cmd.get_extent(name)]
+
+
+def _owner_tokens(cmd: Any, name: str) -> set[object]:  # noqa: ANN401
+    tokens: set[object] = set()
+    cmd.iterate(f"({name})", f"tokens.add(p.{_OWNER_PROP})", space={"tokens": tokens})
+    return tokens
+
+
+def owned_marker(cmd: Any, name: str) -> dict[str, Any]:  # noqa: ANN401
+    """Mark a new output and return the marker that later proves it is still the same output.
+
+    A molecule gets a fresh token written as ``p.hp_st_owner`` on every atom; a map, isosurface or
+    measurement records its extent rounded to 0.01; a named selection its atom count; a group or
+    ramp only its type.
+
+    :param cmd: The PyMOL command module.
+    :param name: The output name.
+    :returns: The marker, plain data only.
+    """
+    kind = cmd.get_type(name)
+    marker: dict[str, Any] = {"type": kind}
+    if kind == "object:molecule":
+        token = secrets.token_hex(8)
+        cmd.alter(f"({name})", f"p.{_OWNER_PROP} = token", space={"token": token})
+        marker["token"] = token
+    elif kind in _EXTENT_TYPES:
+        marker["extent"] = _rounded_extent(cmd, name)
+    elif kind == "selection":
+        marker["count"] = cmd.count_atoms(name)
+    return marker
+
+
+def is_owned(cmd: Any, record: dict[str, Any], name: str) -> bool:  # noqa: ANN401
+    """Whether ``name`` is a recorded output that still exists with its recorded type and marker.
+
+    :param cmd: The PyMOL command module.
+    :param record: The styling record.
+    :param name: The output name.
+    :returns: ``True`` when every check passes.
+    """
+    entry = record["owned"].get(name)
+    if entry is None or name not in cmd.get_names("all"):
+        return False
+    marker = entry["marker"]
+    if cmd.get_type(name) != marker["type"]:
+        return False
+    if "token" in marker:
+        return _owner_tokens(cmd, name) == {marker["token"]}
+    if "extent" in marker:
+        return bool(_rounded_extent(cmd, name) == marker["extent"])
+    if "count" in marker:
+        return bool(cmd.count_atoms(name) == marker["count"])
+    return True
+
+
+def owned_by(record: dict[str, Any], name: str, target: str, command: str) -> bool:
+    """Whether the owned entry for ``name`` belongs to ``command`` run on ``target``.
+
+    The caller has already checked :func:`is_owned`.
+
+    :param record: The styling record.
+    :param name: The output name.
+    :param target: The target object name.
+    :param command: The key grouping one command's outputs for one target.
+    :returns: ``True`` when both match.
+    """
+    entry = record["owned"].get(name)
+    return entry is not None and entry["target"] == target and entry["command"] == command
+
+
+def claim(cmd: Any, record: dict[str, Any], name: str, target: str, command: str) -> None:  # noqa: ANN401
+    """Refuse to create ``name`` unless it is free or already this command's output for ``target``.
+
+    A recorded name that no longer exists, or fails its marker check, is dropped from
+    ``record["owned"]`` first, so an output the user renamed or replaced becomes theirs.
+
+    :param cmd: The PyMOL command module.
+    :param record: The styling record, changed in place.
+    :param name: The output name.
+    :param target: The target object name.
+    :param command: The key grouping one command's outputs for one target.
+    :raises CmdException: When ``name`` is a foreign object or another command's output.
+    """
+    owned = record["owned"]
+    if name in owned and not is_owned(cmd, record, name):
+        del owned[name]
+    if name not in cmd.get_names("all"):
+        return
+    if name not in owned:
+        raise CmdException(f"'{name}' exists and was not created by styling; rename it or pass name=")
+    if not owned_by(record, name, target, command):
+        entry = owned[name]
+        raise CmdException(f"'{name}' belongs to styling of {entry['target']} ({entry['command']}); pass name=")
+
+
+def _group_members(cmd: Any, group: str) -> list[str]:  # noqa: ANN401
+    # As ``group_members`` in pymol_interactions.py: ``get_names`` and ``get_object_list`` expand
+    # nested groups and leave out measurement objects, and the group is the last field of each entry.
+    entries = cmd.get_session(group, partial=1)["names"]
+    return [e[0] for e in entries if e and e[-1] == group]
+
+
+def _delete_outputs(cmd: Any, names: Sequence[str]) -> None:  # noqa: ANN401
+    """Delete ``names``, first moving every member of a group among them that is not in ``names`` to the top level.
+
+    PyMOL deletes a group's members with the group, so anything the user put into an output group
+    must leave it first.
+    """
+    doomed = set(names)
+    for name in names:
+        if name in cmd.get_names("all") and cmd.get_type(name) == "object:group":
+            for member in _group_members(cmd, name):
+                if member not in doomed:
+                    cmd.group(name, member, action="remove")
+    for name in names:
+        # A member is already gone when its group was deleted before it.
+        if name in cmd.get_names("all"):
+            cmd.delete(name)
+
+
+def fresh_token(cmd: Any) -> str:  # noqa: ANN401
+    """Return 8 hex digits that no existing temporary or backup name uses.
+
+    Every name a replacement stages or sets aside carries the token, so it never builds into,
+    renames onto or deletes an object it did not create (as ``_fresh_prefix`` in pymol_interactions.py).
+
+    :param cmd: The PyMOL command module.
+    :returns: The token.
+    """
+    names = cmd.get_names("all")
+    while True:
+        token = secrets.token_hex(4)
+        taken = (f"{_TEMP_PREFIX}{token}_", f"{_BACKUP_PREFIX}{token}_")
+        if not any(n.startswith(taken) for n in names):
+            return token
+
+
+def replace_outputs(
+    tx: Transaction, target: str, command: str, build: Callable[[Callable[[str], str]], Mapping[str, str]]
+) -> list[str]:
+    """Replace one command's outputs for one target with new ones, keeping the old ones until the end.
+
+    ``build`` receives ``temp(suffix)``, which returns a temporary name; it creates the new outputs
+    under such names and returns each temporary name mapped to its final name. Every final name is
+    then claimed (a foreign one aborts the call), the previous outputs of ``command`` for ``target``
+    are renamed to backup names, the temporaries are renamed to their final names and recorded as
+    owned. The backups are deleted only when the outermost transaction commits; if it fails, the new
+    outputs are deleted, the backups renamed back and the owned list restored. A failure inside this
+    call does the same at once and re-raises.
+
+    :param tx: The open transaction.
+    :param target: The target object name.
+    :param command: The key grouping one command's outputs for one target, such as ``style_surface``.
+    :param build: Creates the new outputs, as described above.
+    :returns: The final names.
+    :raises CmdException: When a final name is a foreign object or another command's output, or a
+        step fails.
+    """
+    cmd, record = tx.cmd, tx.record
+    token = fresh_token(cmd)
+    before = copy.deepcopy(record["owned"])
+    temp_prefix = f"{_TEMP_PREFIX}{token}_"
+    finals: list[str] = []
+    backups: dict[str, str] = {}
+
+    def temp(suffix: str) -> str:
+        return temp_prefix + suffix
+
+    def undo() -> None:
+        failures: list[str] = []
+        # A build may derive more names from one temporary, as symexp does from its prefix, so every
+        # name carrying the fresh token goes, not only those ``temp`` returned.
+        temps = [n for n in cmd.get_names("all") if n.startswith(temp_prefix)]
+        for name in finals + temps:
+            try:
+                # One name at a time through the group-aware path, so one failure does not stop the
+                # rest and an object the user put into a new group moves out instead of going with
+                # it. A fellow output released from a group is deleted on its own turn.
+                if name in cmd.get_names("all"):
+                    _delete_outputs(cmd, [name])
+            except Exception as error:  # noqa: BLE001, PERF203  # the backups must still come back
+                failures.append(f"deleting {name} ({error})")
+        for backup, previous in backups.items():
+            try:
+                if backup in cmd.get_names("all"):
+                    cmd.set_name(backup, previous)
+            except Exception as error:  # noqa: BLE001, PERF203  # every other backup still comes back
+                failures.append(f"renaming {backup} back to {previous} ({error})")
+        record["owned"].clear()
+        record["owned"].update(copy.deepcopy(before))
+        if failures:
+            raise CmdException(f"replacing the output of {command} for {target} left: {'; '.join(failures)}")
+
+    try:
+        mapping = dict(build(temp))
+        for final in mapping.values():
+            claim(cmd, record, final, target, command)
+        owned = record["owned"]
+        previous = [name for name in list(owned) if owned_by(record, name, target, command)]
+        for name in previous:
+            # An output that fails its marker check is the user's now: it is dropped, never renamed.
+            if not is_owned(cmd, record, name):
+                del owned[name]
+                continue
+            # The previous name is already legal and unique, so it serves as the backup's suffix.
+            backup = f"{_BACKUP_PREFIX}{token}_{name}"
+            cmd.set_name(name, backup)
+            backups[backup] = name
+            del owned[name]
+        for temporary, final in mapping.items():
+            cmd.set_name(temporary, final)
+            finals.append(final)
+        for final in finals:
+            owned[final] = {"target": target, "command": command, "marker": owned_marker(cmd, final)}
+    except Exception as error:
+        try:
+            undo()
+        except CmdException as undo_error:
+            raise CmdException(f"{error}; {undo_error}") from error
+        raise
+
+    def drop_backups() -> None:
+        try:
+            _delete_outputs(cmd, list(backups))
+        except Exception:  # noqa: BLE001  # the new output is in place; only report what is left
+            left = [b for b in backups if b in cmd.get_names("all")]
+            print(f"styling: left backup objects {', '.join(left)}")
+
+    tx.add_undo(undo)
+    tx.on_commit(drop_backups)
+    return finals
+
+
+def _drop_replaced(cmd: Any, record: dict[str, Any], names: Iterable[str]) -> list[str]:  # noqa: ANN401
+    """Drop the owned entries among ``names`` whose object exists but fails its check, with their object entries.
+
+    Such an object is the user's replacement under the output's name, so what was recorded for the
+    output must never be applied to it.
+
+    :returns: Note lines for the dropped entries.
+    """
+    present = set(cmd.get_names("all"))
+    notes: list[str] = []
+    for name in [n for n in names if n in record["owned"] and n in present and not is_owned(cmd, record, n)]:
+        del record["owned"][name]
+        record["objects"].pop(name, None)
+        notes.append(f"{name}: changed since styling created it, left in place")
+    return notes
+
+
+def delete_owned(cmd: Any, record: dict[str, Any], target: str | None) -> list[str]:  # noqa: ANN401
+    """Delete the owned outputs of ``target``, or of every target, that pass their ownership check.
+
+    Members of an owned group that are not owned outputs move to the top level first. Entries that
+    fail the check are dropped from the record and their objects left alone. The deleted outputs
+    leave ``record["owned"]`` and ``record["objects"]``.
+
+    :param cmd: The PyMOL command module.
+    :param record: The styling record, changed in place.
+    :param target: The target object name, or ``None`` for all.
+    :returns: Note lines for the dropped entries.
+    """
+    owned = record["owned"]
+    notes: list[str] = []
+    doomed: list[str] = []
+    for name in [n for n, e in owned.items() if target is None or e["target"] == target]:
+        if is_owned(cmd, record, name):
+            doomed.append(name)
+            continue
+        if name in cmd.get_names("all"):
+            notes.append(f"{name}: changed since styling created it, left in place")
+        else:
+            notes.append(f"{name}: no longer exists, dropped")
+        del owned[name]
+    _delete_outputs(cmd, doomed)
+    for name in doomed:
+        del owned[name]
+        record["objects"].pop(name, None)
+    return notes
+
+
 def _print_lines(lines: Iterable[str]) -> None:
     for line in lines:
         print(line)
@@ -876,10 +1227,11 @@ def _print_lines(lines: Iterable[str]) -> None:
 def style_reset(quiet: str = "0") -> None:
     """Undo every styling change recorded in the session and empty the record.
 
-    Restores the baseline global settings, colour space and background, then every recorded object.
+    Restores the baseline global settings, colour space and background, then every recorded object,
+    and deletes the outputs styling created that still pass their ownership check.
     Copies made with ``create`` from styled objects get their atoms restored from the records they
     carry, so a later styling command does not take those inherited records as its own originals.
-    Notes about objects that could not be restored are always printed.
+    Notes about objects that could not be restored or deleted are always printed.
 
     :param quiet: ``1`` to skip the summary line.
     :raises CmdException: When ``quiet`` is not 0 or 1, or the record is from a newer script.
@@ -895,11 +1247,14 @@ def style_reset(quiet: str = "0") -> None:
     for name, value in record["baseline"].items():
         _write_global(cmd, name, value)
     present = set(cmd.get_names("all"))
-    notes: list[str] = []
+    notes = _drop_replaced(cmd, record, list(record["owned"]))
     for obj in record["objects"]:
         notes += restore_object(cmd, record, obj)
     for obj, atom_settings in copies.items():
         notes += _restore_atoms(cmd, obj, atom_settings)
+    # After the restores, so that an output a later command styled is restored before it goes,
+    # rather than reported as missing.
+    notes += delete_owned(cmd, record, None)
     write_record(cmd, _empty_record())
     _print_lines(notes)
     if not silent:
@@ -908,7 +1263,7 @@ def style_reset(quiet: str = "0") -> None:
 
 
 def style_clear(obj: str, quiet: str = "0") -> None:
-    """Undo the styling changes recorded for one object and drop them from the record.
+    """Undo the styling changes recorded for one object, delete the outputs made from it, and drop both from the record.
 
     :param obj: The object name.
     :param quiet: ``1`` to skip the summary line.
@@ -918,13 +1273,20 @@ def style_clear(obj: str, quiet: str = "0") -> None:
     silent = parse_flag(quiet, "quiet")
     name = str(obj).strip()
     record = read_record(cmd)
-    if name not in record["objects"]:
+    has_outputs = any(entry["target"] == name for entry in record["owned"].values())
+    if name not in record["objects"] and not has_outputs:
         if not silent:
             print("style_clear: nothing recorded")
         return
     present = name in cmd.get_names("all")
-    notes = restore_object(cmd, record, name)
-    del record["objects"][name]
+    was_owned = name in record["owned"]
+    outputs = [n for n, entry in record["owned"].items() if entry["target"] == name]
+    notes = _drop_replaced(cmd, record, [name, *outputs])
+    # A replaced output is the user's object now, and nothing was restored on it.
+    present = present and not (was_owned and name not in record["owned"])
+    notes += restore_object(cmd, record, name) if name in record["objects"] else []
+    record["objects"].pop(name, None)
+    notes += delete_owned(cmd, record, name)
     write_record(cmd, record)
     _print_lines(notes)
     if present and not silent:

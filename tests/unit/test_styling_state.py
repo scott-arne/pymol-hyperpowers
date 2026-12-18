@@ -1,34 +1,6 @@
 import pytest
 
-from support.styling import StubCmd, install_stub, load_script
-
-
-def setup(monkeypatch, **tables):
-    stub = StubCmd(**tables)
-    install_stub(monkeypatch, stub)
-    return load_script(), stub
-
-
-def two_atoms(obj):
-    return [
-        {
-            "model": obj,
-            "index": i,
-            "ID": i,
-            "elem": "C",
-            "name": f"C{i}",
-            "resn": "LIG",
-            "resi": "1",
-            "chain": "A",
-            "segi": "",
-            "color": 3,
-            "vdw": 1.7,
-            "ss": "L",
-            "reps": 33,
-            "coord": (float(i), 0.0, 0.0),
-        }
-        for i in (1, 2)
-    ]
+from support.styling import setup, two_atoms
 
 
 def fail_inside_transaction(m, stub, body):
