@@ -43,9 +43,9 @@ Running either command again on the same object replaces its previous output. A 
 
 ## Rules
 
-- **One `range` across a series.** Give every figure of a series the same `range`, and put the printed range in the caption (`±5 kT/e`). A range chosen per figure makes the colours incomparable.
+- **One `range` across a series.** Give every figure of a series the same `range`, and put it in the caption. For APBS quote the printed line (`±5 kT/e`). For `source=map` write the number with the map's own units: the printed `au` is right only for a map you know is in atomic units. A range chosen per figure makes the colours incomparable.
 - **`rwb` for proteins, `rainbow` for small-molecule ESP.** `rwb` (red negative, white zero, blue positive) is the convention for protein surfaces. `rainbow` (red, yellow, green at zero, cyan, blue, the Spartan order) is what chemists expect on a small-molecule density isosurface.
-- **Ambient occlusion scale 10 on carved surfaces.** Occlusion counts the carved-away atoms, so PyMOL's default scale of 25 turns the cut edges black. Keep `ao=10`, or `ao=0` for none.
+- **Ambient occlusion scale 10 on carved surfaces.** Occlusion counts the carved-away atoms, so PyMOL's default scale of 25 turns the cut edges black. Use the default `ao=10`, or `ao=0` for none. If the user asks for another value, use it and mention the black-edge risk once.
 - **Let the commands build carves and ramps.** They create the named carve selection and build ramps from float RGB values under `hp_st_` colours, which avoids the failures below.
 
 ## YRB
@@ -89,6 +89,6 @@ His gets no charge colour, as in the paper. Backbone CA and C are bonded to N or
 | Colour names in a ramp (`[red, white, blue]`) | A startup script can redefine them; one turned `blue` pale sky and washed out the ramp | RGB float lists, or `hp_st_` names |
 | YRB from the authors' original script | Its `remove hydro` deletes your hydrogens | `style_surface <obj>`, whose YRB runs on a heavy-atom copy |
 | A carved surface without `two_sided_lighting` | Back faces seen through the cut render black | `style_surface` sets it on the surface |
-| A different `range` per figure, or none in the caption | Colours cannot be compared, and readers cannot read the scale | One `range` for the series; quote the printed line in the caption |
+| A different `range` per figure, or none in the caption | Colours cannot be compared, and readers cannot read the scale | One `range` for the series; in the caption, the printed line for APBS, the map's own units for `source=map` |
 | Expecting `style_clear` to turn ambient occlusion off | Occlusion is global; `style_clear` restores only that object's changes | `style_reset`, or `style_surface ... ao=0` |
 | Deleting the surface or map with `delete` | Settings and records stay behind | `style_clear <obj>` or `style_reset` |
