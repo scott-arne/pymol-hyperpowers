@@ -788,6 +788,45 @@ def _restore_atom_setting(cmd: Any, obj: str, name: str) -> list[str]:  # noqa: 
     return [f"{obj}: {unreadable} atoms had an unreadable {name} record, left as they were"] if unreadable else []
 
 
+def _restore_atoms(cmd: Any, obj: str, atom_settings: Iterable[str]) -> list[str]:  # noqa: ANN401
+    """Restore a molecule's atom-level settings, colours, vdw, ss and representations from its ``p.hp_st_*`` records."""
+    notes: list[str] = []
+    for name in atom_settings:
+        notes += _restore_atom_setting(cmd, obj, name)
+    cmd.alter(f"({obj})", _RESTORE_ATOMS)
+    cmd.rebuild(f"({obj})")
+    return notes
+
+
+_ATOM_SETTING_PREFIX = "hp_st_s_"
+
+
+def copied_atom_records(cmd: Any, record: dict[str, Any]) -> dict[str, list[str]]:  # noqa: ANN401
+    """Find molecules outside the record whose atoms carry ``p.hp_st_*`` records.
+
+    ``create`` copies atom properties, so a copy of a styled object holds its source's originals
+    without having an entry of its own. Owned output is left to its own deletion.
+
+    :param cmd: The PyMOL command module.
+    :param record: The styling record.
+    :returns: Each such object's name to the atom-level settings recorded on its atoms.
+    """
+    known = set(record["objects"]) | set(record["owned"])
+    found: dict[str, list[str]] = {}
+    for obj in cmd.get_names("objects"):
+        if obj in known or cmd.get_type(obj) != "object:molecule":
+            continue
+        marks: set[str] = set()
+        cmd.iterate(
+            f"({obj})",
+            f"marks.update(k for k in p.all if k == 'hp_st_color' or k.startswith('{_ATOM_SETTING_PREFIX}'))",
+            space={"marks": marks},
+        )
+        if marks:
+            found[obj] = sorted(k[len(_ATOM_SETTING_PREFIX) :] for k in marks if k.startswith(_ATOM_SETTING_PREFIX))
+    return found
+
+
 def restore_object(cmd: Any, record: dict[str, Any], obj: str) -> list[str]:  # noqa: ANN401
     """Restore everything the record holds for one object.
 
@@ -806,27 +845,26 @@ def restore_object(cmd: Any, record: dict[str, Any], obj: str) -> list[str]:  # 
     notes: list[str] = []
     for name, value in entry.get("settings", {}).items():
         _apply_object_setting(cmd, name, obj, value)
+    # Removed bonds first: PyMOL ignores a bond setting on a bond that does not exist, and a bond
+    # styled with set_bonds may have been removed afterwards.
+    for id1, id2, order in entry.get("bonds", []):
+        try:
+            _restore_bond(cmd, obj, id1, id2, order)
+        except CmdException as error:  # noqa: PERF203  # one missing atom must not stop the other bonds
+            notes.append(f"{obj}: bond {id1}-{id2} not restored ({error})")
     # A group's selection reaches its members' atoms, which their own entries restore.
     if cmd.get_type(obj) == "object:molecule":
-        for name in entry.get("atom_settings", []):
-            notes += _restore_atom_setting(cmd, obj, name)
+        notes += _restore_atoms(cmd, obj, entry.get("atom_settings", []))
         for name, bonds in entry.get("bond_settings", {}).items():
             for bond in bonds:
                 try:
                     _apply_bond_value(cmd, name, obj, bond)
                 except CmdException as error:  # noqa: PERF203  # one bond must not stop the others
                     notes.append(f"{obj}: {name} on bond {bond[0]}-{bond[1]} not restored ({error})")
-        cmd.alter(f"({obj})", _RESTORE_ATOMS)
-        cmd.rebuild(f"({obj})")
     if "enabled" in entry:
         _apply_enabled(cmd, obj, entry["enabled"])
     if "cell" in entry:
         _apply_cell(cmd, obj, entry["cell"])
-    for id1, id2, order in entry.get("bonds", []):
-        try:
-            _restore_bond(cmd, obj, id1, id2, order)
-        except CmdException as error:  # noqa: PERF203  # one missing atom must not stop the other bonds
-            notes.append(f"{obj}: bond {id1}-{id2} not restored ({error})")
     return notes
 
 
@@ -839,6 +877,8 @@ def style_reset(quiet: str = "0") -> None:
     """Undo every styling change recorded in the session and empty the record.
 
     Restores the baseline global settings, colour space and background, then every recorded object.
+    Copies made with ``create`` from styled objects get their atoms restored from the records they
+    carry, so a later styling command does not take those inherited records as its own originals.
     Notes about objects that could not be restored are always printed.
 
     :param quiet: ``1`` to skip the summary line.
@@ -847,7 +887,8 @@ def style_reset(quiet: str = "0") -> None:
     cmd = _cmd()
     silent = parse_flag(quiet, "quiet")
     record = read_record(cmd)
-    if _is_empty(record):
+    copies = copied_atom_records(cmd, record)
+    if _is_empty(record) and not copies:
         if not silent:
             print("style_reset: nothing recorded")
         return
@@ -857,10 +898,12 @@ def style_reset(quiet: str = "0") -> None:
     notes: list[str] = []
     for obj in record["objects"]:
         notes += restore_object(cmd, record, obj)
+    for obj, atom_settings in copies.items():
+        notes += _restore_atoms(cmd, obj, atom_settings)
     write_record(cmd, _empty_record())
     _print_lines(notes)
     if not silent:
-        restored = sum(obj in present for obj in record["objects"])
+        restored = sum(obj in present for obj in record["objects"]) + len(copies)
         print(f"style_reset: restored {len(record['baseline'])} global settings and {restored} objects")
 
 

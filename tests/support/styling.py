@@ -34,6 +34,11 @@ class AtomProperties(SimpleNamespace):
         if name.startswith("__"):
             raise AttributeError(name)
 
+    @property
+    def all(self):
+        """Every property the atom holds, as PyMOL's ``p.all`` reports them; one set to ``None`` is gone."""
+        return {k: v for k, v in vars(self).items() if v is not None}
+
 
 # PyMOL's setting indices, as ``pymol.setting._get_index`` reports them. Names not listed get the
 # next free number on first use, so every name has one stable index for the whole test run.
@@ -105,7 +110,8 @@ class StubCmd:
     - ``atoms``: dicts with ``model``, ``index``, ``ID``, ``elem``, ``name``, ``resn``, ``resi``,
       ``chain``, ``segi``, ``color``, ``vdw``, ``ss``, ``reps``, ``coord`` and ``p`` (an
       ``AtomProperties``, added when missing).
-    - ``bonds``: a set of ``(model, ID1, ID2, order)`` with ``ID1 < ID2``.
+    - ``bonds``: a set of ``(model, ID1, ID2, order)`` with ``ID1 < ID2``. ``unbond`` also drops the
+      bond's own settings, so ``set_bond`` on it does nothing until ``bond`` recreates it, as in PyMOL.
     - ``selections``: selection text, without outer parentheses, to a list of ``(model, index)``.
       Besides these, an object name selects its atoms, ``all`` selects every atom, ``A or B`` joins two
       selections, and ``A and index i+j`` or ``A and id i+j`` narrows one, the forms the script builds;
@@ -420,6 +426,8 @@ class StubCmd:
             a, b = self._one_atom(atom1), self._one_atom(atom2)
             low, high = sorted((a["ID"], b["ID"]))
             self.bonds = {x for x in self.bonds if x[:3] != (a["model"], low, high)}
+            # The bond's own settings go with it, as in PyMOL; a recreated bond starts without them.
+            self.bond_settings.pop((a["model"], low, high), None)
 
         self._record("unbond", (atom1, atom2, *args), kwargs, act)
 

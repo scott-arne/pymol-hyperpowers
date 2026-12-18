@@ -207,6 +207,56 @@ def test_bond_level_settings_roll_back_per_object(monkeypatch):
     }
 
 
+def test_removed_bond_comes_back_with_its_original_setting(monkeypatch):
+    atoms, bonds = three_bonded_atoms("m")
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=atoms, bonds=bonds)
+    stub.bond_settings = {("m", 10, 30): {"stick_radius": 0.3}}
+    with m.Transaction(stub) as tx:
+        tx.set_bonds("stick_radius", 0.15, "m")
+    with m.Transaction(stub) as tx:
+        tx.record_bond("m", 10, 30, 1)
+        stub.unbond("(m) and id 10", "(m) and id 30")
+    assert ("m", 10, 30) not in stub.bond_settings
+    m.style_reset(quiet="1")
+    assert ("m", 10, 30, 1) in stub.bonds
+    assert stub.bond_settings == {("m", 10, 30): {"stick_radius": 0.3}}
+
+
+def test_reset_restores_copies_of_styled_objects(monkeypatch):
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
+    stub.atom_settings = {("m", 1): {"sphere_scale": 0.3}}
+    with m.Transaction(stub) as tx:
+        tx.save_atoms("m")
+        stub.alter("m", "color = 7")
+        tx.set_atoms("sphere_scale", 0.15, "m")
+    stub.create("copy", "m")
+    m.style_reset(quiet="1")
+    copied = [a for a in stub.atoms if a["model"] == "copy"]
+    assert [a["color"] for a in copied] == [3, 3]
+    assert all(not a["p"].all for a in stub.atoms)
+    assert stub.atom_settings == {("m", 1): {"sphere_scale": 0.3}, ("copy", 1): {"sphere_scale": 0.3}}
+    # The copy's next styling takes its own state as the original, not the one it inherited.
+    stub.alter("copy", "color = 4")
+    with m.Transaction(stub) as tx:
+        tx.save_atoms("copy")
+        stub.alter("copy", "color = 9")
+    m.style_reset(quiet="1")
+    assert [a["color"] for a in copied] == [4, 4]
+
+
+def test_reset_restores_a_copy_after_its_source_was_cleared(monkeypatch, capsys):
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
+    with m.Transaction(stub) as tx:
+        tx.save_atoms("m")
+        stub.alter("m", "color = 7")
+    stub.create("copy", "m")
+    m.style_clear("m", quiet="1")
+    assert m.read_record(stub)["objects"] == {}
+    m.style_reset()
+    assert [a["color"] for a in stub.atoms] == [3, 3, 3, 3]
+    assert capsys.readouterr().out.strip() == "style_reset: restored 0 global settings and 1 objects"
+
+
 def test_set_atoms_refuses_bond_settings(monkeypatch):
     m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
     with pytest.raises(m.CmdException, match="set_bonds"), m.Transaction(stub) as tx:
