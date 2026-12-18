@@ -32,7 +32,7 @@ def protein_with_chains(monkeypatch, chains):
         atoms=atoms,
         objects={"m": "object:molecule", "lg": "object:molecule"},
         bonds={("lg", 1, 2, 1)},
-        selections={"lig": [("lg", 1), ("lg", 2)], "lig2": [("lg", 1), ("lg", 2)]},
+        selections={"lig": [("lg", 1)], "lig2": [("lg", 2)]},
     )
     install_stub(monkeypatch, stub)
     return load_script(), stub
@@ -114,13 +114,39 @@ def test_style_chains_and_ligand_accent(monkeypatch, capsys):
         m.style_ligand("lig", accent="hp_st_light_1")
 
 
+def test_style_ligand_twice_keeps_its_accent(monkeypatch):
+    m, _stub = protein_with_chains(monkeypatch, "ABCDEFGHI")
+    m.style_chains("m")
+    first = m.style_ligand("lig", quiet="1")
+    assert m.style_ligand("lig", quiet="1") == first
+    assert m.style_ligand("lig2", quiet="1") != first
+
+
+def test_style_clear_drops_the_objects_on_screen_colours(monkeypatch):
+    m, stub = protein_with_chains(monkeypatch, "ABCDEFGHI")
+    m.style_chains("m", quiet="1")
+    m.style_clear("m", quiet="1")
+    assert m.read_record(stub)["accents"].get("on_screen", {}) == {}
+    assert m.style_ligand("lig", quiet="1") == "hp_st_accent_1"
+
+
+def test_style_clear_drops_the_ligands_in_the_object(monkeypatch):
+    m, stub = protein_with_chains(monkeypatch, "A")
+    first = m.style_ligand("lig", quiet="1")
+    m.style_clear("lg", quiet="1")
+    assert m.read_record(stub)["accents"].get("taken", {}) == {}
+    assert m.style_ligand("lig2", quiet="1") == first
+
+
 def test_style_ligand_colours_carbons_and_sets_bond_radius(monkeypatch):
     m, stub = protein_with_chains(monkeypatch, "A")
-    accent = m.style_ligand("lig", accent="hp_st_accent_3", radius="0.3", quiet="1")
+    accent = m.style_ligand("lg", accent="hp_st_accent_3", radius="0.3", quiet="1")
     assert accent == "hp_st_accent_3"
     assert [a["color"] for a in stub.atoms if a["model"] == "lg"] == ["hp_st_accent_3"] * 2
     assert stub.bond_settings[("lg", 1, 2)]["stick_radius"] == 0.3
-    assert m.read_record(stub)["accents"]["taken"] == ["hp_st_accent_3"]
+    assert m.read_record(stub)["accents"]["taken"] == {
+        "[('lg', 1), ('lg', 2)]": {"accent": "hp_st_accent_3", "objects": ["lg"]}
+    }
 
 
 def test_style_ligand_bad_arguments_change_nothing(monkeypatch):

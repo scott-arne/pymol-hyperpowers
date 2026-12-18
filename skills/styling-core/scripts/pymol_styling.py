@@ -1287,6 +1287,7 @@ def style_clear(obj: str, quiet: str = "0") -> None:
     notes += restore_object(cmd, record, name) if name in record["objects"] else []
     record["objects"].pop(name, None)
     notes += delete_owned(cmd, record, name)
+    _drop_accents(record, name, outputs)
     write_record(cmd, record)
     _print_lines(notes)
     if present and not silent:
@@ -1581,14 +1582,38 @@ def preset_settings(preset: str, ortho: bool, fov: float) -> dict[str, object]:
     return {**PRESETS[preset], "orthoscopic": 1 if ortho else 0, "field_of_view": fov}
 
 
-def note_on_screen(record: dict[str, Any], names: Iterable[str]) -> None:
-    """Record colours a command put on screen, so that ligand accents are chosen against them.
+def note_on_screen(record: dict[str, Any], names: Iterable[str], owner: str) -> None:
+    """Record the colours a command put on screen for one object, so that ligand accents are chosen against them.
+
+    Keeping them per owner lets a later styling of the same object replace its colours, and lets
+    ``style_clear`` drop them.
 
     :param record: The styling record, as held by a transaction.
-    :param names: ``hp_st_`` colour names; ones already noted are skipped.
+    :param names: ``hp_st_`` colour names; they replace the owner's earlier ones.
+    :param owner: The object, or output object, that shows the colours.
     """
-    shown: list[str] = record["accents"].setdefault("on_screen", [])
-    shown.extend(n for n in dict.fromkeys(names) if n not in shown)
+    record["accents"].setdefault("on_screen", {})[owner] = list(dict.fromkeys(names))
+
+
+def ligand_key(cmd: Any, selection: str) -> tuple[str, list[str]]:  # noqa: ANN401
+    """Identify a ligand by its atoms.
+
+    :param cmd: The PyMOL command module.
+    :param selection: The ligand selection.
+    :returns: The sorted ``cmd.index`` atoms as a string, and the sorted names of the objects they lie in.
+    """
+    atoms = sorted(cmd.index(selection))
+    return str(atoms), sorted({obj for obj, _ in atoms})
+
+
+def _drop_accents(record: dict[str, Any], target: str, outputs: Collection[str]) -> None:
+    """Forget the on-screen colours of ``target`` and its outputs, and the accents of ligands lying in ``target``."""
+    on_screen = record["accents"].get("on_screen", {})
+    for owner in (target, *outputs):
+        on_screen.pop(owner, None)
+    taken = record["accents"].get("taken", {})
+    for key in [k for k, v in taken.items() if target in v["objects"]]:
+        del taken[key]
 
 
 def style_scene(preset: str = "publication", ortho: str = "0", fov: str = "20", quiet: str = "0") -> None:
@@ -1644,7 +1669,7 @@ def style_chains(obj: str, palette: str = "Light", quiet: str = "0") -> dict[str
             cmd.color(name, f"{chain_sel} and elem C")
             tx.set_atoms("cartoon_color", name, chain_sel)
             tx.set_atoms("surface_color", name, chain_sel)
-        note_on_screen(tx.record, colours.values())
+        note_on_screen(tx.record, colours.values(), target)
     if repeated:
         print(f"style_chains: palette repeats for chains {', '.join(repeated)}")
     if not silent:
@@ -1672,11 +1697,13 @@ def style_ligand(selection: str, accent: str = "", radius: str = "0.22", quiet: 
     if cmd.count_atoms(sel) == 0:
         raise CmdException(f"selection matches no atoms: {selection}")
     with Transaction(cmd) as tx:
-        shown = tx.record["accents"].setdefault("on_screen", [])
-        taken: list[str] = tx.record["accents"].setdefault("taken", [])
-        name = chosen or choose_accent([COLOURS[n] for n in shown], taken)
-        if name not in taken:
-            taken.append(name)
+        key, objects = ligand_key(cmd, sel)
+        shown = {n for names in tx.record["accents"].setdefault("on_screen", {}).values() for n in names}
+        taken: dict[str, Any] = tx.record["accents"].setdefault("taken", {})
+        # The same atoms styled again keep their accent: only the other ligands' accents are excluded.
+        others = {v["accent"] for k, v in taken.items() if k != key}
+        name = chosen or choose_accent([COLOURS[n] for n in shown], others)
+        taken[key] = {"accent": name, "objects": objects}
         tx.save_atoms(sel)
         cmd.color(name, f"{sel} and elem C")
         tx.set_bonds("stick_radius", r, sel)

@@ -238,6 +238,9 @@ class StubCmd:
     def count_atoms(self, selection, *args, **kwargs):
         return self._record("count_atoms", (selection, *args), kwargs, lambda: len(self._resolve(selection)))
 
+    def index(self, selection, *args, **kwargs):
+        return self._record("index", (selection, *args), kwargs, lambda: list(self._resolve(selection)))
+
     def select(self, name, selection="", *args, **kwargs):
         def act():
             keys = self._resolve(selection)
