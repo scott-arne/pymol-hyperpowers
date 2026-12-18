@@ -305,6 +305,24 @@ def _is_empty(record: dict[str, Any]) -> bool:
     return not (record["baseline"] or record["objects"] or record["owned"])
 
 
+def ensure_session(cmd: Any) -> bool:  # noqa: ANN401
+    """Start an empty record when the session was reinitialized after the record was written.
+
+    ``reinitialize`` deletes every object and every ``hp_st_`` colour but leaves
+    ``cmd._pymol.session``, so a missing colour means the record describes objects that are gone.
+    Loading a .pse brings back both its colours and its record, so a loaded session keeps its record.
+    Once the colours are defined again, later calls in the same command change nothing.
+
+    :param cmd: The PyMOL command module.
+    :returns: ``True`` when a colour was missing and the colours and an empty record were written.
+    """
+    if all(cmd.get_color_index(name) != -1 for name in COLOURS):
+        return False
+    define_colours(cmd)
+    write_record(cmd, _empty_record())
+    return True
+
+
 # PyMOL setting types whose ``get_setting_tuple`` value round-trips exactly through ``cmd.set``:
 # boolean, int and float. Colours and strings are kept as ``cmd.get`` text instead, because a
 # colour's index need not mean the same colour in the session a saved .pse is loaded into.
@@ -1248,6 +1266,7 @@ def style_reset(quiet: str = "0") -> None:
     :raises CmdException: When ``quiet`` is not 0 or 1, or the record is from a newer script.
     """
     cmd = _cmd()
+    ensure_session(cmd)
     silent = parse_flag(quiet, "quiet")
     record = read_record(cmd)
     copies = copied_atom_records(cmd, record)
@@ -1281,6 +1300,7 @@ def style_clear(obj: str, quiet: str = "0") -> None:
     :raises CmdException: When ``quiet`` is not 0 or 1, or the record is from a newer script.
     """
     cmd = _cmd()
+    ensure_session(cmd)
     silent = parse_flag(quiet, "quiet")
     name = str(obj).strip()
     record = read_record(cmd)
@@ -1311,8 +1331,13 @@ def style_clear(obj: str, quiet: str = "0") -> None:
 # Screen-space rotations tried by ``best_rotation``.
 FRAME_X_STEPS = tuple(range(0, 360, 15))
 FRAME_Y_STEPS = (-30, -15, 0, 15, 30)
+# In site mode the front plane removes foreground the framing search does not score. Where it cuts a
+# cartoon, the cut faces show ``ray_interior_color``, which every scene preset sets to a light grey.
 SITE_FRONT_CLIP = 3.0
 SITE_REAR_CLIP = 12.0
+# style_frame's default image size, at which style_complex frames and so measures the ligand's coverage.
+FRAME_WIDTH = 900
+FRAME_HEIGHT = 640
 FIT_CLIP_MARGIN = 5.0
 FIT_MIN_HALF_EXTENT = 2.0
 
@@ -1359,6 +1384,59 @@ def rotate_xy(points: Sequence[Vec], x_deg: float, y_deg: float) -> list[Vec]:
         y1, z1 = y * cx - z * sx, y * sx + z * cx
         rotated.append((x * cy + z1 * sy, y1, -x * sy + z1 * cy))
     return rotated
+
+
+def in_image(view: Sequence[float], c: Vec, fov_deg: float, aspect: float, *, ortho: bool = False) -> bool:
+    """Tell whether a camera-space point lies in front of the camera and projects inside the image.
+
+    :param view: The 18-number view the point was computed with.
+    :param c: A camera-space point, from :func:`to_camera`.
+    :param fov_deg: Vertical field of view in degrees.
+    :param aspect: Image width divided by height.
+    :param ortho: ``True`` for PyMOL's ``orthoscopic`` camera, whose image is as tall at every depth
+        as the perspective image at the origin of rotation.
+    :returns: ``True`` when the projection of the point falls within the image.
+    """
+    # The camera sits view[9:12] from the origin of rotation and looks down -z.
+    depth = -(c[2] + view[11])
+    if depth <= 0:
+        return False
+    half_height = (abs(view[11]) if ortho else depth) * math.tan(math.radians(fov_deg) / 2.0)
+    return abs(c[0] + view[9]) <= half_height * aspect and abs(c[1] + view[10]) <= half_height
+
+
+def kept_by_view(view: Sequence[float], c: Vec, fov_deg: float, aspect: float, *, ortho: bool = False) -> bool:
+    """Tell whether a camera-space point is drawn: inside the image and between the clip planes.
+
+    :param view: The 18-number view the point was computed with.
+    :param c: A camera-space point, from :func:`to_camera`.
+    :param fov_deg: Vertical field of view in degrees.
+    :param aspect: Image width divided by height.
+    :param ortho: ``True`` for PyMOL's ``orthoscopic`` camera.
+    :returns: ``True`` when neither the image border nor a clip plane removes the point.
+    """
+    depth = -(c[2] + view[11])
+    return in_image(view, c, fov_deg, aspect, ortho=ortho) and view[15] <= depth <= view[16]
+
+
+def to_focal_plane(view: Sequence[float], c: Vec, *, ortho: bool = False) -> Vec:
+    """Move a camera-space point along its line of sight onto the plane through the origin of rotation.
+
+    Points that share a screen position then share x and y, so on-screen distances read in angstroms
+    at the origin's depth. The depth z is kept, for nearer-the-camera tests.
+
+    :param view: The 18-number view the point was computed with.
+    :param c: A camera-space point, from :func:`to_camera`.
+    :param ortho: ``True`` for PyMOL's ``orthoscopic`` camera, whose lines of sight are parallel.
+    :returns: The projected point.
+    """
+    depth = -(c[2] + view[11])
+    # A point at or behind the camera has no projection, and lies behind every point drawn, so
+    # leaving it in place cannot make it covered.
+    if ortho or depth <= 0:
+        return c
+    scale = abs(view[11]) / depth
+    return ((c[0] + view[9]) * scale - view[9], (c[1] + view[10]) * scale - view[10], c[2])
 
 
 def covered_fraction(focus: Sequence[Vec], context: Sequence[Vec], radius: float = 1.5) -> float:
@@ -1486,6 +1564,7 @@ def style_fit(selection: str, width: str = "900", height: str = "640", margin: s
     :raises CmdException: When an argument is invalid or the selection holds no atoms.
     """
     cmd = _cmd()
+    ensure_session(cmd)
     w = parse_number(width, "width", 1)
     h = parse_number(height, "height", 1)
     m = parse_number(margin, "margin", 0)
@@ -1508,6 +1587,8 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
 ) -> float:
     """Orient the camera for the clearest view of a selection and fit it to the image.
 
+    In ``site`` mode the front clip plane goes 3 A in front of the focus and the rear plane 12 A behind it.
+
     :param focus: The selection to show.
     :param mode: ``site`` to fit the focus plus ``buffer``; ``overview`` to fit the whole object.
     :param context: Selection that may hide the focus. Empty for the polymer backbone near the focus,
@@ -1520,6 +1601,7 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     :raises CmdException: When an argument is invalid or the focus holds no atoms.
     """
     cmd = _cmd()
+    ensure_session(cmd)
     kind = parse_choice(mode, "mode", ("site", "overview"))
     pad = parse_number(buffer, "buffer", 0)
     w = parse_number(width, "width", 1)
@@ -1602,6 +1684,7 @@ def style_tidy_ss(selection: str, min_len: str = "4") -> int:
     :raises CmdException: When an argument is invalid; nothing is changed.
     """
     cmd = _cmd()
+    ensure_session(cmd)
     shortest = int(_whole_pixels(parse_number(min_len, "min_len", 1), "min_len"))
     if cmd.count_atoms(f"({str(selection).strip()})") == 0:
         raise CmdException(f"selection matches no atoms: {selection}")
@@ -1764,6 +1847,7 @@ def style_render(  # noqa: PLR0917  # PyMOL passes command arguments positionall
     :raises CmdException: When an argument is invalid; nothing is changed.
     """
     cmd = _cmd()
+    ensure_session(cmd)
     resolution = parse_number(dpi, "dpi", 1)
     clear = parse_flag(transparent, "transparent")
     fixed_gain = _outline_override(outline)
@@ -1834,6 +1918,7 @@ def style_blur(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     :raises CmdException: When an argument is invalid or the estimate exceeds the budget.
     """
     cmd = _cmd()
+    ensure_session(cmd)
     count = int(_whole_pixels(parse_number(samples, "samples", 2), "samples"))
     spread = parse_number(aperture, "aperture", 0)
     limit = parse_number(budget, "budget", 0)
@@ -1905,6 +1990,8 @@ _PRESET_ROWS: tuple[tuple[str, tuple[object, object, object, object, object]], .
     ("cartoon_fancy_helices", (1,) * 5),
     ("transparency", (0,) * 5),
     ("valence", (1,) * 5),
+    # The faces a clip plane cuts through a cartoon, black by default.
+    ("ray_interior_color", ("hp_st_gray70",) * 5),
 )
 PRESETS: dict[str, dict[str, object]] = {
     name: {key: values[column] for key, values in _PRESET_ROWS} for column, name in enumerate(_PRESET_NAMES)
@@ -1918,7 +2005,7 @@ def preset_settings(preset: str, ortho: bool, fov: float) -> dict[str, object]:
     :param preset: A key of ``PRESETS``.
     :param ortho: Whether to use an orthographic projection.
     :param fov: Field of view in degrees.
-    :returns: The preset's 22 keys plus ``orthoscopic`` and ``field_of_view``.
+    :returns: The preset's 23 keys plus ``orthoscopic`` and ``field_of_view``.
     """
     return {**PRESETS[preset], "orthoscopic": 1 if ortho else 0, "field_of_view": fov}
 
@@ -1967,6 +2054,7 @@ def style_scene(preset: str = "publication", ortho: str = "0", fov: str = "20", 
     :raises CmdException: When an argument is invalid; nothing is changed.
     """
     cmd = _cmd()
+    ensure_session(cmd)
     name = parse_choice(preset, "preset", _PRESET_NAMES)
     use_ortho = parse_flag(ortho, "ortho")
     angle = parse_number(fov, "fov", 1, 179)
@@ -1995,6 +2083,7 @@ def style_chains(obj: str, palette: str = "Light", quiet: str = "0") -> dict[str
     :raises CmdException: When ``obj`` is not a molecule or an argument is invalid; nothing is changed.
     """
     cmd = _cmd()
+    ensure_session(cmd)
     target = str(obj).strip()
     require_molecule(cmd, target)
     palette_names(palette)
@@ -2029,6 +2118,7 @@ def style_ligand(selection: str, accent: str = "", radius: str = "0.22", quiet: 
     :raises CmdException: When an argument is invalid or the selection holds no atoms; nothing is changed.
     """
     cmd = _cmd()
+    ensure_session(cmd)
     sel = f"({str(selection).strip()})"
     chosen = parse_choice(accent, "accent", ACCENTS) if str(accent).strip() else ""
     r = parse_number(radius, "radius")
@@ -2053,19 +2143,47 @@ def style_ligand(selection: str, accent: str = "", radius: str = "0.22", quiet: 
     return name
 
 
-# The spec's triggers for a transparent cartoon in ``style_complex``.
+# The spec's trigger for a transparent cartoon in ``style_complex``.
 AUTO_COVERED_LIMIT = 0.30
-AUTO_RESIDUE_LIMIT = 12
 
 
-def auto_transparency(covered: float, site_residues: int) -> float:
+def auto_transparency(covered: float) -> float:
     """Choose the cartoon transparency from how much of the ligand the view leaves covered.
 
-    :param covered: The covered fraction of the ligand, from ``style_frame``.
-    :param site_residues: The number of residues in the site.
-    :returns: 0.35 when more than 30% is covered or the site has more than 12 residues, else 0.0.
+    :param covered: The covered fraction of the ligand, from :func:`ligand_coverage`.
+    :returns: 0.35 when more than 30% is covered, else 0.0.
     """
-    return 0.35 if covered > AUTO_COVERED_LIMIT or site_residues > AUTO_RESIDUE_LIMIT else 0.0
+    return 0.35 if covered > AUTO_COVERED_LIMIT else 0.0
+
+
+def ligand_coverage(cmd: Any, ligand: str) -> float:  # noqa: ANN401
+    """Return the share of ligand atoms that the protein backbone covers in the current view.
+
+    A ligand atom is covered when a backbone atom (``N``, ``CA``, ``C`` or ``O`` of the protein in the
+    ligand's object, pocket residues included, as the cartoon draws them) lies within 1.5 A of it on
+    screen and nearer the camera. Screen distances are measured at the depth of the origin of
+    rotation, under the perspective or ``orthoscopic`` camera the session uses. Only backbone atoms
+    the view keeps count: inside the image and between the clip planes. Unlike ``style_frame``'s
+    context this includes the pocket, as a transparent cartoon only helps where cartoon covers the
+    ligand.
+
+    The image is taken at ``style_frame``'s default size, 900 x 640, the size at which
+    ``style_complex`` frames, not at the viewport's aspect.
+
+    :param cmd: The PyMOL command module.
+    :param ligand: The ligand selection.
+    :returns: A fraction from 0 to 1; 0 when the ligand holds no atoms.
+    """
+    view = list(cmd.get_view())
+    fov = float(cmd.get("field_of_view"))
+    # PyMOL answers "on" or "off" for a boolean setting.
+    ortho = str(cmd.get("orthoscopic")).lower() in {"on", "1"}
+    aspect = FRAME_WIDTH / FRAME_HEIGHT
+    backbone = f"(byobj ({ligand})) and polymer.protein and name N+CA+C+O"
+    cams = (to_camera(view, p) for p in _coords(cmd, backbone))
+    kept = [to_focal_plane(view, c, ortho=ortho) for c in cams if kept_by_view(view, c, fov, aspect, ortho=ortho)]
+    focus = [to_focal_plane(view, to_camera(view, p), ortho=ortho) for p in _coords(cmd, f"({ligand})")]
+    return covered_fraction(focus, kept)
 
 
 def water_selection(lig: str, site: str) -> str:
@@ -2122,13 +2240,15 @@ def style_complex(  # noqa: PLR0917  # PyMOL passes command arguments positional
     :param site: The pocket selection; empty for the protein residues within 4 A of the ligand.
     :param chains: ``1`` to colour each chain from ``palette`` instead of grey.
     :param palette: ``Light``, ``Muted``, ``Tint`` or ``Bright``, used with ``chains=1``.
-    :param transparency: ``auto``, or a cartoon transparency from 0 to 1.
+    :param transparency: ``auto`` to decide from :func:`ligand_coverage` after framing (0 without
+        framing), or a cartoon transparency from 0 to 1.
     :param frame: ``1`` to frame the ligand with ``style_frame``.
     :param quiet: ``1`` to skip the summary lines.
     :returns: ``accent``, ``transparency``, ``covered``, ``waters`` and ``site_residues``.
     :raises CmdException: When an argument is invalid or a selection holds no atoms; nothing is changed.
     """
     cmd = _cmd()
+    ensure_session(cmd)
     ligand = str(lig).strip()
     if not ligand:
         raise CmdException("lig must not be empty")
@@ -2143,22 +2263,17 @@ def style_complex(  # noqa: PLR0917  # PyMOL passes command arguments positional
         raise CmdException(f"site selects no atoms: {pocket}")
     residues: set[tuple[object, ...]] = set()
     cmd.iterate(f"({pocket})", "residues.add((model, segi, chain, resi, resn))", space={"residues": residues})
-    covered = style_frame(ligand, "site", quiet="1") if do_frame else 0.0
+    covered = 0.0
+    if do_frame:
+        style_frame(ligand, "site", quiet="1")
+        covered = ligand_coverage(cmd, ligand)
     if fixed is not None:
         chosen, reason = fixed, "set by the transparency argument"
     else:
-        chosen = auto_transparency(covered, len(residues))
-        pct, count = f"{AUTO_COVERED_LIMIT * 100:.0f}%", AUTO_RESIDUE_LIMIT
-        over_covered, over_residues = covered > AUTO_COVERED_LIMIT, len(residues) > AUTO_RESIDUE_LIMIT
-        if over_covered and over_residues:
-            limits = f"above the {pct} coverage and {count} residue limits"
-        elif over_covered:
-            limits = f"above the {pct} coverage limit"
-        elif over_residues:
-            limits = f"above the {count} residue limit"
-        else:
-            limits = f"within the {pct} and {count} residue limits"
-        reason = f"{covered * 100:.0f}% of the ligand covered and {len(residues)} site residues ({limits})"
+        chosen = auto_transparency(covered)
+        side = "above" if covered > AUTO_COVERED_LIMIT else "within"
+        limit = f"{AUTO_COVERED_LIMIT * 100:.0f}%"
+        reason = f"{covered * 100:.0f}% of the ligand covered ({side} the {limit} coverage limit)"
     waters = water_selection(ligand, pocket)
     protein = f"({obj}) and polymer.protein"
     # Every object that holds a ligand or site atom, as the bridging query is not limited to one.
@@ -2207,6 +2322,7 @@ def style_grid(objs: str, chains: str = "0") -> None:
         nothing is changed.
     """
     cmd = _cmd()
+    ensure_session(cmd)
     names = list(dict.fromkeys(str(objs).split()))
     if not names:
         raise CmdException("objs must name at least one object")
@@ -2230,7 +2346,8 @@ try:
 except ImportError:
     pass
 else:
-    define_colours(_pymol_cmd)
+    # A load after ``reinitialize`` must not keep the old record either.
+    ensure_session(_pymol_cmd)
     _pymol_cmd.extend("style_reset", style_reset)
     _pymol_cmd.extend("style_clear", style_clear)
     _pymol_cmd.extend("style_frame", style_frame)

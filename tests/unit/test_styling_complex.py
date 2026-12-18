@@ -1,5 +1,7 @@
 """Tests for style_complex and style_grid."""
 
+import inspect
+
 import pytest
 
 from support.styling import AtomProperties, StubCmd, install_stub, load_script
@@ -94,11 +96,9 @@ def queries(stub):
     return found
 
 
-@pytest.mark.parametrize(
-    ("covered", "residues", "expected"), [(0.30, 12, 0.0), (0.31, 0, 0.35), (0.0, 13, 0.35), (0.0, 0, 0.0)]
-)
-def test_auto_transparency(covered, residues, expected):
-    assert load_script().auto_transparency(covered, residues) == expected
+@pytest.mark.parametrize(("covered", "expected"), [(0.30, 0.0), (0.31, 0.35), (0.0, 0.0), (1.0, 0.35)])
+def test_auto_transparency(covered, expected):
+    assert load_script().auto_transparency(covered) == expected
 
 
 def test_water_selection_text():
@@ -170,12 +170,12 @@ def _grow_site(stub):
         stub.selections[SITE].append(("m", i))
 
 
-def test_auto_transparency_from_site_size(monkeypatch):
+def test_a_large_site_alone_keeps_the_cartoon_opaque(monkeypatch):
     m, stub = complex_stub(monkeypatch)
     _grow_site(stub)
     result = m.style_complex(LIG, frame="0", quiet="1")
     assert result["site_residues"] == 14
-    assert result["transparency"] == 0.35
+    assert result["transparency"] == 0.0
 
 
 def test_auto_transparency_is_reported(monkeypatch, capsys):
@@ -185,29 +185,129 @@ def test_auto_transparency_is_reported(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize(
-    ("covered", "big_site", "chosen", "reason"),
+    ("covered", "chosen", "reason"),
     [
-        (0.5, False, "0.35", "above the 30% coverage limit"),
-        (0.1, True, "0.35", "above the 12 residue limit"),
-        (0.5, True, "0.35", "above the 30% coverage and 12 residue limits"),
-        (0.1, False, "0", "within the 30% and 12 residue limits"),
+        (0.5, "0.35", "above the 30% coverage limit"),
+        (0.1, "0", "within the 30% coverage limit"),
+        (0.30, "0", "within the 30% coverage limit"),
     ],
 )
-def test_auto_transparency_reason_names_the_limits_exceeded(  # noqa: PLR0917  # pytest fixtures and parameters
-    monkeypatch, capsys, covered, big_site, chosen, reason
-):
+def test_auto_transparency_reason_names_the_coverage_limit(monkeypatch, capsys, covered, chosen, reason):
     m, stub = complex_stub(monkeypatch)
-    if big_site:
-        _grow_site(stub)
-    # The stub cannot frame, so the covered share style_frame would report is supplied directly.
-    monkeypatch.setattr(m, "style_frame", lambda *args, **kwargs: covered)
-    m.style_complex(LIG)
-    residues = 14 if big_site else 1
-    line = (
-        f"style_complex: cartoon transparency {chosen}, {covered * 100:.0f}% of the ligand covered"
-        f" and {residues} site residues ({reason})\n"
+    # A large site must not change the choice or the reason.
+    _grow_site(stub)
+    # The stub cannot frame, so the share ligand_coverage would measure is supplied directly, and
+    # style_frame's own covered fraction, which must not decide, is set to the opposite side.
+    monkeypatch.setattr(m, "style_frame", lambda *args, **kwargs: 1.0 - covered)
+    monkeypatch.setattr(m, "ligand_coverage", lambda cmd, ligand: covered)
+    result = m.style_complex(LIG)
+    out = capsys.readouterr().out
+    line = f"style_complex: cartoon transparency {chosen}, {covered * 100:.0f}% of the ligand covered ({reason})\n"
+    assert line in out
+    assert "14 site residues" in out
+    assert result["covered"] == covered
+
+
+# The protein backbone of the ligand's object, pocket included, as ligand_coverage selects it.
+BACKBONE = f"(byobj ({LIG})) and polymer.protein and name N+CA+C+O"
+VIEW = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -50, 0, 0, 0, 40, 60, 0]
+
+
+def coverage_stub(monkeypatch, backbone_coord):
+    """``complex_stub`` with a camera, and a pocket backbone atom (index 10) at ``backbone_coord``.
+
+    The view looks down -z from 50 A with clip planes at 40 and 60 A, so z = 3 lies inside the slab.
+    """
+    m, stub = complex_stub(monkeypatch)
+    stub.atoms.append(_atom("m", 10, "C", "CA", "ALA", backbone_coord) | {"p": AtomProperties()})
+    stub.selections[SITE].append(("m", 10))
+    stub.selections[BACKBONE] = [("m", 1), ("m", 2), ("m", 10)]
+    stub.settings["field_of_view"] = 20.0
+    stub.view = list(VIEW)
+    stub.get_view = lambda *args, **kwargs: tuple(stub.view)
+    stub.get_state = lambda *args, **kwargs: 1
+    stub.get_coords = lambda selection, *args, **kwargs: [a["coord"] for a in stub._selected_atoms(selection)] or None
+    # The framing context leaves the pocket out, so style_frame alone would find nothing covered.
+    monkeypatch.setattr(m, "style_frame", lambda *args, **kwargs: 0.0)
+    return m, stub
+
+
+def test_transparency_counts_pocket_backbone(monkeypatch):
+    # In front of all three ligand atoms (3, 0, 0), (4, 0, 0) and (4, 1, 0), within 1.5 A on screen.
+    m, _stub = coverage_stub(monkeypatch, (3.5, 0.3, 3.0))
+    result = m.style_complex(LIG, quiet="1")
+    assert result["covered"] == 1.0
+    assert result["transparency"] == 0.35
+
+
+def test_transparency_ignores_backbone_the_view_removes(monkeypatch):
+    # Over the ligand on screen, but 35 A from the camera, in front of the front clip plane.
+    m, _stub = coverage_stub(monkeypatch, (3.5, 0.3, 15.0))
+    result = m.style_complex(LIG, quiet="1")
+    assert result["covered"] == 0.0
+    assert result["transparency"] == 0.0
+
+
+# Camera 50 A from the origin with a 20 degree field of view and clip planes at 1 and 100 A, so every
+# atom below lies inside the slab and inside the 900 x 640 image.
+WIDE_SLAB_VIEW = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -50, 0, 0, 0, 1, 100, 0]
+OFF_AXIS_LIGAND = (4.0, 0.0, 0.0)
+# 20 A nearer the camera than the ligand, with the ligand's camera-space x and y.
+SAME_XY_BACKBONE = (4.0, 0.0, 20.0)
+# 30 A from the camera against the ligand's 50 A, so x = 4 * 30 / 50 projects onto the ligand.
+PROJECTED_BACKBONE = (2.4, 0.0, 20.0)
+
+
+def projection_coverage(backbone_coord, orthoscopic):
+    """Measure ``ligand_coverage`` for the off-axis ligand atom and one backbone atom."""
+    stub = StubCmd(
+        atoms=[
+            _atom("m", 1, "C", "C1", "MK1", OFF_AXIS_LIGAND),
+            _atom("m", 2, "C", "CA", "ALA", backbone_coord),
+        ],
+        objects={"m": "object:molecule"},
+        selections={LIG: [("m", 1)], BACKBONE: [("m", 2)]},
+        settings={"field_of_view": 20.0, "orthoscopic": orthoscopic},
+        view=list(WIDE_SLAB_VIEW),
     )
-    assert line in capsys.readouterr().out
+    stub.get_view = lambda *args, **kwargs: tuple(stub.view)
+    stub.get_state = lambda *args, **kwargs: 1
+    stub.get_coords = lambda selection, *args, **kwargs: [a["coord"] for a in stub._selected_atoms(selection)] or None
+    return load_script().ligand_coverage(stub, LIG)
+
+
+def test_coverage_uses_projected_positions_off_axis():
+    # Under perspective the nearer atom with equal x and y lands 2.7 A from the ligand on the focal
+    # plane, and the atom at x = 2.4, 1.6 A away in raw x, lands on it.
+    assert projection_coverage(SAME_XY_BACKBONE, "off") == 0.0
+    assert projection_coverage(PROJECTED_BACKBONE, "off") == 1.0
+
+
+def test_coverage_orthoscopic_compares_raw_positions():
+    assert projection_coverage(SAME_XY_BACKBONE, "on") == 1.0
+    assert projection_coverage(PROJECTED_BACKBONE, "on") == 0.0
+
+
+@pytest.mark.parametrize(
+    ("point", "perspective", "orthoscopic"),
+    [
+        # 30 A from the camera: perspective shows 5.3 A above the axis, orthoscopic 8.8 A at every depth.
+        ((0.0, 7.0, 20.0), False, True),
+        # 70 A from the camera: perspective shows 12.3 A above the axis.
+        ((0.0, 10.0, -20.0), True, False),
+    ],
+)
+def test_in_image_orthoscopic(point, perspective, orthoscopic):
+    m = load_script()
+    aspect = m.FRAME_WIDTH / m.FRAME_HEIGHT
+    assert m.in_image(WIDE_SLAB_VIEW, point, 20.0, aspect) is perspective
+    assert m.in_image(WIDE_SLAB_VIEW, point, 20.0, aspect, ortho=True) is orthoscopic
+
+
+def test_ligand_coverage_projects_at_the_frame_size():
+    m = load_script()
+    params = inspect.signature(m.style_frame).parameters
+    assert (str(m.FRAME_WIDTH), str(m.FRAME_HEIGHT)) == (params["width"].default, params["height"].default)
 
 
 def test_ligand_spanning_objects_is_refused(monkeypatch):

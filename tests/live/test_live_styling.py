@@ -42,6 +42,7 @@ style_render = cmd.keyword["style_render"][0]
 style_blur = cmd.keyword["style_blur"][0]
 style_scene = cmd.keyword["style_scene"][0]
 style_chains = cmd.keyword["style_chains"][0]
+style_ligand = cmd.keyword["style_ligand"][0]
 style_complex = cmd.keyword["style_complex"][0]
 interactions = cmd.keyword["interactions"][0]
 interactions_clear = cmd.keyword["interactions_clear"][0]
@@ -164,6 +165,25 @@ def test_record_survives_pse_round_trip(tmp_path: Path) -> None:
     r = probe(tmp_path, BODY_PSE)
     assert r["ambient"] == r["ambient_before"]
     assert r["loaded"] != r["ambient_before"]
+
+
+BODY_REINIT = """
+cmd.load(HSG, "hsg")
+first = style_ligand("resn MK1", quiet="1")
+# reinitialize deletes the objects and the hp_st_ colours but keeps cmd._pymol.session.
+cmd.reinitialize()
+cmd.load(HSG, "again")
+try:
+    second, error = style_ligand("resn MK1", quiet="1"), ""
+except Exception as exc:
+    second, error = None, str(exc)
+emit({"first": first, "second": second, "error": error, "objects": sorted(G["read_record"](cmd)["objects"])})
+"""
+
+
+def test_reinitialize_then_style_again(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_REINIT)
+    assert r == {"first": "hp_st_accent_1", "second": "hp_st_accent_1", "error": "", "objects": ["again"]}
 
 
 # --- Interactions and styling, in either order ---------------------------------------------------
@@ -439,6 +459,53 @@ def test_close_range_outlines_stay_visible(tmp_path: Path) -> None:
     assert r["loop_radius"] == pytest.approx(0.2), r
 
 
+# The site front clip plane cuts the cartoon 3 A in front of the ligand. The cut faces show
+# ray_interior_color, light grey from the preset, instead of PyMOL's black patches.
+BODY_CUT_FACES = """
+import numpy as np
+from PIL import Image
+
+cmd.load(HSG, "hsg")
+prep("MK1")
+cmd.viewport(900, 600)
+style_scene(quiet="1")
+# An opaque cartoon: a transparent one lightens the cut inside, so the patches would read grey.
+result = style_complex("lig", transparency="0", quiet="1")
+INTERIOR
+out = os.path.join(OUT, "site.png")
+width, height = style_render(out)
+view = cmd.get_view()
+to_camera = G["to_camera"]
+nearest = min(-(to_camera(view, p)[2] + view[11]) for p in cmd.get_coords("lig").tolist())
+img = np.asarray(Image.open(out).convert("RGB"), dtype=float) / 255.0
+dark = img.mean(axis=2) < 0.1
+rows, cols = dark.shape
+padded = np.pad(dark, 3)
+patch = np.ones_like(dark)
+for dy in range(7):
+    for dx in range(7):
+        patch &= padded[dy:dy + rows, dx:dx + cols]
+emit({
+    "size": [width, height],
+    "front": view[15],
+    "nearest": nearest,
+    "interior": cmd.get("ray_interior_color"),
+    "patch_fraction": float(patch.mean()),
+    "transparency": result["transparency"],
+})
+"""
+
+
+def test_close_render_has_no_black_cut_faces(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_CUT_FACES.replace("INTERIOR", ""), timeout=300)
+    assert r["size"] == [999, 666]
+    assert r["transparency"] == 0.0
+    assert r["interior"] == "hp_st_gray70", r
+    assert r["front"] == pytest.approx(r["nearest"] - 3.0, abs=1e-3), r
+    # PyMOL's black cut faces covered 0.18% of this image.
+    assert r["patch_fraction"] < 0.001, r
+
+
 # style_complex frames at style_frame's 900 x 640 default; styling-complexes re-frames for the final size.
 BODY_REFRAME = """
 import math
@@ -450,6 +517,7 @@ cmd.viewport(900, 600)
 style_scene(quiet="1")
 result = style_complex("lig", quiet="1")
 transparency = float(cmd.get("cartoon_transparency", "hsg"))
+rotation = list(cmd.get_view())[:9]
 reported = style_frame("lig", "site", width="1200", height="1200", quiet="1")
 context = (
     "polymer and name N+CA+C+O and "
@@ -480,6 +548,8 @@ emit({
     "complex_transparency": result["transparency"],
     "transparency": transparency,
     "transparency_after": float(cmd.get("cartoon_transparency", "hsg")),
+    "rotation": rotation,
+    "rotation_after": list(cmd.get_view())[:9],
     "reported": reported,
     "recomputed": G["covered_fraction"](f, c),
     "pixels": pixels,
@@ -495,8 +565,11 @@ def test_reframe_for_a_square_render_after_complex(tmp_path: Path) -> None:
     assert r["size"] == [1200, 1200]
     assert r["returned"] == r["size"]
     assert r["reported"] == pytest.approx(r["recomputed"], abs=1e-6)
+    # The flap backbone lies over MK1, so the cartoon turns transparent.
+    assert r["complex_covered"] > 0.30, r
+    assert r["complex_transparency"] == 0.35, r
     # The re-frame turns to the same view and leaves the transparency style_complex chose.
-    assert r["reported"] == pytest.approx(r["complex_covered"], abs=1e-6)
+    assert r["rotation_after"] == pytest.approx(r["rotation"], abs=1e-4)
     assert r["transparency"] == pytest.approx(r["complex_transparency"])
     assert r["transparency_after"] == pytest.approx(r["transparency"])
     outside = [p for p in r["pixels"] if not (0.0 <= p[0] <= 1200.0 and 0.0 <= p[1] <= 1200.0)]
@@ -585,6 +658,8 @@ emit({
     "changed": during != before,
     "after": state(),
     "waters": result["waters"],
+    "covered": result["covered"],
+    "transparency": result["transparency"],
     "expected_waters": bridging(),
     "visible_waters": sum(1 for reps in shown_waters if reps),
 })
@@ -597,3 +672,6 @@ def test_reps_colours_enabled_restored(tmp_path: Path) -> None:
     assert r["changed"]
     assert r["waters"] == r["expected_waters"]
     assert r["visible_waters"] == r["waters"]
+    # AQ4 sits in an open cleft: no backbone between the clip planes covers it, so the cartoon stays opaque.
+    assert r["covered"] <= 0.30, r
+    assert r["transparency"] == 0.0, r

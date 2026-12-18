@@ -162,6 +162,20 @@ def test_frame_site_sets_distance_and_clips(monkeypatch):
     assert view[16] == pytest.approx(distance + 12)
 
 
+def test_site_front_clip_is_three_angstroms_before_the_focus(monkeypatch):
+    m, stub = framing_stub(monkeypatch)
+    stub.objects = {"obj": "object:molecule"}
+    stub.enabled = {"obj"}
+    # An enabled atom 8 A in front of the focus and inside the image does not move the plane: the
+    # plane cuts it, and the cut faces show ray_interior_color.
+    stub.coords["obj"] = [*stub.coords["lig"], (0.0, 0.0, 8.0)]
+    m.style_frame("lig", quiet="1")
+    view = stub.view
+    distance = -view[11]
+    assert view[15] == pytest.approx(distance - 3)
+    assert view[16] == pytest.approx(distance + 12)
+
+
 def test_frame_prints_the_covered_percentage(monkeypatch, capsys):
     m, _stub = framing_stub(monkeypatch)
     m.style_frame("lig")

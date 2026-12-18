@@ -125,9 +125,12 @@ def test_script_imports_under_python_310_without_pymol():
 def test_colours_are_defined_when_the_script_loads_inside_pymol(monkeypatch):
     calls = []
     registered = {}
+    # A fresh session: no hp_st_ colour is defined yet.
     fake_cmd = types.SimpleNamespace(
         set_color=lambda name, rgb: calls.append((name, rgb)),
+        get_color_index=lambda name: -1,
         extend=registered.__setitem__,
+        _pymol=types.SimpleNamespace(session=types.SimpleNamespace()),
     )
     fake_pymol = types.SimpleNamespace(cmd=fake_cmd, CmdException=type("CmdException", (Exception,), {}))
     monkeypatch.setitem(sys.modules, "pymol", fake_pymol)
