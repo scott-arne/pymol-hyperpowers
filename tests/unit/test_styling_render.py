@@ -225,8 +225,7 @@ def test_blur_frames_are_removed_when_a_frame_fails(monkeypatch, tmp_path):
     assert any(n == "origin" for n, _, _ in stub.calls)
 
 
-def test_tidy_ss_flattens_short_runs_and_rebuilds(monkeypatch):
-    m = load_script()
+def _tidy_stub(monkeypatch, **kwargs):
     codes = "LHHHLSSSSL"
     atoms = []
     for i, code in enumerate(codes):
@@ -256,9 +255,16 @@ def test_tidy_ss_flattens_short_runs_and_rebuilds(monkeypatch):
         selections={
             ca: [("obj", a["index"]) for a in atoms if a["name"] == "CA"],
             f"byres ({ca})": [("obj", a["index"]) for a in atoms],
+            "nothing": [],
         },
+        **kwargs,
     )
     install_stub(monkeypatch, stub)
+    return load_script(), stub, atoms
+
+
+def test_tidy_ss_flattens_short_runs_and_rebuilds(monkeypatch):
+    m, stub, atoms = _tidy_stub(monkeypatch)
     assert m.style_tidy_ss("all") == 3
     assert "".join(a["ss"] for a in atoms if a["name"] == "CA") == "LLLLLSSSSL"
     assert "".join(a["ss"] for a in atoms if a["name"] == "C") == "LLLLLSSSSL"
@@ -266,3 +272,45 @@ def test_tidy_ss_flattens_short_runs_and_rebuilds(monkeypatch):
     assert m.style_tidy_ss("all", "2") == 0
     with pytest.raises(m.CmdException, match="min_len"):
         m.style_tidy_ss("all", "few")
+
+
+def test_tidy_ss_rolls_back_when_the_rebuild_fails(monkeypatch):
+    m, stub, atoms = _tidy_stub(monkeypatch, fail={"rebuild": 1})
+    record = m.read_record(stub)
+    with pytest.raises(m.CmdException, match="injected rebuild"):
+        m.style_tidy_ss("all")
+    assert "".join(a["ss"] for a in atoms) == "LL" + "HH" * 3 + "LL" + "SS" * 4 + "LL"
+    assert m.read_record(stub) == record
+
+
+def test_tidy_ss_rejects_an_empty_selection(monkeypatch):
+    m, _stub, _atoms = _tidy_stub(monkeypatch)
+    with pytest.raises(m.CmdException, match="nothing"):
+        m.style_tidy_ss("nothing")
+
+
+@pytest.mark.parametrize("text", ["inf", "-inf", "nan", "Infinity"])
+def test_non_finite_numbers_are_rejected(text):
+    m = load_script()
+    with pytest.raises(m.CmdException, match="width"):
+        m.parse_number(text, "width")
+
+
+def test_pixel_sizes_and_samples_must_be_whole_numbers(monkeypatch, tmp_path):
+    m, _stub = render_stub(monkeypatch)
+    with pytest.raises(m.CmdException, match="width"):
+        m.render_size("", "800.5", "", 300, 1.5)
+    with pytest.raises(m.CmdException, match="height"):
+        m.render_size("", "", "600.5px", 300, 1.5)
+    assert m.render_size("", "2.5in", "", 300, 1.5) == (750, 500)
+    with pytest.raises(m.CmdException, match="width"):
+        m.style_render(str(tmp_path / "f.png"), width="inf")
+    out = str(tmp_path / "b.png")
+    with pytest.raises(m.CmdException, match="samples"):
+        m.style_blur(out, samples="2.5")
+    with pytest.raises(m.CmdException, match="samples"):
+        m.style_blur(out, samples="inf")
+    with pytest.raises(m.CmdException, match="width"):
+        m.style_blur(out, width="800.5")
+    with pytest.raises(m.CmdException, match="height"):
+        m.style_blur(out, height="inf")

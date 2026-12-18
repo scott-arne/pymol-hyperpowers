@@ -226,7 +226,7 @@ def parse_number(value: object, name: str, low: float | None = None, high: float
         number = float(str(value).strip())
     except ValueError:
         raise CmdException(f"{name} must be a number, not {value!r}") from None
-    if math.isnan(number) or (low is not None and number < low) or (high is not None and number > high):
+    if not math.isfinite(number) or (low is not None and number < low) or (high is not None and number > high):
         bounds = [f">= {low:g}"] if low is not None else []
         bounds += [f"<= {high:g}"] if high is not None else []
         limits = f" {' and '.join(bounds)}" if bounds else ""
@@ -1596,6 +1596,8 @@ def style_tidy_ss(selection: str, min_len: str = "4") -> int:
     """
     cmd = _cmd()
     shortest = int(parse_number(min_len, "min_len", 1))
+    if cmd.count_atoms(f"({str(selection).strip()})") == 0:
+        raise CmdException(f"selection matches no atoms: {selection}")
     short = {key for run in residue_runs(cmd, selection) for key in short_segments(run, shortest)}
     if not short:
         return 0
@@ -1604,7 +1606,8 @@ def style_tidy_ss(selection: str, min_len: str = "4") -> int:
     with Transaction(cmd) as tx:
         tx.save_atoms(target)
         cmd.alter(target, "ss = 'L' if f'{model}/{chain}/{resi}' in short else ss", space={"short": short})
-    cmd.rebuild()
+        # Inside the transaction, so a failed rebuild puts the assignments back.
+        cmd.rebuild()
     return len(short)
 
 
@@ -1652,13 +1655,21 @@ def _pixels(value: float, unit: str, dpi: float) -> float:
     return value
 
 
+def _whole_pixels(value: float, name: str) -> float:
+    """Return ``value`` if it is a whole number, else raise for argument ``name``."""
+    if value != int(value):
+        raise CmdException(f"{name} must be a whole number, not {value:g}")
+    return value
+
+
 def _dimension(text: str, name: str, dpi: float) -> float:
     """Read ``600``, ``600px``, ``3.3in`` or ``89mm`` as pixels."""
     lowered = text.strip().lower()
     for unit in ("mm", "in", "px"):
         if lowered.endswith(unit):
-            return _pixels(parse_number(lowered[: -len(unit)], name, 0), unit, dpi)
-    return parse_number(lowered, name, 0)
+            number = parse_number(lowered[: -len(unit)], name, 0)
+            return _pixels(_whole_pixels(number, name) if unit == "px" else number, unit, dpi)
+    return _whole_pixels(parse_number(lowered, name, 0), name)
 
 
 def render_size(size: str, width: str, height: str, dpi: float, aspect: float) -> tuple[int, int]:
@@ -1797,13 +1808,13 @@ def style_blur(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     :raises CmdException: When an argument is invalid or the estimate exceeds the budget.
     """
     cmd = _cmd()
-    count = int(parse_number(samples, "samples", 2))
+    count = int(_whole_pixels(parse_number(samples, "samples", 2), "samples"))
     spread = parse_number(aperture, "aperture", 0)
     limit = parse_number(budget, "budget", 0)
     draft = parse_flag(preview, "preview")
     window_w, window_h = cmd.get_viewport()
-    w = int(parse_number(width, "width", 1)) if width.strip() else window_w
-    h = int(parse_number(height, "height", 1)) if height.strip() else window_h
+    w = int(_whole_pixels(parse_number(width, "width", 1), "width")) if width.strip() else window_w
+    h = int(_whole_pixels(parse_number(height, "height", 1), "height")) if height.strip() else window_h
     original = tuple(cmd.get_view())
     light = _read_global(cmd, "light")
     folder = tempfile.mkdtemp(prefix="style_blur_")
