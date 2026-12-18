@@ -150,11 +150,68 @@ def test_commit_callbacks_run_only_after_the_outermost_exit(monkeypatch):
 
 def test_atom_level_settings_restore_own_and_inherited(monkeypatch):
     m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
-    stub.atom_settings = {("m", 1): {"stick_radius": 0.3}}  # atom 2 inherits
+    stub.atom_settings = {("m", 1): {"sphere_scale": 0.3}}  # atom 2 inherits
     with m.Transaction(stub) as tx:
-        tx.set_atoms("stick_radius", 0.15, "m")
+        tx.set_atoms("sphere_scale", 0.15, "m")
     m.style_reset(quiet="1")
-    assert stub.atom_settings == {("m", 1): {"stick_radius": 0.3}}
+    assert stub.atom_settings == {("m", 1): {"sphere_scale": 0.3}}
+
+
+def three_bonded_atoms(obj):
+    """Three atoms in a chain, 1-2-3 by index, whose IDs (30, 10, 20) differ from their indices."""
+    first, second = two_atoms(obj)
+    atoms = [first, second, {**second, "index": 3, "name": "C3"}]
+    for atom, atom_id in zip(atoms, (30, 10, 20), strict=True):
+        atom["ID"] = atom_id
+    return atoms, {(obj, 10, 30, 1), (obj, 10, 20, 1)}
+
+
+def test_bond_level_settings_restore_own_and_inherited(monkeypatch):
+    atoms, bonds = three_bonded_atoms("m")
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=atoms, bonds=bonds)
+    stub.bond_settings = {("m", 10, 30): {"stick_radius": 0.3}}  # bond 10-20 inherits
+    with m.Transaction(stub) as tx:
+        tx.set_bonds("stick_radius", 0.15, "m")
+    with m.Transaction(stub) as tx:
+        tx.set_bonds("stick_radius", 0.25, "m")
+    assert stub.bond_settings == {("m", 10, 30): {"stick_radius": 0.25}, ("m", 10, 20): {"stick_radius": 0.25}}
+    assert m.read_record(stub)["objects"]["m"]["bond_settings"] == {"stick_radius": [[10, 20, None], [10, 30, 0.3]]}
+    m.style_reset(quiet="1")
+    assert stub.bond_settings == {("m", 10, 30): {"stick_radius": 0.3}}
+
+
+def test_bond_level_settings_roll_back_per_object(monkeypatch):
+    atoms_a, bonds_a = three_bonded_atoms("a")
+    atoms_b, bonds_b = three_bonded_atoms("b")
+    m, stub = setup(
+        monkeypatch,
+        objects={"a": "object:molecule", "b": "object:molecule"},
+        atoms=atoms_a + atoms_b,
+        bonds=bonds_a | bonds_b,
+    )
+    stub.bond_settings = {("b", 10, 20): {"stick_radius": 0.3}}
+    with m.Transaction(stub) as tx:
+        tx.set_bonds("stick_radius", 0.15, "a or b")
+    record = m.read_record(stub)["objects"]
+    assert record["a"]["bond_settings"] == {"stick_radius": [[10, 20, None], [10, 30, None]]}
+    assert record["b"]["bond_settings"] == {"stick_radius": [[10, 20, 0.3], [10, 30, None]]}
+    with pytest.raises(RuntimeError):
+        fail_inside_transaction(m, stub, lambda tx: tx.set_bonds("stick_radius", 0.5, "a or b"))
+    assert all(v == {"stick_radius": 0.15} for v in stub.bond_settings.values())
+    assert len(stub.bond_settings) == 4
+    m.style_clear("b", quiet="1")
+    assert stub.bond_settings == {
+        ("a", 10, 20): {"stick_radius": 0.15},
+        ("a", 10, 30): {"stick_radius": 0.15},
+        ("b", 10, 20): {"stick_radius": 0.3},
+    }
+
+
+def test_set_atoms_refuses_bond_settings(monkeypatch):
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
+    with pytest.raises(m.CmdException, match="set_bonds"), m.Transaction(stub) as tx:
+        tx.set_atoms("stick_radius", 0.15, "m")
+    assert stub.atom_settings == {}
 
 
 def test_reset_without_record(monkeypatch, capsys):

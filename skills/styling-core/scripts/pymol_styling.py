@@ -465,6 +465,44 @@ def _apply_atom_values(cmd: Any, name: str, values: dict[tuple[str, int], object
                 cmd.set(name, value, sel, quiet=1)
 
 
+# Settings PyMOL keeps on bonds, not atoms: ``cmd.set`` on a selection writes them on each bond
+# between two selected atoms, ``s.<name>`` never shows them, and ``cmd.unset`` on the selection wipes
+# the user's own bond values. They go through ``Transaction.set_bonds``.
+BOND_SETTINGS = ("stick_radius", "stick_color", "stick_transparency", "valence", "line_width", "line_color")
+
+
+def bond_own_values(cmd: Any, name: str, selection: str) -> dict[str, dict[tuple[int, int], object | None]]:  # noqa: ANN401
+    """Return each bond's own value of a bond-level setting, or ``None`` where the bond inherits it.
+
+    Covers the bonds whose two atoms are both selected, as ``cmd.set`` on the selection does.
+
+    :param cmd: The PyMOL command module.
+    :param name: A bond-level setting name.
+    :param selection: The atoms whose bonds to read.
+    :returns: Object name to ``(ID1, ID2)``, IDs ascending, to the bond's own value, or ``None``.
+    """
+    sel = f"({selection})"
+    ids: dict[tuple[str, int], int] = {}
+    cmd.iterate(sel, "ids[(model, index)] = ID", space={"ids": ids})
+    values: dict[str, dict[tuple[int, int], object | None]] = {}
+    for obj, bonds in cmd.get_bond(name, sel) or ():
+        own = values.setdefault(obj, {})
+        for index1, index2, value in bonds:
+            low, high = sorted((ids[(obj, index1)], ids[(obj, index2)]))
+            own[(low, high)] = value
+    return values
+
+
+def _apply_bond_value(cmd: Any, name: str, obj: str, bond: Sequence[Any]) -> None:  # noqa: ANN401
+    """Give one bond, ``[ID1, ID2, value]``, its value of a setting, unsetting it where the value is ``None``."""
+    id1, id2, value = bond
+    a, b = f"({obj}) and id {id1}", f"({obj}) and id {id2}"
+    if value is None:
+        cmd.unset_bond(name, a, b)
+    else:
+        cmd.set_bond(name, value, a, b)
+
+
 def _clear_atom_property(cmd: Any, prop: str, keys: Collection[tuple[str, int]]) -> None:  # noqa: ANN401
     for model in dict.fromkeys(m for m, _ in keys):
         cmd.alter(f"({model})", f"p.{prop} = None if (model, index) in keys else p.{prop}", space={"keys": keys})
@@ -626,7 +664,10 @@ class Transaction:
         :param name: An atom-level setting name, such as ``sphere_scale``.
         :param value: The new value.
         :param selection: The atoms to change.
+        :raises CmdException: When ``name`` is a bond-level setting, which ``set_bonds`` handles.
         """
+        if name in BOND_SETTINGS:
+            raise CmdException(f"{name} is a bond-level setting; use set_bonds, not set_atoms")
         cmd = self.cmd
         sel = f"({selection})"
         prop = f"hp_st_s_{name}"
@@ -647,6 +688,33 @@ class Transaction:
         self.add_undo(undo)
         stamp = {key: "" if own.get(key) is None else repr(own[key]) for key in fresh}
         cmd.alter(sel, f"p.{prop} = stamp.get((model, index), p.{prop})", space={"stamp": stamp})
+        cmd.set(name, value, sel, quiet=1)
+
+    def set_bonds(self, name: str, value: object, selection: str) -> None:
+        """Change a bond-level setting on the bonds between selected atoms, recording each bond's own value once.
+
+        The originals are kept under ``objects[obj]["bond_settings"][name]`` as ``[ID1, ID2, value]``,
+        IDs ascending, with ``None`` where the bond inherited the setting.
+
+        :param name: A bond-level setting name, such as ``stick_radius``.
+        :param value: The new value.
+        :param selection: The atoms whose bonds to change.
+        """
+        cmd = self.cmd
+        sel = f"({selection})"
+        own = bond_own_values(cmd, name, sel)
+        for obj, bonds in own.items():
+            kept = self._object(obj).setdefault("bond_settings", {}).setdefault(name, [])
+            seen = {(id1, id2) for id1, id2, _ in kept}
+            kept.extend([id1, id2, value] for (id1, id2), value in bonds.items() if (id1, id2) not in seen)
+
+        def undo() -> None:
+            # Back to the values before this call, which may differ from the recorded originals.
+            for obj, bonds in own.items():
+                for (id1, id2), before in bonds.items():
+                    _apply_bond_value(cmd, name, obj, (id1, id2, before))
+
+        self.add_undo(undo)
         cmd.set(name, value, sel, quiet=1)
 
     def save_atoms(self, selection: str) -> None:
@@ -723,8 +791,8 @@ def _restore_atom_setting(cmd: Any, obj: str, name: str) -> list[str]:  # noqa: 
 def restore_object(cmd: Any, record: dict[str, Any], obj: str) -> list[str]:  # noqa: ANN401
     """Restore everything the record holds for one object.
 
-    Restores object-level settings, atom-level settings, atom colours, vdw, ss and representations,
-    the enabled flag, the unit cell and removed bonds, and clears the ``p.hp_st_*`` properties it
+    Restores object-level settings, atom-level and bond-level settings, atom colours, vdw, ss and
+    representations, the enabled flag, the unit cell and removed bonds, and clears the ``p.hp_st_*`` properties it
     read. The record itself is not changed.
 
     :param cmd: The PyMOL command module.
@@ -742,6 +810,12 @@ def restore_object(cmd: Any, record: dict[str, Any], obj: str) -> list[str]:  # 
     if cmd.get_type(obj) == "object:molecule":
         for name in entry.get("atom_settings", []):
             notes += _restore_atom_setting(cmd, obj, name)
+        for name, bonds in entry.get("bond_settings", {}).items():
+            for bond in bonds:
+                try:
+                    _apply_bond_value(cmd, name, obj, bond)
+                except CmdException as error:  # noqa: PERF203  # one bond must not stop the others
+                    notes.append(f"{obj}: {name} on bond {bond[0]}-{bond[1]} not restored ({error})")
         cmd.alter(f"({obj})", _RESTORE_ATOMS)
         cmd.rebuild(f"({obj})")
     if "enabled" in entry:

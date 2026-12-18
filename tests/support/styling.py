@@ -94,6 +94,11 @@ class StubCmd:
       on a selection that is not an object name writes here, and ``unset`` removes the entry, dropping
       an atom whose last setting goes. ``iterate`` and ``alter`` expose ``s.<name>`` as the atom's value,
       else its object's, else the global one.
+    - ``bond_settings``: ``(model, ID1, ID2)``, IDs ascending, to setting name to value, the bonds' own
+      values. ``set`` and ``unset`` with a name in the script's ``BOND_SETTINGS`` on a selection that is
+      not an object name act here, on the bonds whose two atoms are both selected, as PyMOL does.
+      ``get_bond`` answers in PyMOL's shape, ``[[model, [[index1, index2, value or None], ...]], ...]``,
+      and ``set_bond`` and ``unset_bond`` act on the bonds between their two selections.
     - ``objects``: name to type string (``"object:molecule"`` and so on). ``groups``: member to group.
     - ``enabled``: the set of enabled names. ``cell``: the objects whose unit cell is shown.
     - ``colors``: colour name to RGB, which ``set_color`` writes.
@@ -121,6 +126,7 @@ class StubCmd:
         settings=None,
         object_settings=None,
         atom_settings=None,
+        bond_settings=None,
         objects=None,
         groups=None,
         enabled=None,
@@ -137,6 +143,7 @@ class StubCmd:
         self.settings = settings or {}
         self.object_settings = object_settings or {}
         self.atom_settings = atom_settings or {}
+        self.bond_settings = bond_settings or {}
         self.objects = objects or {}
         self.groups = groups or {}
         self.enabled = enabled or set()
@@ -237,6 +244,8 @@ class StubCmd:
                 self.settings[name] = value
             elif selection in self.objects:
                 self.object_settings.setdefault(selection, {})[name] = value
+            elif name in load_script().BOND_SETTINGS:
+                self._set_bonds(name, value, selection, selection)
             else:
                 for key in self._resolve(selection):
                     self.atom_settings.setdefault(key, {})[name] = value
@@ -249,6 +258,8 @@ class StubCmd:
                 self.settings.pop(name, None)
             elif selection in self.objects:
                 self.object_settings.get(selection, {}).pop(name, None)
+            elif name in load_script().BOND_SETTINGS:
+                self._unset_bonds(name, selection, selection)
             else:
                 for key in self._resolve(selection):
                     own = self.atom_settings.get(key, {})
@@ -257,6 +268,55 @@ class StubCmd:
                         self.atom_settings.pop(key, None)
 
         self._record("unset", (name, selection, *args), kwargs, act)
+
+    def _bonds_between(self, selection1, selection2):
+        # (model, ID1, ID2) of each bond with one atom in each selection, and the atoms' indices.
+        ids1 = {(a["model"], a["ID"]): a["index"] for a in self._selected_atoms(selection1)}
+        ids2 = {(a["model"], a["ID"]): a["index"] for a in self._selected_atoms(selection2)}
+        index_of = {**ids1, **ids2}
+        found = []
+        for model, low, high, _ in sorted(self.bonds):
+            first, second = (model, low), (model, high)
+            if (first in ids1 and second in ids2) or (second in ids1 and first in ids2):
+                found.append(((model, low, high), index_of[first], index_of[second]))
+        return found
+
+    def _set_bonds(self, name, value, selection1, selection2):
+        for key, _, _ in self._bonds_between(selection1, selection2):
+            self.bond_settings.setdefault(key, {})[name] = value
+
+    def _unset_bonds(self, name, selection1, selection2):
+        for key, _, _ in self._bonds_between(selection1, selection2):
+            own = self.bond_settings.get(key, {})
+            own.pop(name, None)
+            if not own:
+                self.bond_settings.pop(key, None)
+
+    def get_bond(self, name, selection1, selection2=None, *args, **kwargs):
+        def read():
+            per_model = {}
+            for key, index1, index2 in self._bonds_between(selection1, selection2 or selection1):
+                value = self.bond_settings.get(key, {}).get(name)
+                per_model.setdefault(key[0], []).append([index1, index2, value])
+            return [[model, bonds] for model, bonds in per_model.items()]
+
+        return self._record("get_bond", (name, selection1, selection2, *args), kwargs, read)
+
+    def set_bond(self, name, value, selection1, selection2=None, *args, **kwargs):
+        self._record(
+            "set_bond",
+            (name, value, selection1, selection2, *args),
+            kwargs,
+            lambda: self._set_bonds(name, value, selection1, selection2 or selection1),
+        )
+
+    def unset_bond(self, name, selection1, selection2=None, *args, **kwargs):
+        self._record(
+            "unset_bond",
+            (name, selection1, selection2, *args),
+            kwargs,
+            lambda: self._unset_bonds(name, selection1, selection2 or selection1),
+        )
 
     # Objects, visibility and bonds
 
@@ -337,6 +397,7 @@ class StubCmd:
         self.cell.discard(name)
         self.atoms = [a for a in self.atoms if a["model"] != name]
         self.atom_settings = {k: v for k, v in self.atom_settings.items() if k[0] != name}
+        self.bond_settings = {k: v for k, v in self.bond_settings.items() if k[0] != name}
         self.bonds = {b for b in self.bonds if b[0] != name}
 
     def _one_atom(self, selection):
