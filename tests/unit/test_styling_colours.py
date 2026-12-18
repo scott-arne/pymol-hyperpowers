@@ -124,7 +124,11 @@ def test_script_imports_under_python_310_without_pymol():
 
 def test_colours_are_defined_when_the_script_loads_inside_pymol(monkeypatch):
     calls = []
-    fake_cmd = types.SimpleNamespace(set_color=lambda name, rgb: calls.append((name, rgb)))
+    registered = {}
+    fake_cmd = types.SimpleNamespace(
+        set_color=lambda name, rgb: calls.append((name, rgb)),
+        extend=registered.__setitem__,
+    )
     fake_pymol = types.SimpleNamespace(cmd=fake_cmd, CmdException=type("CmdException", (Exception,), {}))
     monkeypatch.setitem(sys.modules, "pymol", fake_pymol)
     spec = importlib.util.spec_from_file_location("pymol_styling_fresh_load", SCRIPT_PATH)
@@ -132,3 +136,4 @@ def test_colours_are_defined_when_the_script_loads_inside_pymol(monkeypatch):
     spec.loader.exec_module(module)
     assert {name for name, _ in calls} == set(module.COLOURS)
     assert all(isinstance(c, float) for _, rgb in calls for c in rgb)
+    assert registered == {"style_reset": module.style_reset, "style_clear": module.style_clear}

@@ -7,11 +7,14 @@ imports with no PyMOL present so that its helpers can be tested on their own.
 
 from __future__ import annotations
 
+import ast
+import copy
 import math
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Iterable, Sequence
+    from types import TracebackType
 
 try:
     from pymol import CmdException
@@ -242,9 +245,697 @@ def parse_choice(value: object, name: str, choices: Sequence[str]) -> str:
     raise CmdException(f"{name} must be one of {', '.join(choices)}, not {value!r}")
 
 
+def _cmd() -> Any:  # noqa: ANN401
+    """Return ``pymol.cmd``, imported at call time so that a stand-in installed by a test takes effect."""
+    from pymol import cmd
+
+    return cmd
+
+
+# The attribute of ``cmd._pymol.session`` holding the styling record. PyMOL pickles the session
+# storage into a .pse, so the record holds plain data only.
+RECORD_ATTR = "hp_styling"
+RECORD_VERSION = 1
+
+
+def _empty_record() -> dict[str, Any]:
+    return {"version": RECORD_VERSION, "baseline": {}, "objects": {}, "owned": {}, "preset": None, "accents": {}}
+
+
+def read_record(cmd: Any) -> dict[str, Any]:  # noqa: ANN401
+    """Return a copy of the session's styling record, or a new empty one.
+
+    A record written by an older script gains the keys it lacks. The copy can be changed freely:
+    nothing reaches the session until ``write_record``.
+
+    :param cmd: The PyMOL command module.
+    :returns: The record.
+    :raises CmdException: When the record was written by a newer script.
+    """
+    stored = getattr(cmd._pymol.session, RECORD_ATTR, None)  # noqa: SLF001  # PyMOL's session storage
+    if not isinstance(stored, dict):
+        return _empty_record()
+    version = stored.get("version")
+    if isinstance(version, int) and version > RECORD_VERSION:
+        raise CmdException(
+            f"the session's styling record is version {version}, newer than this script reads; update pymol_styling.py"
+        )
+    record = copy.deepcopy(stored)
+    for key, default in _empty_record().items():
+        record.setdefault(key, default)
+    record["version"] = RECORD_VERSION
+    return record
+
+
+def write_record(cmd: Any, record: dict[str, Any]) -> None:  # noqa: ANN401
+    """Store ``record`` as the session's styling record.
+
+    :param cmd: The PyMOL command module.
+    :param record: The record, plain data only.
+    """
+    setattr(cmd._pymol.session, RECORD_ATTR, copy.deepcopy(record))  # noqa: SLF001
+
+
+def _is_empty(record: dict[str, Any]) -> bool:
+    return not (record["baseline"] or record["objects"] or record["owned"])
+
+
+# PyMOL setting types whose ``get_setting_tuple`` value round-trips exactly through ``cmd.set``:
+# boolean, int and float. Colours and strings are kept as ``cmd.get`` text instead, because a
+# colour's index need not mean the same colour in the session a saved .pse is loaded into.
+_EXACT_TYPES = (1, 2, 3)
+_TRIPLE_TYPE = 4
+# ``cmd.space`` has no getter, so the current colour space is recognised by how it shows pure blue.
+_SPACE_PROBE = "hp_st_space_probe"
+
+
+def _colour_space(cmd: Any) -> str:  # noqa: ANN401
+    cmd.set_color(_SPACE_PROBE, [0.0, 0.0, 1.0])
+    r, g, b = cmd.get_color_tuple(_SPACE_PROBE)
+    # Measured in PyMOL 3.2: rgb keeps (0, 0, 1); pymol gives (0.135, 0.135, 0.912), greyscale
+    # (0.331, 0.331, 0.343) and cmyk (0.076, 0.171, 0.618).
+    if max(abs(r), abs(g), abs(b - 1.0)) < 0.01:  # noqa: PLR2004
+        return "rgb"
+    if max(r, g, b) - min(r, g, b) < 0.05:  # noqa: PLR2004
+        return "greyscale"
+    if abs(r - g) < 0.01:  # noqa: PLR2004
+        return "pymol"
+    return "cmyk"
+
+
+def _read_global(cmd: Any, name: str) -> object:  # noqa: ANN401
+    if name == "space":
+        return _colour_space(cmd)
+    if name == "bg_color":
+        return cmd.get("bg_rgb")
+    kind, values = cmd.get_setting_tuple(name)
+    if kind in _EXACT_TYPES:
+        return values[0]
+    if kind == _TRIPLE_TYPE:
+        return list(values)
+    return cmd.get(name)
+
+
+def _write_global(cmd: Any, name: str, value: object) -> None:  # noqa: ANN401
+    if name == "space":
+        cmd.space(value, quiet=1)
+    elif name == "bg_color":
+        cmd.bg_color(value)
+    elif value is None:
+        # No value read means PyMOL's default, which a global unset restores.
+        cmd.unset(name, quiet=1)
+    else:
+        cmd.set(name, value, quiet=1)
+
+
+def object_own_setting(cmd: Any, name: str, obj: str) -> object | None:  # noqa: ANN401
+    """Return the object's own value of a setting, or ``None`` when the object inherits it.
+
+    :param cmd: The PyMOL command module.
+    :param name: The setting name.
+    :param obj: The object name.
+    :returns: The object-level value, or ``None``.
+    """
+    from pymol import setting
+
+    index = setting._get_index(name)  # noqa: SLF001  # PyMOL exposes no public name-to-index lookup
+    for entry in cmd.get_object_settings(obj) or ():
+        if entry[0] == index:
+            return entry[2]  # type: ignore[no-any-return]
+    return None
+
+
+def _apply_object_setting(cmd: Any, name: str, obj: str, value: object) -> None:  # noqa: ANN401
+    if value is None:
+        cmd.unset(name, obj, quiet=1)
+    else:
+        cmd.set(name, value, obj, quiet=1)
+
+
+# The object-level representation number of the unit cell in ``cmd.get_vis()``.
+_CELL_REP = 12
+
+
+def cell_shown(cmd: Any, obj: str) -> bool:  # noqa: ANN401
+    """Whether the object's unit cell is shown.
+
+    :param cmd: The PyMOL command module.
+    :param obj: The object name.
+    :returns: ``True`` when the cell representation is on.
+    """
+    return _CELL_REP in (cmd.get_vis()[obj][2] or ())
+
+
+def _apply_cell(cmd: Any, obj: str, shown: bool) -> None:  # noqa: ANN401
+    if shown:
+        cmd.show("cell", obj)
+    else:
+        cmd.hide("cell", obj)
+
+
+def _apply_enabled(cmd: Any, obj: str, enabled: bool) -> None:  # noqa: ANN401
+    if enabled:
+        cmd.enable(obj)
+    else:
+        cmd.disable(obj)
+
+
+def _restore_bond(cmd: Any, obj: str, id1: int, id2: int, order: int) -> None:  # noqa: ANN401
+    cmd.bond(f"({obj}) and id {id1}", f"({obj}) and id {id2}", order)
+
+
+# PyMOL reports only an atom's effective value of a setting: its own if it has one, the object's or
+# the global one otherwise. Two distinct values set on a scratch copy's object level move only the
+# inherited reading, so equal readings are the atom's own (as ``atom_setting`` in pymol_interactions.py).
+_PROBE_VALUES = (0, 1)
+# Carries each atom's identity into the scratch copy, whose atoms are renumbered from 1.
+_PROBE_PROP = "hp_st_probe"
+
+
+def atom_own_values(cmd: Any, name: str, selection: str) -> dict[tuple[str, int], object | None]:  # noqa: ANN401
+    """Return each selected atom's own value of a setting, or ``None`` where the atom inherits it.
+
+    One scratch copy of the selection is read with two object-level values, so the user's
+    object-level and global settings are never touched. The copy is deleted, and the scratch atom
+    property cleared, whatever happens.
+
+    :param cmd: The PyMOL command module.
+    :param name: An atom-level setting name.
+    :param selection: The atoms to read.
+    :returns: ``(model, index)`` to the atom's own value, or ``None``.
+    """
+    sel = f"({selection})"
+    keys: list[tuple[str, int]] = []
+    cmd.iterate(sel, "keys.append((model, index))", space={"keys": keys})
+    if not keys:
+        return {}
+    numbers = {key: n for n, key in enumerate(keys, 1)}
+    probe = cmd.get_unused_name("_hp_st_probe")
+    readings: list[dict[int, object]] = []
+    try:
+        cmd.alter(sel, f"p.{_PROBE_PROP} = numbers[(model, index)]", space={"numbers": numbers})
+        cmd.create(probe, sel, zoom=0, quiet=1)
+        for value in _PROBE_VALUES:
+            cmd.set(name, value, probe, quiet=1)
+            seen: dict[int, object] = {}
+            cmd.iterate(probe, f"seen[p.{_PROBE_PROP}] = s.{name}", space={"seen": seen})
+            readings.append(seen)
+    finally:
+        cmd.delete(probe)
+        cmd.alter(sel, f"p.{_PROBE_PROP} = None")
+    first, second = readings
+    return {key: first.get(n) if first.get(n) == second.get(n) else None for key, n in numbers.items()}
+
+
+# Atoms per ``index`` list in one selection, which keeps each selection string short.
+_INDEX_CHUNK = 500
+
+
+def _apply_atom_values(cmd: Any, name: str, values: dict[tuple[str, int], object | None]) -> None:  # noqa: ANN401
+    """Give each atom its value of a setting, unsetting it where the value is ``None``."""
+    groups: dict[tuple[str, str], tuple[object | None, list[int]]] = {}
+    for (model, index), value in values.items():
+        groups.setdefault((model, repr(value)), (value, []))[1].append(index)
+    for (model, _), (value, indices) in groups.items():
+        for start in range(0, len(indices), _INDEX_CHUNK):
+            sel = f"({model}) and index {'+'.join(str(i) for i in indices[start : start + _INDEX_CHUNK])}"
+            if value is None:
+                cmd.unset(name, sel, quiet=1)
+            else:
+                cmd.set(name, value, sel, quiet=1)
+
+
+# Settings PyMOL keeps on bonds, not atoms: ``cmd.set`` on a selection writes them on each bond
+# between two selected atoms, ``s.<name>`` never shows them, and ``cmd.unset`` on the selection wipes
+# the user's own bond values. They go through ``Transaction.set_bonds``.
+BOND_SETTINGS = ("stick_radius", "stick_color", "stick_transparency", "valence", "line_width", "line_color")
+
+
+def bond_own_values(cmd: Any, name: str, selection: str) -> dict[str, dict[tuple[int, int], object | None]]:  # noqa: ANN401
+    """Return each bond's own value of a bond-level setting, or ``None`` where the bond inherits it.
+
+    Covers the bonds whose two atoms are both selected, as ``cmd.set`` on the selection does.
+
+    :param cmd: The PyMOL command module.
+    :param name: A bond-level setting name.
+    :param selection: The atoms whose bonds to read.
+    :returns: Object name to ``(ID1, ID2)``, IDs ascending, to the bond's own value, or ``None``.
+    """
+    sel = f"({selection})"
+    ids: dict[tuple[str, int], int] = {}
+    cmd.iterate(sel, "ids[(model, index)] = ID", space={"ids": ids})
+    values: dict[str, dict[tuple[int, int], object | None]] = {}
+    for obj, bonds in cmd.get_bond(name, sel) or ():
+        own = values.setdefault(obj, {})
+        for index1, index2, value in bonds:
+            low, high = sorted((ids[(obj, index1)], ids[(obj, index2)]))
+            own[(low, high)] = value
+    return values
+
+
+def _apply_bond_value(cmd: Any, name: str, obj: str, bond: Sequence[Any]) -> None:  # noqa: ANN401
+    """Give one bond, ``[ID1, ID2, value]``, its value of a setting, unsetting it where the value is ``None``."""
+    id1, id2, value = bond
+    a, b = f"({obj}) and id {id1}", f"({obj}) and id {id2}"
+    if value is None:
+        cmd.unset_bond(name, a, b)
+    else:
+        cmd.set_bond(name, value, a, b)
+
+
+def _clear_atom_property(cmd: Any, prop: str, keys: Collection[tuple[str, int]]) -> None:  # noqa: ANN401
+    for model in dict.fromkeys(m for m, _ in keys):
+        cmd.alter(f"({model})", f"p.{prop} = None if (model, index) in keys else p.{prop}", space={"keys": keys})
+
+
+_ATOM_STATE = "(color, vdw, ss, reps, p.hp_st_color, p.hp_st_vdw, p.hp_st_ss, p.hp_st_reps)"
+# Colour last: the other three test it to see whether the atom was saved already.
+_SAVE_ATOMS = (
+    "p.hp_st_vdw = vdw if p.hp_st_color is None else p.hp_st_vdw; "
+    "p.hp_st_ss = ss if p.hp_st_color is None else p.hp_st_ss; "
+    "p.hp_st_reps = reps if p.hp_st_color is None else p.hp_st_reps; "
+    "p.hp_st_color = color if p.hp_st_color is None else p.hp_st_color"
+)
+_RESTORE_ATOMS = (
+    "color, vdw, ss, reps = (color, vdw, ss, reps) if p.hp_st_color is None "
+    "else (p.hp_st_color, p.hp_st_vdw, p.hp_st_ss, p.hp_st_reps); "
+    "p.hp_st_color = p.hp_st_vdw = p.hp_st_ss = p.hp_st_reps = None"
+)
+
+
+def _put_atoms_back(cmd: Any, before: dict[tuple[str, int], tuple[object, ...]]) -> None:  # noqa: ANN401
+    """Return atoms to a snapshot taken with ``_ATOM_STATE``, saved properties included."""
+    expression = f"{_ATOM_STATE[1:-1]} = before.get((model, index)) or {_ATOM_STATE}"
+    for model in dict.fromkeys(m for m, _ in before):
+        cmd.alter(f"({model})", expression, space={"before": before})
+        cmd.rebuild(f"({model})")
+
+
+# The transaction open for each PyMOL instance, keyed by the id of its cmd, which a nested one joins.
+_ACTIVE: dict[int, Transaction] = {}
+
+
+class Transaction:
+    """Record every change a styling command makes, and undo them all if the command fails.
+
+    Each method records the original value before it writes. A transaction opened while another is
+    open for the same ``cmd`` joins it, so a command called by another commits or rolls back with
+    its caller. Only the outermost exit writes the record and runs the commit callbacks; on an
+    exception it runs every undo in reverse order and re-raises.
+
+    Example::
+
+        with Transaction(cmd) as tx:
+            tx.set_global("ambient", 0.45)
+            tx.set_object("cartoon_transparency", 0.35, "1hsg")
+    """
+
+    def __init__(self, cmd: Any) -> None:  # noqa: ANN401
+        """Prepare a transaction on ``cmd``; it starts when entered.
+
+        :param cmd: The PyMOL command module.
+        """
+        self.cmd = cmd
+        self.record: dict[str, Any] = {}
+        self._root: Transaction = self
+        self._undo: list[Callable[[], None]] = []
+        self._commit: list[Callable[[], None]] = []
+
+    def __enter__(self) -> Transaction:  # noqa: PYI034 - typing.Self needs Python 3.11
+        """Open the transaction, or join the one already open for the same ``cmd``."""
+        active = _ACTIVE.get(id(self.cmd))
+        if active is not None:
+            self._root = active
+            self.record = active.record
+        else:
+            self.record = read_record(self.cmd)
+            _ACTIVE[id(self.cmd)] = self
+        return self
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        """Commit or roll back, when this is the outermost transaction.
+
+        :raises CmdException: When an undo step fails; the message adds what failed to the
+            original error, which stays chained as the cause.
+        """
+        if self._root is not self:
+            return
+        del _ACTIVE[id(self.cmd)]
+        if exc is None:
+            write_record(self.cmd, self.record)
+            for callback in self._commit:
+                callback()
+            return
+        failures: list[str] = []
+        for undo in reversed(self._undo):
+            try:
+                undo()
+            except Exception as undo_error:  # noqa: BLE001, PERF203  # every undo runs; failures are reported below
+                failures.append(str(undo_error))
+        if failures:
+            raise CmdException(f"{exc}; undoing it failed: {'; '.join(failures)}") from exc
+
+    def add_undo(self, fn: Callable[[], None]) -> None:
+        """Run ``fn`` if the outermost transaction fails, after the undos registered later.
+
+        :param fn: The undo step.
+        """
+        self._root._undo.append(fn)  # noqa: SLF001  # the same class
+
+    def on_commit(self, fn: Callable[[], None]) -> None:
+        """Run ``fn`` after the outermost transaction exits normally.
+
+        :param fn: The callback.
+        """
+        self._root._commit.append(fn)  # noqa: SLF001
+
+    def _object(self, obj: str) -> dict[str, Any]:
+        entry: dict[str, Any] = self.record["objects"].setdefault(obj, {})
+        entry.setdefault("settings", {})
+        return entry
+
+    def set_global(self, name: str, value: object) -> None:
+        """Change a global setting, keeping its first original value in the baseline.
+
+        ``space`` is applied with ``cmd.space`` and ``bg_color`` with ``cmd.bg_color``.
+
+        :param name: The setting name, ``space`` or ``bg_color``.
+        :param value: The new value.
+        """
+        cmd = self.cmd
+        current = _read_global(cmd, name)
+        self.record["baseline"].setdefault(name, current)
+        self.add_undo(lambda: _write_global(cmd, name, current))
+        _write_global(cmd, name, value)
+
+    def _keep_object_setting(self, name: str, obj: str) -> None:
+        cmd = self.cmd
+        current = object_own_setting(cmd, name, obj)
+        self._object(obj)["settings"].setdefault(name, current)
+        self.add_undo(lambda: _apply_object_setting(cmd, name, obj, current))
+
+    def set_object(self, name: str, value: object, obj: str) -> None:
+        """Change an object-level setting, recording the object's own value once.
+
+        :param name: The setting name.
+        :param value: The new value.
+        :param obj: The object name.
+        """
+        self._keep_object_setting(name, obj)
+        self.cmd.set(name, value, obj, quiet=1)
+
+    def unset_object(self, name: str, obj: str) -> None:
+        """Remove an object-level setting, recording the object's own value once.
+
+        :param name: The setting name.
+        :param obj: The object name.
+        """
+        self._keep_object_setting(name, obj)
+        self.cmd.unset(name, obj, quiet=1)
+
+    def set_atoms(self, name: str, value: object, selection: str) -> None:
+        """Change an atom-level setting on a selection, recording each atom's own value once.
+
+        The original is kept in the atom property ``p.hp_st_s_<name>`` as ``repr(value)``, or ``""``
+        when the atom inherited the setting, so it survives a .pse and follows ``create`` copies.
+
+        :param name: An atom-level setting name, such as ``sphere_scale``.
+        :param value: The new value.
+        :param selection: The atoms to change.
+        :raises CmdException: When ``name`` is a bond-level setting, which ``set_bonds`` handles.
+        """
+        if name in BOND_SETTINGS:
+            raise CmdException(f"{name} is a bond-level setting; use set_bonds, not set_atoms")
+        cmd = self.cmd
+        sel = f"({selection})"
+        prop = f"hp_st_s_{name}"
+        own = atom_own_values(cmd, name, sel)
+        fresh: list[tuple[str, int]] = []
+        cmd.iterate(sel, f"fresh.append((model, index)) if p.{prop} is None else None", space={"fresh": fresh})
+        for model in dict.fromkeys(m for m, _ in own):
+            names = self._object(model).setdefault("atom_settings", [])
+            if name not in names:
+                names.append(name)
+        fresh_keys = set(fresh)
+
+        def undo() -> None:
+            # Back to the values before this call, which may differ from the recorded originals.
+            _apply_atom_values(cmd, name, own)
+            _clear_atom_property(cmd, prop, fresh_keys)
+
+        self.add_undo(undo)
+        stamp = {key: "" if own.get(key) is None else repr(own[key]) for key in fresh}
+        cmd.alter(sel, f"p.{prop} = stamp.get((model, index), p.{prop})", space={"stamp": stamp})
+        cmd.set(name, value, sel, quiet=1)
+
+    def set_bonds(self, name: str, value: object, selection: str) -> None:
+        """Change a bond-level setting on the bonds between selected atoms, recording each bond's own value once.
+
+        The originals are kept under ``objects[obj]["bond_settings"][name]`` as ``[ID1, ID2, value]``,
+        IDs ascending, with ``None`` where the bond inherited the setting.
+
+        :param name: A bond-level setting name, such as ``stick_radius``.
+        :param value: The new value.
+        :param selection: The atoms whose bonds to change.
+        """
+        cmd = self.cmd
+        sel = f"({selection})"
+        own = bond_own_values(cmd, name, sel)
+        for obj, bonds in own.items():
+            kept = self._object(obj).setdefault("bond_settings", {}).setdefault(name, [])
+            seen = {(id1, id2) for id1, id2, _ in kept}
+            kept.extend([id1, id2, value] for (id1, id2), value in bonds.items() if (id1, id2) not in seen)
+
+        def undo() -> None:
+            # Back to the values before this call, which may differ from the recorded originals.
+            for obj, bonds in own.items():
+                for (id1, id2), before in bonds.items():
+                    _apply_bond_value(cmd, name, obj, (id1, id2, before))
+
+        self.add_undo(undo)
+        cmd.set(name, value, sel, quiet=1)
+
+    def save_atoms(self, selection: str) -> None:
+        """Keep the colour, vdw, ss and representations of atoms not saved before.
+
+        Call it before changing any of them. A rollback returns every selected atom to its state at
+        this call.
+
+        :param selection: The atoms about to change.
+        """
+        cmd = self.cmd
+        sel = f"({selection})"
+        before: dict[tuple[str, int], tuple[object, ...]] = {}
+        cmd.iterate(sel, f"before[(model, index)] = {_ATOM_STATE}", space={"before": before})
+        for model in dict.fromkeys(m for m, _ in before):
+            self._object(model)
+        self.add_undo(lambda: _put_atoms_back(cmd, before))
+        cmd.alter(sel, _SAVE_ATOMS)
+
+    def set_enabled(self, obj: str, enabled: bool) -> None:
+        """Enable or disable an object or group, recording its original flag once.
+
+        :param obj: The object or group name.
+        :param enabled: The new flag.
+        """
+        cmd = self.cmd
+        current = obj in cmd.get_names("all", enabled_only=1)
+        self._object(obj).setdefault("enabled", current)
+        self.add_undo(lambda: _apply_enabled(cmd, obj, current))
+        _apply_enabled(cmd, obj, enabled)
+
+    def show_cell(self, obj: str) -> None:
+        """Show the object's unit cell, recording whether it was shown once.
+
+        :param obj: The object name.
+        """
+        cmd = self.cmd
+        current = cell_shown(cmd, obj)
+        self._object(obj).setdefault("cell", current)
+        self.add_undo(lambda: _apply_cell(cmd, obj, current))
+        cmd.show("cell", obj)
+
+    def record_bond(self, obj: str, id1: int, id2: int, order: int) -> None:
+        """Record a bond the caller is about to remove, so that reset and rollback put it back.
+
+        :param obj: The object holding both atoms.
+        :param id1: The first atom's ``ID``.
+        :param id2: The second atom's ``ID``.
+        :param order: The bond order.
+        """
+        cmd = self.cmd
+        self._object(obj).setdefault("bonds", []).append([int(id1), int(id2), int(order)])
+        self.add_undo(lambda: _restore_bond(cmd, obj, id1, id2, order))
+
+
+def _restore_atom_setting(cmd: Any, obj: str, name: str) -> list[str]:  # noqa: ANN401
+    prop = f"hp_st_s_{name}"
+    recorded: dict[tuple[str, int], object] = {}
+    cmd.iterate(f"({obj})", f"recorded[(model, index)] = p.{prop}", space={"recorded": recorded})
+    values: dict[tuple[str, int], object | None] = {}
+    unreadable = 0
+    for key, text in recorded.items():
+        if text is None:
+            continue
+        try:
+            values[key] = None if text == "" else ast.literal_eval(str(text))
+        except (ValueError, SyntaxError):
+            unreadable += 1
+    _apply_atom_values(cmd, name, values)
+    cmd.alter(f"({obj})", f"p.{prop} = None")
+    return [f"{obj}: {unreadable} atoms had an unreadable {name} record, left as they were"] if unreadable else []
+
+
+def _restore_atoms(cmd: Any, obj: str, atom_settings: Iterable[str]) -> list[str]:  # noqa: ANN401
+    """Restore a molecule's atom-level settings, colours, vdw, ss and representations from its ``p.hp_st_*`` records."""
+    notes: list[str] = []
+    for name in atom_settings:
+        notes += _restore_atom_setting(cmd, obj, name)
+    cmd.alter(f"({obj})", _RESTORE_ATOMS)
+    cmd.rebuild(f"({obj})")
+    return notes
+
+
+_ATOM_SETTING_PREFIX = "hp_st_s_"
+
+
+def copied_atom_records(cmd: Any, record: dict[str, Any]) -> dict[str, list[str]]:  # noqa: ANN401
+    """Find molecules outside the record whose atoms carry ``p.hp_st_*`` records.
+
+    ``create`` copies atom properties, so a copy of a styled object holds its source's originals
+    without having an entry of its own. Owned output is left to its own deletion.
+
+    :param cmd: The PyMOL command module.
+    :param record: The styling record.
+    :returns: Each such object's name to the atom-level settings recorded on its atoms.
+    """
+    known = set(record["objects"]) | set(record["owned"])
+    found: dict[str, list[str]] = {}
+    for obj in cmd.get_names("objects"):
+        if obj in known or cmd.get_type(obj) != "object:molecule":
+            continue
+        marks: set[str] = set()
+        cmd.iterate(
+            f"({obj})",
+            f"marks.update(k for k in p.all if k == 'hp_st_color' or k.startswith('{_ATOM_SETTING_PREFIX}'))",
+            space={"marks": marks},
+        )
+        if marks:
+            found[obj] = sorted(k[len(_ATOM_SETTING_PREFIX) :] for k in marks if k.startswith(_ATOM_SETTING_PREFIX))
+    return found
+
+
+def restore_object(cmd: Any, record: dict[str, Any], obj: str) -> list[str]:  # noqa: ANN401
+    """Restore everything the record holds for one object.
+
+    Restores object-level settings, atom-level and bond-level settings, atom colours, vdw, ss and
+    representations, the enabled flag, the unit cell and removed bonds, and clears the ``p.hp_st_*`` properties it
+    read. The record itself is not changed.
+
+    :param cmd: The PyMOL command module.
+    :param record: The styling record.
+    :param obj: The object name.
+    :returns: Note lines for anything not restored.
+    """
+    if obj not in cmd.get_names("all"):
+        return [f"{obj}: no longer exists, skipped"]
+    entry = record["objects"].get(obj, {})
+    notes: list[str] = []
+    for name, value in entry.get("settings", {}).items():
+        _apply_object_setting(cmd, name, obj, value)
+    # Removed bonds first: PyMOL ignores a bond setting on a bond that does not exist, and a bond
+    # styled with set_bonds may have been removed afterwards.
+    for id1, id2, order in entry.get("bonds", []):
+        try:
+            _restore_bond(cmd, obj, id1, id2, order)
+        except CmdException as error:  # noqa: PERF203  # one missing atom must not stop the other bonds
+            notes.append(f"{obj}: bond {id1}-{id2} not restored ({error})")
+    # A group's selection reaches its members' atoms, which their own entries restore.
+    if cmd.get_type(obj) == "object:molecule":
+        notes += _restore_atoms(cmd, obj, entry.get("atom_settings", []))
+        for name, bonds in entry.get("bond_settings", {}).items():
+            for bond in bonds:
+                try:
+                    _apply_bond_value(cmd, name, obj, bond)
+                except CmdException as error:  # noqa: PERF203  # one bond must not stop the others
+                    notes.append(f"{obj}: {name} on bond {bond[0]}-{bond[1]} not restored ({error})")
+    if "enabled" in entry:
+        _apply_enabled(cmd, obj, entry["enabled"])
+    if "cell" in entry:
+        _apply_cell(cmd, obj, entry["cell"])
+    return notes
+
+
+def _print_lines(lines: Iterable[str]) -> None:
+    for line in lines:
+        print(line)
+
+
+def style_reset(quiet: str = "0") -> None:
+    """Undo every styling change recorded in the session and empty the record.
+
+    Restores the baseline global settings, colour space and background, then every recorded object.
+    Copies made with ``create`` from styled objects get their atoms restored from the records they
+    carry, so a later styling command does not take those inherited records as its own originals.
+    Notes about objects that could not be restored are always printed.
+
+    :param quiet: ``1`` to skip the summary line.
+    :raises CmdException: When ``quiet`` is not 0 or 1, or the record is from a newer script.
+    """
+    cmd = _cmd()
+    silent = parse_flag(quiet, "quiet")
+    record = read_record(cmd)
+    copies = copied_atom_records(cmd, record)
+    if _is_empty(record) and not copies:
+        if not silent:
+            print("style_reset: nothing recorded")
+        return
+    for name, value in record["baseline"].items():
+        _write_global(cmd, name, value)
+    present = set(cmd.get_names("all"))
+    notes: list[str] = []
+    for obj in record["objects"]:
+        notes += restore_object(cmd, record, obj)
+    for obj, atom_settings in copies.items():
+        notes += _restore_atoms(cmd, obj, atom_settings)
+    write_record(cmd, _empty_record())
+    _print_lines(notes)
+    if not silent:
+        restored = sum(obj in present for obj in record["objects"]) + len(copies)
+        print(f"style_reset: restored {len(record['baseline'])} global settings and {restored} objects")
+
+
+def style_clear(obj: str, quiet: str = "0") -> None:
+    """Undo the styling changes recorded for one object and drop them from the record.
+
+    :param obj: The object name.
+    :param quiet: ``1`` to skip the summary line.
+    :raises CmdException: When ``quiet`` is not 0 or 1, or the record is from a newer script.
+    """
+    cmd = _cmd()
+    silent = parse_flag(quiet, "quiet")
+    name = str(obj).strip()
+    record = read_record(cmd)
+    if name not in record["objects"]:
+        if not silent:
+            print("style_clear: nothing recorded")
+        return
+    present = name in cmd.get_names("all")
+    notes = restore_object(cmd, record, name)
+    del record["objects"][name]
+    write_record(cmd, record)
+    _print_lines(notes)
+    if present and not silent:
+        print(f"style_clear: restored {name}")
+
+
 try:
     from pymol import cmd as _pymol_cmd
 except ImportError:
     pass
 else:
     define_colours(_pymol_cmd)
+    _pymol_cmd.extend("style_reset", style_reset)
+    _pymol_cmd.extend("style_clear", style_clear)
