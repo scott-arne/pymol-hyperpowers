@@ -8,3 +8,4 @@ dist/
 build/
 .gitignore.tmp__
 .claude/worktrees/
+.hyperpowers/

@@ -33,6 +33,7 @@ extend-exclude = ["docs"]  # the spec and plan are prose; ruff would reformat th
 # PyMOL embeds Python 3.10, and the plugin runs inside it.
 "src/pymol_hyperpowers/plugin.py" = "py310"
 "skills/highlighting-interactions/scripts/pymol_interactions.py" = "py310"
+"skills/styling-core/scripts/pymol_styling.py" = "py310"
 
 [tool.ruff.lint]
 select = ["ALL"]
@@ -70,16 +71,21 @@ ignore = [
 # A standalone script run inside PyMOL: it prints the interaction table (T201), imports PyMOL
 # lazily so that it loads without PyMOL (PLC0415), and sits outside any package (INP001).
 "skills/highlighting-interactions/scripts/pymol_interactions.py" = ["T201", "PLC0415", "INP001"]
+"skills/styling-core/scripts/pymol_styling.py" = ["T201", "PLC0415", "INP001"]
 
 [tool.mypy]
 strict = true
 python_version = "3.12"
 mypy_path = "src:tests"
-files = ["src", "skills/highlighting-interactions/scripts/pymol_interactions.py"]
+files = [
+    "src",
+    "skills/highlighting-interactions/scripts/pymol_interactions.py",
+    "skills/styling-core/scripts/pymol_styling.py",
+]
 
 [[tool.mypy.overrides]]
 # PyMOL, chempy and numpy exist only inside PyMOL; the plugin imports them lazily.
-module = ["pymol", "pymol.*", "chempy", "chempy.*", "numpy", "pmg_qt", "pmg_qt.*"]
+module = ["pymol", "pymol.*", "chempy", "chempy.*", "numpy", "pmg_qt", "pmg_qt.*", "PIL", "PIL.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
