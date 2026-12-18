@@ -154,12 +154,44 @@ def test_frame_site_sets_distance_and_clips(monkeypatch):
     covered = m.style_frame("lig", quiet="1")
     assert covered == 0.0
     view = stub.view
-    # The focus is a 6 x 2 box at depth 0 around the origin, so the clips sit 3 and 12 A around it.
+    # The focus is a 6 x 2 box at depth 0 around the origin and nothing else is shown, so the clips
+    # sit 1 and 12 A around it.
     assert view[9:12] == pytest.approx((0, 0, view[11]))
     distance = -view[11]
     assert distance > 0
-    assert view[15] == pytest.approx(distance - 3)
+    assert view[15] == pytest.approx(distance - 1)
     assert view[16] == pytest.approx(distance + 12)
+
+
+def test_site_front_clip_keeps_every_atom_in_frame(monkeypatch):
+    m, stub = framing_stub(monkeypatch)
+    stub.objects = {"obj": "object:molecule", "off": "object:molecule"}
+    stub.enabled = {"obj"}
+    inside, outside, behind = (0.0, 0.0, 8.0), (200.0, 0.0, 20.0), (0.0, 0.0, 1000.0)
+    stub.coords["obj"] = [*stub.coords["lig"], inside, outside, behind]
+    # A disabled object is not drawn, so it does not move the plane either.
+    stub.coords["off"] = [(0.0, 0.0, 15.0)]
+    m.style_frame("lig", quiet="1")
+    view = stub.view
+    distance = -view[11]
+    # The atom 8 A in front of the focus sets the plane; the one outside the image, the one behind
+    # the camera and the disabled one do not.
+    assert distance - inside[2] > view[15]
+    assert view[15] == pytest.approx(distance - inside[2] - 1)
+    assert view[16] == pytest.approx(distance + 12)
+
+
+def test_frame_counts_only_context_atoms_the_view_keeps(monkeypatch):
+    m, stub = framing_stub(monkeypatch)
+    stub.objects = {"obj": "object:molecule"}
+    stub.enabled = {"obj"}
+    # Over the focus point (3, 1, 0) and in frame; and over (0, +-1, 0) but behind the camera.
+    kept, unseen = (3.0, 1.0, 2.0), (0.0, 0.0, 1000.0)
+    stub.coords["obj"] = [*stub.coords["lig"], kept, unseen]
+    stub.coords["ctx"] = [kept, unseen]
+    # Keep the view as it is, so that the behind-camera atom stays over the focus.
+    monkeypatch.setattr(m, "best_rotation", lambda focus, context: (0.0, 0.0, 0.99))
+    assert m.style_frame("lig", context="ctx", quiet="1") == pytest.approx(1 / 6)
 
 
 def test_frame_prints_the_covered_percentage(monkeypatch, capsys):

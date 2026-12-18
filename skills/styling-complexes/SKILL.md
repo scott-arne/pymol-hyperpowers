@@ -27,7 +27,7 @@ Commands go through `do`, one per line. `lig` and `site` are the `using-pymol` s
    - `site=` defaults to the protein residues within 4 Å of the ligand (`byres (polymer.protein within 4 of lig) and not lig`). `lig` must lie in one object; `site` may span objects.
    - `chains=1` colours the cartoon by chain from `palette` (default `Light`) instead of grey.
    - `frame=1` (default) runs `style_frame lig, mode=site` with its default image size of 900 x 640 px. `style_complex` takes no width or height. `frame=0` keeps your view.
-   - `transparency=auto` (default) sets `cartoon_transparency 0.35` when the framed view leaves more than 30% of the ligand covered or the site has more than 12 residues; otherwise 0. `transparency=0` or another number from 0 to 1 sets it directly.
+   - `transparency=auto` (default) sets `cartoon_transparency 0.35` when the framed view leaves more than 30% of the ligand covered; otherwise 0. The size of the site does not count. `transparency=0` or another number from 0 to 1 sets it directly.
 4. **Re-frame for the final image size** unless the final image is 900 x 640 px: `style_frame lig, mode=site, width=<w>, height=<h>`, after `style_complex` and before the preview and `style_render`. Framing depends on the aspect, so without this the image can get wide borders or clip the site.
    - `<w>` and `<h>` are the final image's pixels: 1200 and 1200 for `size=cell_ga`, 975 and 525 for `size=acs_toc` at 300 dpi, or the `width` and `height` you give `style_render`, converted to pixels at `dpi` when given in `in` or `mm`.
    - A render that keeps the window aspect (no `size`, which renders `acs1`, or `acs2`, `nature1`, `nature2`, or a `width` or `height` alone) gets the viewport size from `get_viewport`.

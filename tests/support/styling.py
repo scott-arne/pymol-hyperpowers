@@ -115,7 +115,8 @@ class StubCmd:
       it appears, keeping its atoms' properties, and ``get_session(group, partial=1)`` lists the group
       and everything below it.
     - ``enabled``: the set of enabled names. ``cell``: the objects whose unit cell is shown.
-    - ``colors``: colour name to RGB, which ``set_color`` writes.
+    - ``colors``: colour name to RGB, which ``set_color`` writes. It starts with the script's colours,
+      as loading the script defines them; ``get_color_index`` answers -1 for a name not in it.
     - ``extents``: name to ``[[min x, y, z], [max x, y, z]]`` for ``get_extent``; a name absent from it
       gets the extent of its atoms.
     - ``atoms``: dicts with ``model``, ``index``, ``ID``, ``elem``, ``name``, ``resn``, ``resi``,
@@ -129,7 +130,7 @@ class StubCmd:
       anything else raises ``CmdException("Invalid selection")``. ``select`` adds a named selection.
       ``get_legal_name`` returns every name unchanged; a test may assign its own rule.
     - ``view`` (18 floats), ``state`` (the current state), and ``_pymol.session``, PyMOL's session
-      storage.
+      storage. ``reinitialize`` drops every object and colour but keeps ``_pymol.session``, as PyMOL does.
 
     ``iterate`` and ``alter`` exec the expression once per selected atom, with the atom's fields,
     ``p``, ``s`` and the ``space`` dict; ``alter`` writes changed fields back. ``fail`` maps a method
@@ -167,7 +168,7 @@ class StubCmd:
         self.groups = groups or {}
         self.enabled = enabled or set()
         self.cell = cell or set()
-        self.colors = colors or {}
+        self.colors = dict(load_script().COLOURS) if colors is None else colors
         self.extents = extents or {}
         self.atoms = atoms or []
         for a in self.atoms:
@@ -592,6 +593,35 @@ class StubCmd:
 
     def get_color_tuple(self, name, *args, **kwargs):
         return self._record("get_color_tuple", (name, *args), kwargs, lambda: self.colors[name])
+
+    def get_color_index(self, name, *args, **kwargs):
+        def read():
+            names = list(self.colors)
+            return names.index(name) if name in self.colors else -1
+
+        return self._record("get_color_index", (name, *args), kwargs, read)
+
+    # The session
+
+    def reinitialize(self, *args, **kwargs):
+        def act():
+            for table in (
+                self.objects,
+                self.groups,
+                self.object_settings,
+                self.atom_settings,
+                self.bond_settings,
+                self.extents,
+                self.selections,
+                self.colors,
+            ):
+                table.clear()
+            self.enabled.clear()
+            self.cell.clear()
+            self.atoms.clear()
+            self.bonds.clear()
+
+        self._record("reinitialize", args, kwargs, act)
 
     # Atom expressions
 

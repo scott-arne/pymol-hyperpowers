@@ -42,6 +42,7 @@ style_render = cmd.keyword["style_render"][0]
 style_blur = cmd.keyword["style_blur"][0]
 style_scene = cmd.keyword["style_scene"][0]
 style_chains = cmd.keyword["style_chains"][0]
+style_ligand = cmd.keyword["style_ligand"][0]
 style_complex = cmd.keyword["style_complex"][0]
 interactions = cmd.keyword["interactions"][0]
 interactions_clear = cmd.keyword["interactions_clear"][0]
@@ -164,6 +165,25 @@ def test_record_survives_pse_round_trip(tmp_path: Path) -> None:
     r = probe(tmp_path, BODY_PSE)
     assert r["ambient"] == r["ambient_before"]
     assert r["loaded"] != r["ambient_before"]
+
+
+BODY_REINIT = """
+cmd.load(HSG, "hsg")
+first = style_ligand("resn MK1", quiet="1")
+# reinitialize deletes the objects and the hp_st_ colours but keeps cmd._pymol.session.
+cmd.reinitialize()
+cmd.load(HSG, "again")
+try:
+    second, error = style_ligand("resn MK1", quiet="1"), ""
+except Exception as exc:
+    second, error = None, str(exc)
+emit({"first": first, "second": second, "error": error, "objects": sorted(G["read_record"](cmd)["objects"])})
+"""
+
+
+def test_reinitialize_then_style_again(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_REINIT)
+    assert r == {"first": "hp_st_accent_1", "second": "hp_st_accent_1", "error": "", "objects": ["again"]}
 
 
 # --- Interactions and styling, in either order ---------------------------------------------------
@@ -437,6 +457,61 @@ def test_close_range_outlines_stay_visible(tmp_path: Path) -> None:
     assert r["dark_edge_fraction"] > 0.3, r
     # At close range the loop radius rule leaves PyMOL's default alone.
     assert r["loop_radius"] == pytest.approx(0.2), r
+
+
+# The site front clip plane: nothing drawn inside the image may lie in front of it, as a cut cartoon
+# shows its unlit inside as black patches.
+BODY_FRONT_CLIP = """
+import math
+import numpy as np
+from PIL import Image
+
+cmd.load(HSG, "hsg")
+prep("MK1")
+cmd.viewport(900, 600)
+style_scene(quiet="1")
+# An opaque cartoon: a transparent one lightens the cut inside, so the patches would read grey.
+result = style_complex("lig", transparency="0", quiet="1")
+out = os.path.join(OUT, "site.png")
+width, height = style_render(out)
+view = cmd.get_view()
+to_camera = G["to_camera"]
+half = math.tan(math.radians(float(cmd.get("field_of_view"))) / 2.0)
+in_frame = cut = 0
+for obj in cmd.get_names("objects", enabled_only=1):
+    if cmd.get_type(obj) != "object:molecule":
+        continue
+    for p in cmd.get_coords(obj).tolist():
+        x, y, z = to_camera(view, p)
+        ex, ey, depth = x + view[9], y + view[10], -(z + view[11])
+        if depth > 0 and abs(ex) <= depth * half * width / height and abs(ey) <= depth * half:
+            in_frame += 1
+            cut += depth < view[15]
+img = np.asarray(Image.open(out).convert("RGB"), dtype=float) / 255.0
+dark = img.mean(axis=2) < 0.1
+rows, cols = dark.shape
+padded = np.pad(dark, 3)
+patch = np.ones_like(dark)
+for dy in range(7):
+    for dx in range(7):
+        patch &= padded[dy:dy + rows, dx:dx + cols]
+emit({
+    "size": [width, height],
+    "in_frame": in_frame,
+    "cut": cut,
+    "patch_fraction": float(patch.mean()),
+    "covered": result["covered"],
+    "transparency": result["transparency"],
+})
+"""
+
+
+def test_site_front_clip_cuts_nothing_in_frame(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_FRONT_CLIP, timeout=300)
+    assert r["size"] == [999, 666]
+    assert r["in_frame"] > 100, r
+    assert r["cut"] == 0, r
+    assert r["patch_fraction"] < 0.001, r
 
 
 # style_complex frames at style_frame's 900 x 640 default; styling-complexes re-frames for the final size.

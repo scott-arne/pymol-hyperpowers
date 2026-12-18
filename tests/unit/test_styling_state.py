@@ -1,6 +1,10 @@
+import importlib.util
+import sys
+import types
+
 import pytest
 
-from support.styling import setup, two_atoms
+from support.styling import SCRIPT_PATH, AtomProperties, setup, two_atoms
 
 
 def fail_inside_transaction(m, stub, body):
@@ -240,3 +244,93 @@ def test_reset_without_record(monkeypatch, capsys):
     m, _ = setup(monkeypatch)
     m.style_reset()
     assert capsys.readouterr().out.strip() == "style_reset: nothing recorded"
+
+
+def test_reinitialize_starts_a_fresh_record(monkeypatch):
+    m, stub = setup(monkeypatch, objects={"a": "object:molecule"}, atoms=two_atoms("a"), bonds={("a", 1, 2, 1)})
+    assert m.style_ligand("a", quiet="1") == "hp_st_accent_1"
+    stub.reinitialize()
+    stub.objects["b"] = "object:molecule"
+    stub.atoms.extend({**atom, "p": AtomProperties()} for atom in two_atoms("b"))
+    stub.bonds.add(("b", 1, 2, 1))
+    # The record from before the reinitialize would hold accent 1 for the deleted object's ligand.
+    assert m.style_ligand("b", quiet="1") == "hp_st_accent_1"
+    assert list(m.read_record(stub)["objects"]) == ["b"]
+    assert set(m.COLOURS) <= set(stub.colors)
+
+
+def test_present_colours_keep_the_record(monkeypatch):
+    m, stub = setup(monkeypatch, settings={"ambient": 0.14})
+    with m.Transaction(stub) as tx:
+        tx.set_global("ambient", 0.45)
+    before = m.read_record(stub)
+    stub.calls.clear()
+    assert m.ensure_session(stub) is False
+    assert m.read_record(stub) == before
+    assert not [c for c in stub.calls if c[0] == "set_color"]
+
+
+def test_a_missing_colour_redefines_them_and_empties_the_record(monkeypatch):
+    m, stub = setup(monkeypatch, settings={"ambient": 0.14})
+    with m.Transaction(stub) as tx:
+        tx.set_global("ambient", 0.45)
+    del stub.colors["hp_st_accent_3"]
+    assert m.ensure_session(stub) is True
+    assert set(m.COLOURS) <= set(stub.colors)
+    assert stub._pymol.session.hp_styling == {
+        "version": 1,
+        "baseline": {},
+        "objects": {},
+        "owned": {},
+        "preset": None,
+        "accents": {},
+    }
+
+
+COMMANDS = {
+    "style_reset": (),
+    "style_clear": ("m",),
+    "style_frame": ("m",),
+    "style_fit": ("m",),
+    "style_tidy_ss": ("m",),
+    "style_render": ("out.png",),
+    "style_blur": ("out.png",),
+    "style_scene": (),
+    "style_chains": ("m",),
+    "style_ligand": ("m",),
+    "style_complex": ("m",),
+    "style_grid": ("m",),
+}
+
+
+def test_the_session_check_covers_every_registered_command(monkeypatch):
+    registered = {}
+    fake_cmd = types.SimpleNamespace(
+        set_color=lambda name, rgb: None,
+        get_color_index=lambda name: -1,
+        extend=registered.__setitem__,
+        _pymol=types.SimpleNamespace(session=types.SimpleNamespace()),
+    )
+    monkeypatch.setitem(sys.modules, "pymol", types.SimpleNamespace(cmd=fake_cmd))
+    spec = importlib.util.spec_from_file_location("pymol_styling_registered", SCRIPT_PATH)
+    assert spec is not None
+    assert spec.loader is not None
+    spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    assert set(registered) == set(COMMANDS)
+
+
+@pytest.mark.parametrize("command", sorted(COMMANDS))
+def test_every_command_checks_the_session_first(monkeypatch, command):
+    m, stub = setup(monkeypatch)
+
+    class CheckedError(Exception):
+        pass
+
+    def check(cmd):
+        assert cmd is stub
+        assert not stub.calls, stub.calls
+        raise CheckedError
+
+    monkeypatch.setattr(m, "ensure_session", check)
+    with pytest.raises(CheckedError):
+        getattr(m, command)(*COMMANDS[command])
