@@ -109,9 +109,11 @@ class StubCmd:
       ``get_bond`` answers in PyMOL's shape, ``[[model, [[index1, index2, value or None], ...]], ...]``,
       and ``set_bond`` and ``unset_bond`` act on the bonds between their two selections.
     - ``objects``: name to type string (``"object:molecule"``, ``"selection"`` and so on); ``get_names``
-      leaves selections out unless asked for ``"all"``. ``groups``: member to group. ``group`` adds and
-      removes members, ``set_name`` renames an object everywhere it appears, keeping its atoms'
-      properties, and ``get_session(group, partial=1)`` lists the group and everything below it.
+      leaves selections out unless asked for ``"all"``. ``groups``: member to group. ``group`` adds
+      members and raises a group one level; its ``remove`` action does nothing, as in PyMOL 3.2.
+      ``ungroup`` moves a non-group member to the top level. ``set_name`` renames an object everywhere
+      it appears, keeping its atoms' properties, and ``get_session(group, partial=1)`` lists the group
+      and everything below it.
     - ``enabled``: the set of enabled names. ``cell``: the objects whose unit cell is shown.
     - ``colors``: colour name to RGB, which ``set_color`` writes.
     - ``extents``: name to ``[[min x, y, z], [max x, y, z]]`` for ``get_extent``; a name absent from it
@@ -393,14 +395,30 @@ class StubCmd:
                 for member in members.split():
                     self.groups[member] = name
             elif action == "remove":
-                # PyMOL acts only on the listed names whose group is ``name``; they move to the top level.
-                for member in members.split():
-                    if self.groups.get(member) == name:
-                        del self.groups[member]
+                # Measured in PyMOL 3.2: the members stay in the group, and go with it when it is deleted.
+                pass
+            elif action == "raise":
+                # The group moves up one level, keeping its own members.
+                parent = self.groups.get(name, "")
+                grandparent = self.groups.get(parent, "")
+                if grandparent:
+                    self.groups[name] = grandparent
+                else:
+                    self.groups.pop(name, None)
             else:
                 raise NotImplementedError(f"StubCmd.group does not model action={action!r}")
 
         self._record("group", (name, members, action, *args), kwargs, act)
+
+    def ungroup(self, members, *args, **kwargs):
+        def act():
+            for member in members.split():
+                if self.objects.get(member) == "object:group":
+                    # PyMOL acts on a group's members instead, which the script avoids.
+                    raise NotImplementedError("StubCmd.ungroup does not model ungrouping a group's members")
+                self.groups.pop(member, None)
+
+        self._record("ungroup", (members, *args), kwargs, act)
 
     def get_session(self, names="", partial=0, *args, **kwargs):
         def read():

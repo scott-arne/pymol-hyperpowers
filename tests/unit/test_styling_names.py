@@ -102,6 +102,27 @@ def test_clear_moves_foreign_group_members_out(monkeypatch):
     assert m.read_record(stub)["owned"] == {}
 
 
+def test_clear_raises_a_foreign_nested_group_with_its_members(monkeypatch):
+    # PyMOL 3.2 ignores ``group <g>, <member>, action=remove``, and ``ungroup`` on a group acts on
+    # its members, so a user's group inside an output group must be raised to survive.
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
+
+    def build(temp):
+        group = temp("mates")
+        stub.group(group, make(stub, temp("m01000000")))
+        return {group: "m_mates", temp("m01000000"): "m_m01000000"}
+
+    with m.Transaction(stub) as tx:
+        m.replace_outputs(tx, "m", "style_lattice", build)
+    add_molecule(stub, "mine")
+    stub.group("my_group", "mine")
+    stub.group("m_mates", "my_group")
+    m.style_clear("m", quiet="1")
+    assert {"mine", "my_group"} <= set(stub.objects)
+    assert stub.groups == {"mine": "my_group"}
+    assert not {"m_mates", "m_m01000000"} & set(stub.objects)
+
+
 def test_pre_existing_private_looking_names_are_never_touched(monkeypatch):
     m, stub, _ = owned_surface(monkeypatch)
     add_molecule(stub, "_hp_st_tmp_00000000_surf")

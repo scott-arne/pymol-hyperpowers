@@ -1054,8 +1054,15 @@ def _delete_outputs(cmd: Any, names: Sequence[str]) -> None:  # noqa: ANN401
     for name in names:
         if name in cmd.get_names("all") and cmd.get_type(name) == "object:group":
             for member in _group_members(cmd, name):
-                if member not in doomed:
-                    cmd.group(name, member, action="remove")
+                if member in doomed:
+                    continue
+                # PyMOL 3.2 ignores ``group <name>, <member>, action=remove``. ``ungroup`` on a group
+                # acts on its members, so a nested group is raised instead and keeps its own members
+                # (as ``_release_foreign_members`` in pymol_interactions.py).
+                if cmd.get_type(member) == "object:group":
+                    cmd.group(member, action="raise")
+                else:
+                    cmd.ungroup(member)
     for name in names:
         # A member is already gone when its group was deleted before it.
         if name in cmd.get_names("all"):
