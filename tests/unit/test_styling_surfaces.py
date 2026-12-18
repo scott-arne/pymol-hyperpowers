@@ -397,3 +397,26 @@ def test_missing_tool(monkeypatch):
     monkeypatch.setattr(m, "find_tool", lambda n: None)
     with pytest.raises(m.CmdException, match="pdb2pqr30 not found"):
         m.style_esp("m")
+
+
+def test_a_user_object_made_after_the_switch_survives_reset(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map", "dens": "object:map"})
+    m.style_esp("m", source="map", map="pot", density="dens")
+    m.style_esp("m", source="map", map="pot")
+    assert "m_esp_iso" not in stub.objects
+    _replace_with_user_object(stub, "m_esp_iso", _USER_SETTINGS)
+    m.style_reset(quiet="1")
+    assert stub.object_settings["m_esp_iso"] == _USER_SETTINGS
+
+
+def test_a_failed_switch_keeps_the_old_destination_baseline(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map", "dens": "object:map"})
+    m.style_esp("m", source="map", map="pot", density="dens")
+    baseline = m.read_record(stub)["objects"]["m_esp_iso"]
+    with monkeypatch.context() as patch:
+        patch.setattr(stub, "ramp_new", lambda *a, **k: (_ for _ in ()).throw(m.CmdException("boom")))
+        with pytest.raises(m.CmdException, match="boom"):
+            m.style_esp("m", source="map", map="pot")
+    assert m.read_record(stub)["objects"]["m_esp_iso"] == baseline
+    m.style_reset(quiet="1")
+    assert "m_esp_iso" not in stub.objects

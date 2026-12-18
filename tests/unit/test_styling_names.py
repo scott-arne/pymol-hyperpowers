@@ -354,3 +354,26 @@ def test_rollback_moves_a_foreign_member_of_a_new_group_out(monkeypatch):
     assert stub.groups.get("mine", "") == ""
     assert not {"m_mates", "m_m01000000"} & set(stub.objects)
     assert private_names(stub) == []
+
+
+def test_replaced_output_baseline_is_dropped_on_commit_and_kept_on_failure(monkeypatch):
+    m, stub, _ = owned_surface(monkeypatch)
+
+    def replace(fail):
+        with m.Transaction(stub) as tx:
+            tx.set_object("surface_color", "red", "m_surf")
+            m.replace_outputs(tx, "m", "style_surface", lambda temp: {make(stub, temp("surf")): "m_surf"})
+            if fail:
+                raise RuntimeError("later step failed")
+
+    with pytest.raises(RuntimeError):
+        replace(fail=True)
+    assert "m_surf" not in m.read_record(stub)["objects"]  # the failed run's own record is never written
+    with m.Transaction(stub) as tx:
+        tx.set_object("surface_color", "red", "m_surf")
+    assert "m_surf" in m.read_record(stub)["objects"]
+    with pytest.raises(RuntimeError):
+        replace(fail=True)
+    assert "m_surf" in m.read_record(stub)["objects"]
+    replace(fail=False)
+    assert "m_surf" not in m.read_record(stub)["objects"]

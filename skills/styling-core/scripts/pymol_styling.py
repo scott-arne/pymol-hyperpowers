@@ -1131,6 +1131,8 @@ def replace_outputs(
     cmd, record = tx.cmd, tx.record
     token = fresh_token(cmd)
     before = copy.deepcopy(record["owned"])
+    # Baselines dropped with the previous outputs; a failure puts them back with the owned entries.
+    dropped_baselines: dict[str, Any] = {}
     temp_prefix = f"{_TEMP_PREFIX}{token}_"
     finals: list[str] = []
     backups: dict[str, str] = {}
@@ -1160,6 +1162,7 @@ def replace_outputs(
                 failures.append(f"renaming {backup} back to {previous} ({error})")
         record["owned"].clear()
         record["owned"].update(copy.deepcopy(before))
+        record["objects"].update(dropped_baselines)
         if failures:
             raise CmdException(f"replacing the output of {command} for {target} left: {'; '.join(failures)}")
 
@@ -1170,6 +1173,10 @@ def replace_outputs(
         owned = record["owned"]
         previous = [name for name in list(owned) if owned_by(record, name, target, command)]
         for name in previous:
+            # What was recorded for a previous output must never be applied to a later object of
+            # that name (the user's, or the re-created output, which records its own originals).
+            if name in record["objects"]:
+                dropped_baselines[name] = record["objects"].pop(name)
             # An output that fails its marker check is the user's now: it is dropped, never renamed.
             if not is_owned(cmd, record, name):
                 del owned[name]
@@ -2643,8 +2650,9 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
         replace_outputs(tx, target, "style_esp", build)
         coloured = iso_name if density_map else surf
         owned[ramp_name]["coloured"] = coloured
-        # The record is only written when the outermost transaction commits, so dropping these
-        # baselines is undone with a failure, like the rest of the record.
+        # Destinations outside this command's outputs (a ``style_surface`` surface), which
+        # replace_outputs does not drop baselines for. The record is only written when the
+        # outermost transaction commits, so a failure discards this like the rest of the record.
         for old in earlier - restorable - {coloured}:
             tx.record["objects"].pop(old, None)
         present = set(cmd.get_names("all"))
