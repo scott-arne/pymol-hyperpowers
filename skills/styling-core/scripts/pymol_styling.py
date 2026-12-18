@@ -1564,6 +1564,8 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
 ) -> float:
     """Orient the camera for the clearest view of a selection and fit it to the image.
 
+    In ``site`` mode the front clip plane goes 3 A in front of the focus and the rear plane 12 A behind it.
+
     :param focus: The selection to show.
     :param mode: ``site`` to fit the focus plus ``buffer``; ``overview`` to fit the whole object.
     :param context: Selection that may hide the focus. Empty for the polymer backbone near the focus,
@@ -1574,8 +1576,6 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     :param quiet: ``1`` to skip the summary line.
     :returns: The fraction of the focus covered in the chosen view.
     :raises CmdException: When an argument is invalid or the focus holds no atoms.
-
-    In ``site`` mode the front clip plane goes 3 A in front of the focus and the rear plane 12 A behind it.
     """
     cmd = _cmd()
     ensure_session(cmd)
