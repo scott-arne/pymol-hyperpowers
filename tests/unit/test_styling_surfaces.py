@@ -283,6 +283,36 @@ def test_changing_name_uncolours_the_old_surface(monkeypatch):
     assert _esp_settings(stub, "alt_surf") == {"surface_color": None, "surface_ramp_above_mode": None}
 
 
+def _replace_with_user_object(stub, name, settings):
+    """Delete ``name`` and make the user's own object under it, with settings of the user's choosing."""
+    stub.delete(name)
+    stub.objects[name] = "object:map"
+    stub.object_settings[name] = dict(settings)
+
+
+_USER_SETTINGS = {"surface_color": "user_colour", "surface_ramp_above_mode": 7}
+
+
+def test_switching_to_surface_leaves_a_user_object_that_replaced_the_isosurface(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map", "dens": "object:map"})
+    m.style_esp("m", source="map", map="pot", density="dens")
+    _replace_with_user_object(stub, "m_esp_iso", _USER_SETTINGS)
+    m.style_esp("m", source="map", map="pot")
+    assert stub.object_settings["m_esp_iso"] == _USER_SETTINGS
+    m.style_reset(quiet="1")
+    assert stub.object_settings["m_esp_iso"] == _USER_SETTINGS
+
+
+def test_switching_to_density_leaves_a_user_object_that_replaced_the_surface(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map", "dens": "object:map"})
+    m.style_esp("m", source="map", map="pot")
+    _replace_with_user_object(stub, "m_surf", _USER_SETTINGS)
+    m.style_esp("m", source="map", map="pot", density="dens")
+    assert stub.object_settings["m_surf"] == _USER_SETTINGS
+    m.style_reset(quiet="1")
+    assert stub.object_settings["m_surf"] == _USER_SETTINGS
+
+
 def test_a_failed_switch_keeps_the_previous_surface_coloured(monkeypatch):
     m, stub = surface_stub(monkeypatch, maps={"pot": "object:map", "dens": "object:map"})
     m.style_esp("m", source="map", map="pot")

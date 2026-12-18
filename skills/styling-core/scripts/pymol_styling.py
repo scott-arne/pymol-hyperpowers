@@ -2637,11 +2637,19 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
             for entry in owned.values()
             if entry["target"] == target and entry["command"] == "style_esp" and "coloured" in entry
         }
+        # Checked before replace_outputs moves the old outputs aside. An earlier destination that
+        # fails its ownership check was replaced by the user's own object, which is never touched.
+        restorable = {old for old in earlier if is_owned(cmd, tx.record, old)}
         replace_outputs(tx, target, "style_esp", build)
         coloured = iso_name if density_map else surf
         owned[ramp_name]["coloured"] = coloured
+        # The record is only written when the outermost transaction commits, so dropping these
+        # baselines is undone with a failure, like the rest of the record.
+        for old in earlier - restorable - {coloured}:
+            tx.record["objects"].pop(old, None)
         present = set(cmd.get_names("all"))
-        for old in sorted(earlier - {coloured}):
+        # An old isosurface was replaced by replace_outputs, so only a surface is still there to restore.
+        for old in sorted(restorable - {coloured}):
             if old not in present:
                 continue
             originals = tx.record["objects"].get(old, {}).get("settings", {})
