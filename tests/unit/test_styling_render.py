@@ -1,3 +1,4 @@
+import contextlib
 import math
 import time
 from pathlib import Path
@@ -183,6 +184,26 @@ def test_blur_budget_and_restore(monkeypatch, tmp_path):
     assert sum(1 for n, _, _ in stub.calls if n == "png") == 1
     with pytest.raises(m.CmdException, match="samples"):
         m.style_blur(str(tmp_path / "b.png"), samples="1")
+
+
+def test_blur_turns_about_the_focus_origin_in_every_frame(monkeypatch, tmp_path):
+    m, stub = render_stub(monkeypatch)
+    focus_origin = [5.0, 6.0, 7.0]
+    stub.origin = lambda selection, *a, **k: stub.view.__setitem__(slice(12, 15), focus_origin)
+    origins = []
+    original_png = stub.png
+
+    def png(filename, *args, **kwargs):
+        origins.append(stub.view[12:15])
+        original_png(filename, *args, **kwargs)
+
+    stub.png = png
+    view = list(stub.view)
+    # The stub frames are not real images, so averaging fails after the frame loop under test.
+    with contextlib.suppress(Exception):
+        m.style_blur(str(tmp_path / "b.png"), budget="1000", preview="1", samples="4", focus="all")
+    assert origins == [focus_origin] * 4
+    assert stub.view == view
 
 
 def test_blur_frames_are_removed_when_a_frame_fails(monkeypatch, tmp_path):

@@ -1810,6 +1810,8 @@ def style_blur(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     try:
         if focus.strip():
             cmd.origin(focus)
+        # Taken after origin() so each frame turns about the focus; ``original`` returns the user's camera last.
+        per_frame = tuple(cmd.get_view())
         frames = []
         for i, (x_deg, y_deg) in enumerate(blur_offsets(count, spread)):
             frame = str(Path(folder) / f"frame{i:03d}.png")
@@ -1817,7 +1819,7 @@ def style_blur(  # noqa: PLR0917  # PyMOL passes command arguments positionally
             cmd.turn("x", x_deg)
             cmd.turn("y", y_deg)
             cmd.png(frame, width=w, height=h, ray=0 if draft else 1)
-            cmd.set_view(original)
+            cmd.set_view(per_frame)
             frames.append(frame)
             if i == 0:
                 estimate = (time.monotonic() - started) * count
