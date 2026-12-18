@@ -2313,6 +2313,146 @@ def style_complex(  # noqa: PLR0917  # PyMOL passes command arguments positional
     }
 
 
+_YRB_RED = {("ASP", "OD1"), ("ASP", "OD2"), ("GLU", "OE1"), ("GLU", "OE2")}
+_YRB_BLUE = {("LYS", "NZ"), ("ARG", "NE"), ("ARG", "NH1"), ("ARG", "NH2")}
+_YRB_COLOURS = {"y": "hp_st_yrb_y", "r": "hp_st_yrb_r", "b": "hp_st_yrb_b", "w": "hp_st_yrb_w"}
+# Atoms per ``color`` call, so that no selection string grows with the size of the protein.
+_COLOUR_CHUNK = 500
+
+
+def yrb_class(resn: str, name: str, elem: str, bonded: Collection[str]) -> str:
+    """Classify an atom for YRB colouring (Hagemans et al., 2015), in the order of the rules.
+
+    :param resn: Residue name.
+    :param name: Atom name.
+    :param elem: Element symbol.
+    :param bonded: Element symbols of the atoms bonded to it.
+    :returns: ``r`` for the acidic oxygens, ``b`` for the basic nitrogens, ``y`` for a carbon bonded
+        to no nitrogen or oxygen, else ``w``.
+    """
+    if (resn, name) in _YRB_RED:
+        return "r"
+    if (resn, name) in _YRB_BLUE:
+        return "b"
+    if elem == "C" and not {"N", "O"} & set(bonded):
+        return "y"
+    return "w"
+
+
+def _colour_indices(cmd: Any, obj: str, colour: str, indices: Sequence[int]) -> None:  # noqa: ANN401
+    for start in range(0, len(indices), _COLOUR_CHUNK):
+        chunk = "+".join(str(i) for i in indices[start : start + _COLOUR_CHUNK])
+        cmd.color(colour, f"({obj}) and index {chunk}")
+
+
+def _colour_yrb(cmd: Any, surf: str) -> list[str]:  # noqa: ANN401
+    """Colour every atom of the surface copy by ``yrb_class`` and return the colours used."""
+    polar: set[int] = set()
+    cmd.iterate(f"({surf}) and elem C and neighbor (({surf}) and elem N+O)", "polar.add(index)", space={"polar": polar})
+    groups: dict[str, list[int]] = {}
+
+    def classify(index: int, resn: str, name: str, elem: str) -> None:
+        # Only whether a polar neighbour exists matters to the rules, so one stands for all.
+        bonded = ("N",) if index in polar else ()
+        groups.setdefault(yrb_class(resn, name, elem, bonded), []).append(index)
+
+    cmd.iterate(f"({surf})", "classify(index, resn, name, elem)", space={"classify": classify})
+    for key, indices in groups.items():
+        _colour_indices(cmd, surf, _YRB_COLOURS[key], indices)
+    return [_YRB_COLOURS[key] for key in groups]
+
+
+def style_surface(  # noqa: PLR0917  # PyMOL passes command arguments positionally
+    obj: str,
+    scheme: str = "yrb",
+    carve: str = "",
+    cutoff: str = "7",
+    ao: str = "10",
+    transparency: str = "0",
+    cavities: str = "0",
+    ligand: str = "",
+    name: str = "",
+) -> str:
+    """Show a surface of the whole polymer on a heavy-atom copy, optionally carved around a selection.
+
+    The copy ``<obj>_surf`` and the carve selection ``<obj>_carve`` are owned outputs, replaced by
+    each call. A carve is always a named selection, as an inline expression made the surface vanish.
+
+    :param obj: A molecule object.
+    :param scheme: ``yrb``, ``plain`` or ``chains``.
+    :param carve: A selection to carve the surface around; empty for no carving.
+    :param cutoff: Carve distance in angstroms.
+    :param ao: Ambient occlusion scale; ``0`` turns occlusion off.
+    :param transparency: Surface transparency from 0 to 1.
+    :param cavities: ``1`` to show only pockets and tunnels.
+    :param ligand: A ligand selection to recolour with ``style_ligand`` against the surface colours.
+    :param name: A base name replacing ``obj`` in the output names.
+    :returns: The surface object's name.
+    :raises CmdException: When an argument is invalid or a selection holds no atoms; nothing is changed.
+    """
+    cmd = _cmd()
+    ensure_session(cmd)
+    target = str(obj).strip()
+    require_molecule(cmd, target)
+    kind = parse_choice(scheme, "scheme", ("yrb", "plain", "chains"))
+    carve_sel = str(carve).strip()
+    carve_cutoff = parse_number(cutoff, "cutoff")
+    if carve_cutoff <= 0:
+        raise CmdException(f"cutoff must be a number > 0, not {cutoff!r}")
+    scale = parse_number(ao, "ao", low=0)
+    alpha = parse_number(transparency, "transparency", 0, 1)
+    pockets = parse_flag(cavities, "cavities")
+    ligand_sel = str(ligand).strip()
+    for argument, selection in (("carve", carve_sel), ("ligand", ligand_sel)):
+        if selection and cmd.count_atoms(f"({selection})") == 0:
+            raise CmdException(f"{argument} matches no atoms: {selection}")
+    surf = derived_name(cmd, target, "surf", name)
+    carve_name = derived_name(cmd, target, "carve", name)
+    chains = list(cmd.get_chains(f"({target})"))
+
+    def build(temp: Callable[[str], str]) -> dict[str, str]:
+        staged = temp("surf")
+        cmd.create(staged, f"({target}) and polymer and not hydro")
+        cmd.hide("everything", staged)
+        cmd.show("surface", staged)
+        outputs = {staged: surf}
+        if carve_sel:
+            carved = temp("carve")
+            # Not enabled: a visible selection would draw squares over the atoms.
+            cmd.select(carved, f"({carve_sel})", enable=0)
+            outputs[carved] = carve_name
+        return outputs
+
+    with Transaction(cmd) as tx:
+        replace_outputs(tx, target, "style_surface", build)
+        # A copy keeps the atom-level surface colours of its source, which would override the scheme.
+        cmd.unset("surface_color", f"({surf})")
+        if kind == "yrb":
+            used = _colour_yrb(cmd, surf)
+        elif kind == "plain":
+            cmd.color("hp_st_surface", f"({surf})")
+            used = ["hp_st_surface"]
+        else:
+            colours, _ = assign_palette(chains, "Light")
+            for chain, colour in colours.items():
+                cmd.color(colour, _chain_selection(surf, chain))
+            used = list(colours.values())
+        note_on_screen(tx.record, used, surf)
+        tx.set_object("two_sided_lighting", 1, surf)
+        if carve_sel:
+            tx.set_object("surface_carve_selection", carve_name, surf)
+            tx.set_object("surface_carve_cutoff", carve_cutoff, surf)
+        tx.set_global("ambient_occlusion_mode", 1 if scale > 0 else 0)
+        if scale > 0:
+            tx.set_global("ambient_occlusion_scale", scale)
+        tx.set_object("transparency", alpha, surf)
+        if pockets:
+            tx.set_object("surface_cavity_mode", 1, surf)
+        if ligand_sel:
+            style_ligand(ligand_sel, quiet="1")
+    return surf
+
+
 def style_grid(objs: str, chains: str = "0") -> None:
     """Compare aligned complexes side by side with the same colours and one shared view.
 
@@ -2360,3 +2500,4 @@ else:
     _pymol_cmd.extend("style_ligand", style_ligand)
     _pymol_cmd.extend("style_complex", style_complex)
     _pymol_cmd.extend("style_grid", style_grid)
+    _pymol_cmd.extend("style_surface", style_surface)

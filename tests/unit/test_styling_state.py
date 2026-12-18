@@ -300,6 +300,7 @@ COMMANDS = {
     "style_ligand": ("m",),
     "style_complex": ("m",),
     "style_grid": ("m",),
+    "style_surface": ("m",),
 }
 
 
