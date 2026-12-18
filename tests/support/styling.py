@@ -1,9 +1,12 @@
-"""Load the styling script by path for its tests."""
+"""Load the styling script by path for its tests, and stand in for PyMOL while they run."""
 
+import copy
 import importlib.util
+import re
 import sys
 import types
 from pathlib import Path
+from types import SimpleNamespace
 
 SCRIPT_PATH = Path(__file__).resolve().parents[2] / "skills" / "styling-core" / "scripts" / "pymol_styling.py"
 _MODULE_NAME = "pymol_styling"
@@ -21,3 +24,403 @@ def load_script() -> types.ModuleType:
     sys.modules[_MODULE_NAME] = module
     spec.loader.exec_module(module)
     return module
+
+
+class AtomProperties(SimpleNamespace):
+    """An atom's properties, ``p`` in PyMOL's expressions: one never set reads ``None``, as in PyMOL."""
+
+    def __getattr__(self, name):
+        # Only reached for a property never set. Dunder lookups (copy, pickle) still fail.
+        if name.startswith("__"):
+            raise AttributeError(name)
+
+
+# PyMOL's setting indices, as ``pymol.setting._get_index`` reports them. Names not listed get the
+# next free number on first use, so every name has one stable index for the whole test run.
+_SETTING_INDEX = {"stick_radius": 21, "transparency": 138, "sphere_scale": 155, "cartoon_transparency": 279}
+
+
+def setting_index(name):
+    """Return the stub's index for a setting name, as ``pymol.setting._get_index`` does."""
+    if name not in _SETTING_INDEX:
+        _SETTING_INDEX[name] = 1000 + len(_SETTING_INDEX)
+    return _SETTING_INDEX[name]
+
+
+def _setting_type(value):
+    # PyMOL's setting types: 1 boolean, 2 int, 3 float, 4 float triple, 6 string.
+    if isinstance(value, bool):
+        return 1
+    if isinstance(value, int):
+        return 2
+    if isinstance(value, float):
+        return 3
+    if isinstance(value, (list, tuple)):
+        return 4
+    return 6
+
+
+class _SettingReader:
+    """``s`` in PyMOL's expressions: an atom's own value, else its object's, else the global one."""
+
+    def __init__(self, stub, atom):
+        self._stub = stub
+        self._atom = atom
+
+    def __getattr__(self, name):
+        stub, atom = self._stub, self._atom
+        own = stub.atom_settings.get((atom["model"], atom["index"]), {})
+        if name in own:
+            return own[name]
+        level = stub.object_settings.get(atom["model"], {})
+        if name in level:
+            return level[name]
+        return stub.settings.get(name)
+
+
+_INDEX_FILTER = re.compile(r"^(?P<base>.+?) and (?P<field>index|id) (?P<values>\d+(?:\+\d+)*)$")
+
+
+class StubCmd:
+    """Records every call in ``calls``, and answers the script's queries from tables, as PyMOL would.
+
+    Tables, each a constructor keyword:
+
+    - ``settings``: global setting name to value. A name absent from it is at PyMOL's default: it reads
+      as setting type 0 through ``get_setting_tuple`` and as ``None`` through ``get``, and ``unset``
+      with no selection removes the name again.
+    - ``object_settings``: object name to setting name to value, the object-level settings.
+    - ``atom_settings``: ``(model, index)`` to setting name to value. ``set(name, value, selection)``
+      on a selection that is not an object name writes here, and ``unset`` removes the entry, dropping
+      an atom whose last setting goes. ``iterate`` and ``alter`` expose ``s.<name>`` as the atom's value,
+      else its object's, else the global one.
+    - ``objects``: name to type string (``"object:molecule"`` and so on). ``groups``: member to group.
+    - ``enabled``: the set of enabled names. ``cell``: the objects whose unit cell is shown.
+    - ``colors``: colour name to RGB, which ``set_color`` writes.
+    - ``atoms``: dicts with ``model``, ``index``, ``ID``, ``elem``, ``name``, ``resn``, ``resi``,
+      ``chain``, ``segi``, ``color``, ``vdw``, ``ss``, ``reps``, ``coord`` and ``p`` (an
+      ``AtomProperties``, added when missing).
+    - ``bonds``: a set of ``(model, ID1, ID2, order)`` with ``ID1 < ID2``.
+    - ``selections``: selection text, without outer parentheses, to a list of ``(model, index)``.
+      Besides these, an object name selects its atoms, ``all`` selects every atom, ``A or B`` joins two
+      selections, and ``A and index i+j`` or ``A and id i+j`` narrows one, the forms the script builds;
+      anything else raises ``CmdException("Invalid selection")``.
+    - ``view`` (18 floats), ``state`` (the current state), and ``_pymol.session``, PyMOL's session
+      storage.
+
+    ``iterate`` and ``alter`` exec the expression once per selected atom, with the atom's fields,
+    ``p``, ``s`` and the ``space`` dict; ``alter`` writes changed fields back. ``fail`` maps a method
+    to n: its n-th call raises before it acts. ``fail_after`` does the same after the call has acted.
+    A method name the stub does not know raises ``AttributeError``, so a misspelled call in the script
+    fails here as it would in PyMOL.
+    """
+
+    def __init__(
+        self,
+        *,
+        settings=None,
+        object_settings=None,
+        atom_settings=None,
+        objects=None,
+        groups=None,
+        enabled=None,
+        cell=None,
+        colors=None,
+        atoms=None,
+        bonds=None,
+        selections=None,
+        view=None,
+        state=1,
+        fail=None,
+        fail_after=None,
+    ):
+        self.settings = settings or {}
+        self.object_settings = object_settings or {}
+        self.atom_settings = atom_settings or {}
+        self.objects = objects or {}
+        self.groups = groups or {}
+        self.enabled = enabled or set()
+        self.cell = cell or set()
+        self.colors = colors or {}
+        self.atoms = atoms or []
+        for a in self.atoms:
+            a.setdefault("p", AtomProperties())
+        self.bonds = bonds or set()
+        self.selections = selections or {}
+        self.view = view or [0.0] * 18
+        self.state = state
+        self.fail = fail or {}
+        self.fail_after = fail_after or {}
+        self.call_numbers = {}
+        self.calls = []
+        self._pymol = SimpleNamespace(session=SimpleNamespace())
+
+    def _record(self, name, args, kwargs, effect=None):
+        self.calls.append((name, args, kwargs))
+        n = self.call_numbers[name] = self.call_numbers.get(name, 0) + 1
+        if self.fail.get(name) == n:
+            raise load_script().CmdException(f"injected {name} failure")
+        result = effect() if effect is not None else None
+        if self.fail_after.get(name) == n:
+            raise load_script().CmdException(f"injected {name} failure after acting")
+        return result
+
+    # Selections
+
+    def _resolve(self, selection):
+        text = str(selection).strip()
+        while text.startswith("(") and text.endswith(")") and self._balanced(text[1:-1]):
+            text = text[1:-1].strip()
+        if text in self.selections:
+            return list(self.selections[text])
+        if text == "all":
+            return [(a["model"], a["index"]) for a in self.atoms]
+        if text in self.objects:
+            return [(a["model"], a["index"]) for a in self.atoms if a["model"] == text]
+        narrowed = _INDEX_FILTER.match(text)
+        if narrowed:
+            field = "index" if narrowed["field"] == "index" else "ID"
+            wanted = {int(v) for v in narrowed["values"].split("+")}
+            base = set(self._resolve(narrowed["base"]))
+            return [
+                (a["model"], a["index"]) for a in self.atoms if (a["model"], a["index"]) in base and a[field] in wanted
+            ]
+        if " or " in text:
+            left, _, right = text.partition(" or ")
+            joined = self._resolve(left) + self._resolve(right)
+            return list(dict.fromkeys(joined))
+        raise load_script().CmdException("Invalid selection")
+
+    @staticmethod
+    def _balanced(text):
+        depth = 0
+        for c in text:
+            depth += {"(": 1, ")": -1}.get(c, 0)
+            if depth < 0:
+                return False
+        return depth == 0
+
+    def _selected_atoms(self, selection):
+        keys = set(self._resolve(selection))
+        return [a for a in self.atoms if (a["model"], a["index"]) in keys]
+
+    def count_atoms(self, selection, *args, **kwargs):
+        return self._record("count_atoms", (selection, *args), kwargs, lambda: len(self._resolve(selection)))
+
+    # Settings
+
+    def get_setting_tuple(self, name, *args, **kwargs):
+        def read():
+            if name not in self.settings:
+                return (0, (None,))
+            value = self.settings[name]
+            kind = _setting_type(value)
+            return (kind, tuple(value)) if kind == 4 else (kind, (value,))
+
+        return self._record("get_setting_tuple", (name, *args), kwargs, read)
+
+    def get(self, name, *args, **kwargs):
+        return self._record("get", (name, *args), kwargs, lambda: self.settings.get(name))
+
+    def get_object_settings(self, obj, *args, **kwargs):
+        def read():
+            values = self.object_settings.get(obj)
+            if not values:
+                return None
+            return [[setting_index(n), _setting_type(v), v] for n, v in values.items()]
+
+        return self._record("get_object_settings", (obj, *args), kwargs, read)
+
+    def set(self, name, value, selection="", *args, **kwargs):
+        def act():
+            if selection == "":
+                self.settings[name] = value
+            elif selection in self.objects:
+                self.object_settings.setdefault(selection, {})[name] = value
+            else:
+                for key in self._resolve(selection):
+                    self.atom_settings.setdefault(key, {})[name] = value
+
+        self._record("set", (name, value, selection, *args), kwargs, act)
+
+    def unset(self, name, selection="", *args, **kwargs):
+        def act():
+            if selection == "":
+                self.settings.pop(name, None)
+            elif selection in self.objects:
+                self.object_settings.get(selection, {}).pop(name, None)
+            else:
+                for key in self._resolve(selection):
+                    own = self.atom_settings.get(key, {})
+                    own.pop(name, None)
+                    if not own:
+                        self.atom_settings.pop(key, None)
+
+        self._record("unset", (name, selection, *args), kwargs, act)
+
+    # Objects, visibility and bonds
+
+    def get_names(self, type="objects", enabled_only=0, *args, **kwargs):  # noqa: A002 - PyMOL's name
+        def read():
+            return [n for n in self.objects if not enabled_only or n in self.enabled]
+
+        return self._record("get_names", (type, enabled_only, *args), kwargs, read)
+
+    def get_type(self, name, *args, **kwargs):
+        return self._record("get_type", (name, *args), kwargs, lambda: self.objects[name])
+
+    def get_vis(self, *args, **kwargs):
+        def read():
+            # PyMOL's shape: name to [enabled, [], object-level representations on, ...]; 12 is the cell.
+            return {n: [int(n in self.enabled), [], [12] if n in self.cell else [], None] for n in self.objects}
+
+        return self._record("get_vis", args, kwargs, read)
+
+    def enable(self, name, *args, **kwargs):
+        self._record("enable", (name, *args), kwargs, lambda: self.enabled.add(name))
+
+    def disable(self, name, *args, **kwargs):
+        self._record("disable", (name, *args), kwargs, lambda: self.enabled.discard(name))
+
+    def show(self, representation="", selection="", *args, **kwargs):
+        def act():
+            if representation == "cell":
+                self.cell.add(selection)
+
+        self._record("show", (representation, selection, *args), kwargs, act)
+
+    def hide(self, representation="", selection="", *args, **kwargs):
+        def act():
+            if representation == "cell":
+                self.cell.discard(selection)
+
+        self._record("hide", (representation, selection, *args), kwargs, act)
+
+    def get_unused_name(self, prefix="tmp", *args, **kwargs):
+        def pick():
+            n = 1
+            while f"{prefix}{n:02d}" in self.objects:
+                n += 1
+            return f"{prefix}{n:02d}"
+
+        return self._record("get_unused_name", (prefix, *args), kwargs, pick)
+
+    def create(self, name, selection, *args, **kwargs):
+        def act():
+            # Copies keep their atom properties and atom-level settings and are numbered from 1, as in PyMOL.
+            copies = []
+            for n, a in enumerate(self._selected_atoms(selection), 1):
+                atom = {k: v for k, v in a.items() if k != "p"}
+                atom.update(model=name, index=n, p=copy.deepcopy(a["p"]))
+                copies.append(atom)
+                own = self.atom_settings.get((a["model"], a["index"]))
+                if own:
+                    self.atom_settings[(name, n)] = dict(own)
+            self.atoms.extend(copies)
+            self.objects[name] = "object:molecule"
+            self.enabled.add(name)
+
+        self._record("create", (name, selection, *args), kwargs, act)
+
+    def delete(self, name, *args, **kwargs):
+        self._record("delete", (name, *args), kwargs, lambda: self._delete(name))
+
+    def _delete(self, name):
+        # PyMOL deletes a group's members with the group, and ignores a name that does not exist.
+        if self.objects.get(name) == "object:group":
+            for member in [m for m, g in self.groups.items() if g == name]:
+                self._delete(member)
+        self.objects.pop(name, None)
+        self.groups.pop(name, None)
+        self.object_settings.pop(name, None)
+        self.enabled.discard(name)
+        self.cell.discard(name)
+        self.atoms = [a for a in self.atoms if a["model"] != name]
+        self.atom_settings = {k: v for k, v in self.atom_settings.items() if k[0] != name}
+        self.bonds = {b for b in self.bonds if b[0] != name}
+
+    def _one_atom(self, selection):
+        atoms = self._selected_atoms(selection)
+        if len(atoms) != 1:
+            raise load_script().CmdException(f"{selection} selects {len(atoms)} atoms, not one")
+        return atoms[0]
+
+    def bond(self, atom1, atom2, order=1, *args, **kwargs):
+        def act():
+            a, b = self._one_atom(atom1), self._one_atom(atom2)
+            low, high = sorted((a["ID"], b["ID"]))
+            self.bonds = {x for x in self.bonds if x[:3] != (a["model"], low, high)}
+            self.bonds.add((a["model"], low, high, int(order)))
+
+        self._record("bond", (atom1, atom2, order, *args), kwargs, act)
+
+    def unbond(self, atom1, atom2, *args, **kwargs):
+        def act():
+            a, b = self._one_atom(atom1), self._one_atom(atom2)
+            low, high = sorted((a["ID"], b["ID"]))
+            self.bonds = {x for x in self.bonds if x[:3] != (a["model"], low, high)}
+
+        self._record("unbond", (atom1, atom2, *args), kwargs, act)
+
+    # Colours
+
+    def set_color(self, name, rgb, *args, **kwargs):
+        self._record("set_color", (name, rgb, *args), kwargs, lambda: self.colors.__setitem__(name, tuple(rgb)))
+
+    def get_color_tuple(self, name, *args, **kwargs):
+        return self._record("get_color_tuple", (name, *args), kwargs, lambda: self.colors[name])
+
+    # Atom expressions
+
+    def _run(self, selection, expression, space, *, write):
+        for a in self._selected_atoms(selection):
+            fields = {k: v for k, v in a.items() if k != "p"}
+            scope = {**fields, "p": a["p"], "s": _SettingReader(self, a)}
+            # A copy of space, so that the recorded call does not show the __builtins__ exec adds;
+            # the values in it (lists, dicts) are the caller's own objects.
+            exec(expression, dict(space or {}), scope)  # noqa: S102 - plays PyMOL's iterate and alter
+            if write:
+                a.update({k: scope[k] for k in fields})
+
+    def iterate(self, selection, expression, *args, **kwargs):
+        space = kwargs.get("space")
+        self._record(
+            "iterate",
+            (selection, expression, *args),
+            kwargs,
+            lambda: self._run(selection, expression, space, write=False),
+        )
+
+    def alter(self, selection, expression, *args, **kwargs):
+        space = kwargs.get("space")
+        self._record(
+            "alter", (selection, expression, *args), kwargs, lambda: self._run(selection, expression, space, write=True)
+        )
+
+    # Calls the stub only records: they change nothing the script reads back.
+    RECORDED = frozenset({"bg_color", "extend", "rebuild", "space"})
+
+    def __getattr__(self, name):
+        # Only reached for names not set on the instance, so a test may still assign any attribute.
+        if name not in self.RECORDED:
+            raise AttributeError(f"StubCmd has no {name!r}: it is not a cmd method the script calls")
+
+        def record(*args, **kwargs):
+            self._record(name, args, kwargs)
+
+        return record
+
+
+def install_stub(monkeypatch, stub):
+    """Make ``stub`` the ``pymol.cmd`` the script's commands import, until the test ends.
+
+    The script is loaded first, while no ``pymol`` is importable, so its ``CmdException`` is the
+    stand-in class the stub raises and the tests catch.
+    """
+    module = load_script()
+    fake = types.SimpleNamespace(
+        cmd=stub,
+        CmdException=module.CmdException,
+        setting=types.SimpleNamespace(_get_index=setting_index),
+    )
+    monkeypatch.setitem(sys.modules, "pymol", fake)

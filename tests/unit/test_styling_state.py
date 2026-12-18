@@ -1,0 +1,163 @@
+import pytest
+
+from support.styling import StubCmd, install_stub, load_script
+
+
+def setup(monkeypatch, **tables):
+    stub = StubCmd(**tables)
+    install_stub(monkeypatch, stub)
+    return load_script(), stub
+
+
+def two_atoms(obj):
+    return [
+        {
+            "model": obj,
+            "index": i,
+            "ID": i,
+            "elem": "C",
+            "name": f"C{i}",
+            "resn": "LIG",
+            "resi": "1",
+            "chain": "A",
+            "segi": "",
+            "color": 3,
+            "vdw": 1.7,
+            "ss": "L",
+            "reps": 33,
+            "coord": (float(i), 0.0, 0.0),
+        }
+        for i in (1, 2)
+    ]
+
+
+def fail_inside_transaction(m, stub, body):
+    """Run ``body(tx)`` in a transaction and then fail, as a command that breaks partway does."""
+    with m.Transaction(stub) as tx:
+        body(tx)
+        raise RuntimeError("boom")
+
+
+def test_baseline_records_first_value_only(monkeypatch):
+    m, stub = setup(monkeypatch, settings={"ambient": 0.14})
+    with m.Transaction(stub) as tx:
+        tx.set_global("ambient", 0.45)
+    with m.Transaction(stub) as tx:
+        tx.set_global("ambient", 1.0)
+    assert m.read_record(stub)["baseline"] == {"ambient": 0.14}
+    m.style_reset(quiet="1")
+    assert stub.settings["ambient"] == 0.14
+    assert m.read_record(stub)["baseline"] == {}
+
+
+def test_failure_rolls_back_every_category(monkeypatch):
+    m, stub = setup(monkeypatch, settings={"ambient": 0.14}, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
+    stub.enabled = {"m"}
+
+    def body(tx):
+        tx.set_global("ambient", 0.45)
+        tx.set_object("stick_radius", 0.15, "m")
+        tx.save_atoms("m")
+        stub.alter("m", "color = 7")
+        tx.set_enabled("m", False)
+
+    with pytest.raises(RuntimeError):
+        fail_inside_transaction(m, stub, body)
+    assert stub.settings["ambient"] == 0.14
+    assert "stick_radius" not in stub.object_settings.get("m", {})
+    assert [a["color"] for a in stub.atoms] == [3, 3]
+    assert all(a["p"].hp_st_color is None for a in stub.atoms)
+    assert stub.enabled == {"m"}
+    assert m.read_record(stub)["baseline"] == {}
+
+
+def test_clear_restores_one_object_and_keeps_others(monkeypatch):
+    m, stub = setup(
+        monkeypatch,
+        objects={"a": "object:molecule", "b": "object:molecule"},
+        atoms=two_atoms("a") + two_atoms("b"),
+    )
+    with m.Transaction(stub) as tx:
+        tx.set_object("stick_radius", 0.15, "a")
+        tx.set_object("stick_radius", 0.15, "b")
+        tx.save_atoms("a or b")
+        stub.alter("a or b", "reps = 0")
+    m.style_clear("a", quiet="1")
+    assert [x["reps"] for x in stub.atoms if x["model"] == "a"] == [33, 33]
+    assert [x["reps"] for x in stub.atoms if x["model"] == "b"] == [0, 0]
+    assert "b" in m.read_record(stub)["objects"]
+
+
+def test_object_deleted_by_user_is_skipped(monkeypatch, capsys):
+    m, stub = setup(monkeypatch, settings={"ambient": 0.14}, objects={"a": "object:molecule"}, atoms=two_atoms("a"))
+    with m.Transaction(stub) as tx:
+        tx.set_global("ambient", 0.45)
+        tx.set_object("stick_radius", 0.15, "a")
+    del stub.objects["a"]
+    m.style_reset()
+    assert "a: no longer exists, skipped" in capsys.readouterr().out
+    assert stub.settings["ambient"] == 0.14
+
+
+def test_removed_bond_and_cell_are_restored(monkeypatch):
+    atoms = two_atoms("m")
+    atoms[1]["ID"] = 5
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=atoms, bonds={("m", 1, 5, 1)})
+    with m.Transaction(stub) as tx:
+        tx.record_bond("m", 1, 5, 1)
+        stub.bonds.discard(("m", 1, 5, 1))
+        tx.show_cell("m")
+    assert stub.bonds == set()
+    assert "m" in stub.cell
+    m.style_reset(quiet="1")
+    assert stub.bonds == {("m", 1, 5, 1)}
+    assert "m" not in stub.cell
+    assert m.read_record(stub)["objects"] == {}
+
+
+def test_record_version(monkeypatch):
+    m, stub = setup(monkeypatch)
+    stub._pymol.session.hp_styling = {"version": 2}
+    with pytest.raises(m.CmdException, match=r"update pymol_styling\.py"):
+        m.read_record(stub)
+    stub._pymol.session.hp_styling = {"version": 0, "baseline": {"ambient": 0.1}}
+    assert m.read_record(stub)["owned"] == {}
+    assert m.read_record(stub)["baseline"] == {"ambient": 0.1}
+
+
+def test_nested_transaction_rolls_back_with_its_caller(monkeypatch):
+    m, stub = setup(monkeypatch, settings={"ambient": 0.14, "direct": 0.45})
+
+    def body(outer):
+        with m.Transaction(stub) as inner:
+            inner.set_global("direct", 0.5)
+        outer.set_global("ambient", 0.45)
+
+    with pytest.raises(RuntimeError):
+        fail_inside_transaction(m, stub, body)
+    assert (stub.settings["ambient"], stub.settings["direct"]) == (0.14, 0.45)
+
+
+def test_commit_callbacks_run_only_after_the_outermost_exit(monkeypatch):
+    m, stub = setup(monkeypatch)
+    ran = []
+    with m.Transaction(stub):
+        with m.Transaction(stub) as inner:
+            inner.on_commit(lambda: ran.append(1))
+        assert ran == []
+    assert ran == [1]
+
+
+def test_atom_level_settings_restore_own_and_inherited(monkeypatch):
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
+    stub.atom_settings = {("m", 1): {"stick_radius": 0.3}}  # atom 2 inherits
+    with m.Transaction(stub) as tx:
+        tx.set_atoms("stick_radius", 0.15, "m")
+    m.style_reset(quiet="1")
+    assert stub.atom_settings == {("m", 1): {"stick_radius": 0.3}}
+
+
+def test_reset_without_record(monkeypatch, capsys):
+    m, _ = setup(monkeypatch)
+    m.style_reset()
+    assert capsys.readouterr().out.strip() == "style_reset: nothing recorded"
