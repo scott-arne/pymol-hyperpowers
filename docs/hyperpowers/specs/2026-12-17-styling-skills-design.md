@@ -118,6 +118,7 @@ Sets the global look. Every preset writes the same full set of keys, so the resu
 | `cartoon_fancy_helices` | 1 | 1 | 1 | 1 | 1 |
 | `transparency` | 0 | 0 | 0 | 0 | 0 |
 | `valence` | 1 | 1 | 1 | 1 | 1 |
+| `ray_interior_color` | `hp_st_gray70` | `hp_st_gray70` | `hp_st_gray70` | `hp_st_gray70` | `hp_st_gray70` |
 | `orthoscopic` | from `ortho` | from `ortho` | from `ortho` | from `ortho` | from `ortho` |
 | `field_of_view` | from `fov` | from `fov` | from `fov` | from `fov` | from `fov` |
 
@@ -148,7 +149,7 @@ The script defines every colour it uses with `set_color` when it loads, under th
 |---|---|---|
 | `hp_st_white` | `#FFFFFF` | background, hydrogens, label outlines |
 | `hp_st_black` | `#000000` | outlines (`ray_trace_color`), labels |
-| `hp_st_gray25`, `hp_st_gray40`, `hp_st_gray55`, `hp_st_gray70`, `hp_st_gray80`, `hp_st_gray85` | 0.25, 0.40, 0.55, 0.70, 0.80, 0.85 on each channel | TS dashes, unit cell, TS bonds, pocket and TS carbons, operator 00 mates, protein cartoon |
+| `hp_st_gray25`, `hp_st_gray40`, `hp_st_gray55`, `hp_st_gray70`, `hp_st_gray80`, `hp_st_gray85` | 0.25, 0.40, 0.55, 0.70, 0.80, 0.85 on each channel | TS dashes, unit cell, TS bonds, pocket and TS carbons and cut cartoon faces, operator 00 mates, protein cartoon |
 | `hp_st_light_1` … `_8`, `hp_st_muted_1` … `_9`, `hp_st_tint_1` … `_7`, `hp_st_bright_1` … `_8` | the palette table, in order | `style_chains` |
 | `hp_st_accent_1` … `_7` | the accent list, in order | `style_ligand` |
 | `hp_st_water` | `#E0301E` | bridging waters |
@@ -168,7 +169,7 @@ The framing search, verified on 1HSG, 1M17 and the 1UBQ crystal interface:
 2. Try each rotation about the screen x axis from 0 to 345° in 15° steps, combined with y tilts of −30, −15, 0, 15 and 30°.
 3. For each, project the focus atoms and the context atoms to the screen. A focus atom is covered when a context atom lies within 1.5 Å of it on screen and nearer the camera. Score = projected focus area (screen bounding box) × (1 − covered fraction)². A pure least-occlusion score picked an end-on view in testing; the area term prevents that.
 4. Apply the best rotation.
-5. `mode=site`: fit the focus plus `buffer` (default 4 Å) and set the back clip plane 12 Å behind the focus. The front clip plane goes 1 Å in front of the nearest atom of any enabled object that lies in front of the camera and projects inside the image, so no shown representation is cut (changed 2026-12-18 after the stage 1 gallery: the earlier plane 3 Å in front of the focus cut 1HSG's cartoon strands and showed their unlit inside as black patches; the user chose this over a backlog entry, accepting that more foreground can lie over the site). The deeper slab put the ligand inside the depth-cue fog (the preset's `fog_start 0.45`), so `mode=site` also sets `fog_start`, recorded so `style_reset` restores it, to the fraction of the slab that lies 1 Å behind the farthest focus atom, clamped to 0 to 1: fog fades only what lies behind the focus (user's choice, 2026-12-18). `mode=overview`: keep the direction and fit the whole object containing the focus by its projected extent (`style_fit`).
+5. `mode=site`: fit the focus plus `buffer` (default 4 Å) and set the front clip plane 3 Å in front of the focus and the back plane 12 Å behind it. The front plane removes foreground the framing search does not score. Where it cuts cartoon, the cut faces show `ray_interior_color` (`hp_st_gray70`, set by every preset) instead of PyMOL's black. (2026-12-18, stage 1 gallery: a front plane in front of every atom in the frame removed 1HSG's black patches but kept foreground that hid 1M17's ligand and pushed the ligand into the fog; the user chose the 3 Å plane with grey cut faces.) `mode=overview`: keep the direction and fit the whole object containing the focus by its projected extent (`style_fit`).
 
 `context` defaults to the backbone atoms (N, CA, C, O) of polymers within 12 Å of the focus that are not in the focus's pocket, the residues with any atom within 4 Å of the focus (`byres (polymer within 4 of <focus>)`). The command prints the covered fraction of the chosen view, which `style_complex` uses for `transparency=auto`.
 
