@@ -11,6 +11,10 @@ import ast
 import copy
 import math
 import secrets
+import shutil
+import tempfile
+import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -1538,6 +1542,304 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     return covered
 
 
+def short_segments(residues: Sequence[tuple[str, str]], min_len: int) -> list[str]:
+    """Return the residues of every helix or strand run shorter than ``min_len``.
+
+    :param residues: ``(residue key, ss)`` in structural order.
+    :param min_len: Shortest run of ``H`` or ``S`` to keep.
+    :returns: The keys of the residues in the shorter runs.
+    """
+    short: list[str] = []
+    run: list[str] = []
+    code = ""
+    # The trailing sentinel closes the last run.
+    for key, ss in [*residues, ("", "")]:
+        if ss == code:
+            run.append(key)
+            continue
+        if code in ("H", "S") and len(run) < min_len:
+            short += run
+        code, run = ss, [key]
+    return short
+
+
+def residue_runs(cmd: Any, selection: str) -> list[list[tuple[str, str]]]:  # noqa: ANN401
+    """Read the secondary structure of the polymer residues of a selection, chain by chain.
+
+    PyMOL's atom order is the structural order, which handles insertion codes and negative residue
+    numbers without sorting them.
+
+    :param cmd: The PyMOL command module.
+    :param selection: The atoms to read; only their polymer CA atoms count.
+    :returns: One list per model and chain of ``(model/chain/resi, ss)``.
+    """
+    rows: list[tuple[str, str, str, str]] = []
+    cmd.iterate(f"({selection}) and polymer and name CA", "rows.append((model, chain, resi, ss))", space={"rows": rows})
+    runs: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for model, chain, resi, ss in rows:
+        residues = runs.setdefault((model, chain), [])
+        item = (f"{model}/{chain}/{resi}", ss)
+        if not residues or residues[-1][0] != item[0]:
+            residues.append(item)
+    return list(runs.values())
+
+
+def style_tidy_ss(selection: str, min_len: str = "4") -> int:
+    """Set helices and strands shorter than ``min_len`` residues to loop, then rebuild.
+
+    The original assignments are recorded on the atoms; ``style_clear`` restores them.
+
+    :param selection: The atoms to tidy.
+    :param min_len: Shortest helix or strand to keep, in residues.
+    :returns: The number of residues changed.
+    :raises CmdException: When an argument is invalid; nothing is changed.
+    """
+    cmd = _cmd()
+    shortest = int(parse_number(min_len, "min_len", 1))
+    short = {key for run in residue_runs(cmd, selection) for key in short_segments(run, shortest)}
+    if not short:
+        return 0
+    # Whole residues, so that every atom of a residue agrees with its CA.
+    target = f"byres (({selection}) and polymer and name CA)"
+    with Transaction(cmd) as tx:
+        tx.save_atoms(target)
+        cmd.alter(target, "ss = 'L' if f'{model}/{chain}/{resi}' in short else ss", space={"short": short})
+    cmd.rebuild()
+    return len(short)
+
+
+def outline_gain(scale: float) -> float:
+    """Return the ``ray_trace_gain`` that keeps outlines a constant width in pixels.
+
+    A power law through two measured points, 0.12 at 0.03 and 0.04 at 0.17 angstrom per pixel.
+
+    :param scale: Angstroms per pixel at the depth of the origin of rotation.
+    :returns: The gain, clamped to 0.03 to 0.15.
+    """
+    if scale <= 0:
+        return 0.15
+    return float(min(max(0.013 * scale**-0.63, 0.03), 0.15))
+
+
+def image_scale(distance: float, fov_deg: float, height_px: int) -> float:
+    """Return angstroms per pixel at the depth of the origin of rotation.
+
+    :param distance: Camera distance to the origin.
+    :param fov_deg: Vertical field of view in degrees.
+    :param height_px: Image height in pixels.
+    :returns: The scale.
+    """
+    return 2.0 * distance * math.tan(math.radians(fov_deg) / 2.0) / height_px
+
+
+# Target sizes: width, height (``None`` keeps the window aspect) and the unit of both.
+SIZES: dict[str, tuple[float, float | None, str]] = {
+    "acs1": (3.33, None, "in"),
+    "acs2": (7, None, "in"),
+    "acs_toc": (3.25, 1.75, "in"),
+    "nature1": (89, None, "mm"),
+    "nature2": (183, None, "mm"),
+    "cell_ga": (1200, 1200, "px"),
+}
+_MM_PER_INCH = 25.4
+
+
+def _pixels(value: float, unit: str, dpi: float) -> float:
+    if unit == "in":
+        return value * dpi
+    if unit == "mm":
+        return value / _MM_PER_INCH * dpi
+    return value
+
+
+def _dimension(text: str, name: str, dpi: float) -> float:
+    """Read ``600``, ``600px``, ``3.3in`` or ``89mm`` as pixels."""
+    lowered = text.strip().lower()
+    for unit in ("mm", "in", "px"):
+        if lowered.endswith(unit):
+            return _pixels(parse_number(lowered[: -len(unit)], name, 0), unit, dpi)
+    return parse_number(lowered, name, 0)
+
+
+def render_size(size: str, width: str, height: str, dpi: float, aspect: float) -> tuple[int, int]:
+    """Work out the image size in pixels.
+
+    :param size: A key of ``SIZES``, or empty.
+    :param width: A width in px, ``in`` or ``mm``, or empty.
+    :param height: A height in px, ``in`` or ``mm``, or empty.
+    :param dpi: Resolution for physical sizes.
+    :param aspect: Window width divided by height, for a missing dimension.
+    :returns: Width and height in pixels. With nothing given, ``acs1``.
+    :raises CmdException: When the size is unknown, combined with width or height, or a value is invalid.
+    """
+    if size.strip() and (width.strip() or height.strip()):
+        raise CmdException("size cannot be combined with width or height")
+    if size.strip() or not (width.strip() or height.strip()):
+        name = parse_choice(size.strip() or "acs1", "size", tuple(SIZES))
+        w_value, h_value, unit = SIZES[name]
+        w = _pixels(w_value, unit, dpi)
+        h = w / aspect if h_value is None else _pixels(h_value, unit, dpi)
+    elif width.strip():
+        w = _dimension(width, "width", dpi)
+        h = _dimension(height, "height", dpi) if height.strip() else w / aspect
+    else:
+        h = _dimension(height, "height", dpi)
+        w = h * aspect
+    return max(1, round(w)), max(1, round(h))
+
+
+def _window_aspect(cmd: Any) -> float:  # noqa: ANN401
+    width, height = cmd.get_viewport()
+    return float(width / height)
+
+
+def _outline_override(outline: str) -> float | None:
+    """Read ``outline``: ``None`` for ``auto``, else a gain from 0 to 1."""
+    text = outline.strip().lower()
+    if text == "auto":
+        return None
+    try:
+        gain = float(text)
+    except ValueError:
+        gain = math.nan
+    if not 0.0 <= gain <= 1.0:
+        raise CmdException("outline must be auto or a number")
+    return gain
+
+
+def style_render(  # noqa: PLR0917  # PyMOL passes command arguments positionally
+    out: str,
+    size: str = "",
+    width: str = "",
+    height: str = "",
+    dpi: str = "300",
+    transparent: str = "0",
+    outline: str = "auto",
+) -> tuple[int, int]:
+    """Ray-trace to a PNG file without loading it into the session.
+
+    The settings the render needs are changed only while it runs.
+
+    :param out: The output path.
+    :param size: ``acs1``, ``acs2``, ``acs_toc``, ``nature1``, ``nature2`` or ``cell_ga``.
+    :param width: Width in px, ``in`` or ``mm``, when ``size`` is empty.
+    :param height: Height in px, ``in`` or ``mm``; empty keeps the window aspect.
+    :param dpi: Resolution for physical sizes.
+    :param transparent: ``1`` for a transparent background.
+    :param outline: ``auto`` for a gain that follows the image scale, or a number from 0 to 1.
+    :returns: The image width and height in pixels.
+    :raises CmdException: When an argument is invalid; nothing is changed.
+    """
+    cmd = _cmd()
+    resolution = parse_number(dpi, "dpi", 1)
+    clear = parse_flag(transparent, "transparent")
+    fixed_gain = _outline_override(outline)
+    w, h = render_size(size, width, height, resolution, _window_aspect(cmd))
+    overrides: dict[str, object] = {"cartoon_sampling": 14, "surface_quality": 1}
+    if clear:
+        overrides["ray_opaque_background"] = 0
+    if fixed_gain is not None:
+        overrides["ray_trace_gain"] = fixed_gain
+    # The Goodsell look depends on its preset's gain, which the scale law would replace.
+    elif read_record(cmd)["preset"] not in ("goodsell", "toon"):
+        scale = image_scale(abs(cmd.get_view()[11]), float(cmd.get("field_of_view")), h)
+        overrides["ray_trace_gain"] = outline_gain(scale)
+    originals: dict[str, object] = {}
+    try:
+        for name, value in overrides.items():
+            originals[name] = _read_global(cmd, name)
+            _write_global(cmd, name, value)
+        cmd.png(out, width=w, height=h, dpi=resolution, ray=1)
+    finally:
+        for name, value in reversed(originals.items()):
+            _write_global(cmd, name, value)
+    return w, h
+
+
+def blur_offsets(samples: int, aperture: float) -> list[tuple[float, float]]:
+    """Return the camera turns, in degrees, of a Fermat spiral that fills the aperture evenly.
+
+    :param samples: Number of frames, at least 2.
+    :param aperture: Diameter of the spiral in degrees.
+    :returns: One ``(x, y)`` turn per frame, the first at the centre.
+    """
+    offsets = []
+    for i in range(samples):
+        theta = i * math.pi * 110 / 144
+        radius = 0.5 * aperture * math.sqrt(i / (samples - 1))
+        offsets.append((radius * math.cos(theta), radius * math.sin(theta)))
+    return offsets
+
+
+def style_blur(  # noqa: PLR0917  # PyMOL passes command arguments positionally
+    out: str,
+    focus: str = "",
+    aperture: str = "2.5",
+    samples: str = "24",
+    budget: str = "300",
+    preview: str = "0",
+    width: str = "",
+    height: str = "",
+) -> str:
+    """Write a focal-blur image: frames from a spiral of camera turns about the focus, averaged.
+
+    The image is never loaded into the session, and the view and light are restored.
+
+    :param out: The output path.
+    :param focus: Selection whose centre stays sharp; empty keeps the rotation origin.
+    :param aperture: Diameter of the camera spiral in degrees.
+    :param samples: Number of frames, at least 2.
+    :param budget: Seconds the render may take, estimated from the first frame.
+    :param preview: ``1`` for frames without ray-tracing.
+    :param width: Image width in pixels; empty takes the window.
+    :param height: Image height in pixels; empty takes the window.
+    :returns: The output path.
+    :raises CmdException: When an argument is invalid or the estimate exceeds the budget.
+    """
+    cmd = _cmd()
+    count = int(parse_number(samples, "samples", 2))
+    spread = parse_number(aperture, "aperture", 0)
+    limit = parse_number(budget, "budget", 0)
+    draft = parse_flag(preview, "preview")
+    window_w, window_h = cmd.get_viewport()
+    w = int(parse_number(width, "width", 1)) if width.strip() else window_w
+    h = int(parse_number(height, "height", 1)) if height.strip() else window_h
+    original = tuple(cmd.get_view())
+    light = _read_global(cmd, "light")
+    folder = tempfile.mkdtemp(prefix="style_blur_")
+    try:
+        if focus.strip():
+            cmd.origin(focus)
+        frames = []
+        for i, (x_deg, y_deg) in enumerate(blur_offsets(count, spread)):
+            frame = str(Path(folder) / f"frame{i:03d}.png")
+            started = time.monotonic()
+            cmd.turn("x", x_deg)
+            cmd.turn("y", y_deg)
+            cmd.png(frame, width=w, height=h, ray=0 if draft else 1)
+            cmd.set_view(original)
+            frames.append(frame)
+            if i == 0:
+                estimate = (time.monotonic() - started) * count
+                if estimate > limit:
+                    raise CmdException(f"style_blur: estimated {estimate:.0f} s exceeds budget={limit:g}")
+        # Both ship with PyMOL but not with the test environment, so they load only once frames exist.
+        import numpy as np
+        from PIL import Image
+
+        total: Any = None
+        for frame in frames:
+            with Image.open(frame) as image:
+                pixels = np.asarray(image.convert("RGBA"), dtype=np.float32)
+            total = pixels if total is None else total + pixels
+        Image.fromarray(np.rint(total / len(frames)).astype(np.uint8)).save(out)
+    finally:
+        cmd.set_view(original)
+        _write_global(cmd, "light", light)
+        shutil.rmtree(folder, ignore_errors=True)
+    return out
+
+
 # Scene presets. Every preset writes every key, so the outcome never depends on the preset applied
 # before it. Columns: publication, goodsell, toon, rubber, xray.
 _PRESET_NAMES = ("publication", "goodsell", "toon", "rubber", "xray")
@@ -1722,6 +2024,9 @@ else:
     _pymol_cmd.extend("style_clear", style_clear)
     _pymol_cmd.extend("style_frame", style_frame)
     _pymol_cmd.extend("style_fit", style_fit)
+    _pymol_cmd.extend("style_tidy_ss", style_tidy_ss)
+    _pymol_cmd.extend("style_render", style_render)
+    _pymol_cmd.extend("style_blur", style_blur)
     _pymol_cmd.extend("style_scene", style_scene)
     _pymol_cmd.extend("style_chains", style_chains)
     _pymol_cmd.extend("style_ligand", style_ligand)
