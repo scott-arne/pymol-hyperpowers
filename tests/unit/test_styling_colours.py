@@ -1,4 +1,7 @@
+import importlib.util
 import subprocess
+import sys
+import types
 
 import pytest
 
@@ -117,3 +120,15 @@ def test_script_imports_under_python_310_without_pymol():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+def test_colours_are_defined_when_the_script_loads_inside_pymol(monkeypatch):
+    calls = []
+    fake_cmd = types.SimpleNamespace(set_color=lambda name, rgb: calls.append((name, rgb)))
+    fake_pymol = types.SimpleNamespace(cmd=fake_cmd, CmdException=type("CmdException", (Exception,), {}))
+    monkeypatch.setitem(sys.modules, "pymol", fake_pymol)
+    spec = importlib.util.spec_from_file_location("pymol_styling_fresh_load", SCRIPT_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert {name for name, _ in calls} == set(module.COLOURS)
+    assert all(isinstance(c, float) for _, rgb in calls for c in rgb)

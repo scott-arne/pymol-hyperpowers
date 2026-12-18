@@ -240,3 +240,11 @@ def parse_choice(value: object, name: str, choices: Sequence[str]) -> str:
         if choice.lower() == text:
             return choice
     raise CmdException(f"{name} must be one of {', '.join(choices)}, not {value!r}")
+
+
+try:
+    from pymol import cmd as _pymol_cmd
+except ImportError:
+    pass
+else:
+    define_colours(_pymol_cmd)
