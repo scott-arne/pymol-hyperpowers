@@ -981,3 +981,105 @@ def test_esp_leaves_the_ramp_disabled(tmp_path: Path) -> None:
     # The disabled ramp still colours the surface red and blue.
     assert r["surface_color"] == "m17_esp_ramp", r
     assert r["coloured"] > 1000, r
+
+
+# Shared by the rerun probes: a whole-protein map strong enough at these ranges to colour the
+# surface, and ``shot`` returning the flat render and its count of clearly red or blue pixels.
+ESP_RERUN_SETUP = """
+import numpy as np
+from PIL import Image
+
+cmd.load(M17, "m17")
+cmd.hide("everything")
+cmd.map_new("pot", "gaussian", 1.0, "m17")
+cmd.orient("resn AQ4")
+flat()
+
+
+def shot(tag):
+    out = os.path.join(OUT, tag + ".png")
+    cmd.png(out, width=200, height=200, ray=1)
+    img = np.asarray(Image.open(out).convert("RGB"), dtype=float) / 255.0
+    return img, int((np.abs(img[..., 0] - img[..., 2]) > 0.2).sum())
+
+
+def state(tag):
+    img, coloured = shot(tag)
+    return {"surface_color": cmd.get("surface_color", "m17_surf"), "coloured": coloured}
+"""
+
+BODY_ESP_RERUN = (
+    ESP_RERUN_SETUP
+    + """
+runs = []
+# The third run crashed PyMOL 3.2 while ramps were renamed during the replacement.
+for value_range in ("0.05", "0.08", "0.06"):
+    style_esp("m17", "map", "pot", value_range)
+    runs.append(state("run" + value_range))
+emit({"runs": runs, "names": sorted(cmd.get_names("all"))})
+"""
+)
+
+
+def test_esp_rerun_keeps_the_surface_coloured(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_ESP_RERUN, timeout=300)
+    for run in r["runs"]:
+        # A renamed ramp left the colour name on a dead entry, so the surface read "invalid".
+        assert run["surface_color"] == "m17_esp_ramp", r
+        assert run["coloured"] > 1000, r
+    assert r["names"] == ["m17", "m17_esp_ramp", "m17_surf", "pot"], r
+
+
+BODY_ESP_FAILED_RERUN = (
+    ESP_RERUN_SETUP
+    + """
+style_esp("m17", "map", "pot", "0.05")
+style_esp("m17", "map", "pot", "0.08")
+before_img, before_coloured = shot("before")
+real_set = cmd.set
+armed = [True]
+
+
+def failing_set(name, *args, **kwargs):
+    # Fails the rerun's last step, after the ramp has its new range, once only so the undo can set it back.
+    if name == "surface_ramp_above_mode" and armed[0]:
+        armed[0] = False
+        raise G["CmdException"]("injected failure")
+    return real_set(name, *args, **kwargs)
+
+
+cmd.set = failing_set
+try:
+    style_esp("m17", "map", "pot", "0.3")
+    error = None
+except Exception as exc:
+    error = str(exc)
+finally:
+    cmd.set = real_set
+after_img, after_coloured = shot("after")
+failed = {
+    "error": error,
+    "surface_color": cmd.get("surface_color", "m17_surf"),
+    "coloured": after_coloured,
+    "same_image": bool(np.array_equal(before_img, after_img)),
+    "names": sorted(cmd.get_names("all")),
+    "enabled": cmd.get_names("public_objects", enabled_only=1),
+}
+style_esp("m17", "map", "pot", "0.05")
+emit({"before_coloured": before_coloured, "failed": failed, "next": state("next")})
+"""
+)
+
+
+def test_esp_failed_rerun_keeps_the_previous_colouring(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_ESP_FAILED_RERUN, timeout=300)
+    failed = r["failed"]
+    assert "injected failure" in (failed["error"] or ""), r
+    assert failed["surface_color"] == "m17_esp_ramp", r
+    # The ramp is back at the previous range, so the render matches the one before the failed run.
+    assert failed["same_image"], r
+    assert failed["coloured"] == r["before_coloured"] > 1000, r
+    assert failed["names"] == ["m17", "m17_esp_ramp", "m17_surf", "pot"], r
+    assert "m17_esp_ramp" not in failed["enabled"], r
+    assert r["next"]["surface_color"] == "m17_esp_ramp", r
+    assert r["next"]["coloured"] > 1000, r

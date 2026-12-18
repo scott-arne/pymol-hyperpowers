@@ -269,6 +269,64 @@ def test_esp_leaves_the_ramp_disabled_on_every_run(monkeypatch):
     assert "m_esp_ramp" not in stub.objects
 
 
+def _ramp_calls(stub):
+    return [a for n, a, _ in stub.calls if n == "ramp_new"]
+
+
+def test_esp_rerun_updates_the_ramp_in_place_and_never_renames_it(monkeypatch):
+    # PyMOL 3.2 keeps a renamed ramp's colour under its old name, and crashes renaming a ramp once a
+    # renamed one was deleted, so the ramp is only ever made or updated under its final name.
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    m.style_esp("m", source="map", map="pot", range="0.5")
+    m.style_esp("m", source="map", map="pot", range="0.3")
+    m.style_esp("m", source="map", map="pot", range="0.3", name="alt")
+    assert [(a[0], a[2][-1]) for a in _ramp_calls(stub)] == [
+        ("m_esp_ramp", 0.5),
+        ("m_esp_ramp", 0.3),
+        ("alt_esp_ramp", 0.3),
+    ]
+    assert not [a for n, a, _ in stub.calls if n == "set_name" and "ramp" in str(a)]
+    assert "m_esp_ramp" not in stub.objects
+    assert stub.objects.get("alt_esp_ramp") == "object:ramp"
+
+
+def test_a_failed_esp_rerun_puts_the_previous_ramp_back(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    m.style_esp("m", source="map", map="pot", range="0.5")
+    owned = m.read_record(stub)["owned"]
+    real_set = stub.set
+
+    def failing_set(name, *args, **kwargs):
+        if name == "surface_ramp_above_mode":
+            monkeypatch.setattr(stub, "set", real_set)
+            raise m.CmdException("boom")
+        return real_set(name, *args, **kwargs)
+
+    monkeypatch.setattr(stub, "set", failing_set)
+    with pytest.raises(m.CmdException, match="boom"):
+        m.style_esp("m", source="map", map="pot", range="0.3")
+    # Updated in place to 0.3 and then back to 0.5, under the final name and disabled.
+    assert [(a[0], a[1], a[2][-1]) for a in _ramp_calls(stub)] == [
+        ("m_esp_ramp", "pot", 0.5),
+        ("m_esp_ramp", "pot", 0.3),
+        ("m_esp_ramp", "pot", 0.5),
+    ]
+    assert "m_esp_ramp" not in stub.enabled
+    assert m.read_record(stub)["owned"] == owned
+    assert _esp_settings(stub, "m_surf") == {"surface_color": "m_esp_ramp", "surface_ramp_above_mode": 1}
+
+
+def test_a_failed_first_esp_run_deletes_the_new_ramp(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    m.style_surface("m", scheme="plain")
+    before = set(stub.objects)
+    # The first disable after this point is the new ramp's, made just before.
+    stub.fail["disable"] = stub.call_numbers.get("disable", 0) + 1
+    with pytest.raises(m.CmdException, match="injected disable failure"):
+        m.style_esp("m", source="map", map="pot")
+    assert set(stub.objects) == before
+
+
 _ESP_KEYS = ("surface_color", "surface_ramp_above_mode")
 
 

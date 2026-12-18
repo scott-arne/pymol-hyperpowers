@@ -2622,6 +2622,11 @@ def run_apbs(cmd: Any, obj: str, workdir: Path, timeout: float = 300) -> Path:  
     return maps[0]
 
 
+# The owned-output key of the ``style_esp`` ramp, apart from the command's other outputs because
+# replace_outputs must never rename a ramp.
+_ESP_RAMP = "style_esp_ramp"
+
+
 def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     obj: str,
     source: str = "apbs",
@@ -2686,16 +2691,12 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
 
         def build(temp: Callable[[str], str]) -> dict[str, str]:
             outputs: dict[str, str] = {}
-            potential = borrowed_map
             if origin == "apbs":
-                potential = temp("esp_map")
+                staged_map = temp("esp_map")
                 with tempfile.TemporaryDirectory(prefix="hp_st_esp_") as workdir:
                     dx = run_apbs(cmd, target, Path(workdir))
-                    cmd.load(str(dx), potential, format="dx")
-                outputs[potential] = map_name
-            staged_ramp = temp("esp_ramp")
-            cmd.ramp_new(staged_ramp, potential, levels, colours)
-            outputs[staged_ramp] = ramp_name
+                    cmd.load(str(dx), staged_map, format="dx")
+                outputs[staged_map] = map_name
             if density_map:
                 staged_iso = temp("esp_iso")
                 cmd.isosurface(staged_iso, density_map, level)
@@ -2708,17 +2709,57 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
         earlier = {
             entry["coloured"]
             for entry in owned.values()
-            if entry["target"] == target and entry["command"] == "style_esp" and "coloured" in entry
+            if entry["target"] == target and entry["command"] == _ESP_RAMP and "coloured" in entry
         }
         # Checked before replace_outputs moves the old outputs aside. An earlier destination that
         # fails its ownership check was replaced by the user's own object, which is never touched.
         restorable = {old for old in earlier if is_owned(cmd, tx.record, old)}
+        # The ramp is never renamed, so it is kept out of replace_outputs under a key of its own:
+        # PyMOL 3.2 leaves a renamed ramp's old name on its colour entry, so after the swap the final
+        # name still meant the backup's colour, which died with the backup, and renaming any ramp
+        # once a renamed one was deleted crashed PyMOL. An existing ramp is updated in place, which
+        # keeps its colour entry and so the colour of the surface.
+        claim(cmd, tx.record, ramp_name, target, _ESP_RAMP)
+        old_ramps = [
+            n for n, e in owned.items() if e["target"] == target and e["command"] == _ESP_RAMP and n != ramp_name
+        ]
+        previous_ramp = owned[ramp_name].get("ramp") if ramp_name in owned else None
+        made_ramp = ramp_name not in cmd.get_names("all")
+        changed = [False]
+
+        def restore_ramp() -> None:
+            if not changed[0]:
+                return
+            if made_ramp:
+                cmd.delete(ramp_name)
+            elif previous_ramp is not None:
+                cmd.ramp_new(ramp_name, previous_ramp["map"], previous_ramp["levels"], previous_ramp["colours"])
+                cmd.disable(ramp_name)
+
+        # Registered first so it runs after replace_outputs has put the previous map back.
+        tx.add_undo(restore_ramp)
         replace_outputs(tx, target, "style_esp", build)
+        potential = map_name if origin == "apbs" else borrowed_map
+        changed[0] = True
+        cmd.ramp_new(ramp_name, potential, levels, colours)
         # The ramp still colours the surface when disabled; enabled, it draws PyMOL's colour bar,
         # whose labels render garbled, so the range goes in the caption instead.
         cmd.disable(ramp_name)
         coloured = iso_name if density_map else surf
-        owned[ramp_name]["coloured"] = coloured
+        owned[ramp_name] = {
+            "target": target,
+            "command": _ESP_RAMP,
+            "marker": owned_marker(cmd, ramp_name),
+            "coloured": coloured,
+            "ramp": {"map": potential, "levels": levels, "colours": colours},
+        }
+        # A ramp under an earlier ``name`` goes when the call succeeds; deleting, unlike renaming,
+        # leaves the colour entries of the other ramps intact.
+        doomed = [n for n in old_ramps if is_owned(cmd, tx.record, n)]
+        for old in old_ramps:
+            del owned[old]
+        if doomed:
+            tx.on_commit(lambda: _delete_outputs(cmd, doomed))
         # Destinations outside this command's outputs (a ``style_surface`` surface), which
         # replace_outputs does not drop baselines for. The record is only written when the
         # outermost transaction commits, so a failure discards this like the rest of the record.
@@ -2737,7 +2778,6 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
                     tx.unset_object(setting, old)
                 else:
                     tx.set_object(setting, originals[setting], old)
-        # The ramp's final name is only known now, and the temporary ramp is gone by then.
         tx.set_object("surface_color", ramp_name, coloured)
         tx.set_object("surface_ramp_above_mode", 1, coloured)
     print(f"style_esp: range \u00b1{limit:g} {units}")
