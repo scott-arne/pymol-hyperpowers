@@ -162,12 +162,17 @@ def test_transparency_out_of_range(monkeypatch):
         m.style_complex(LIG, transparency="1.5")
 
 
-def test_auto_transparency_from_site_size(monkeypatch):
-    m, stub = complex_stub(monkeypatch)
+def _grow_site(stub):
+    """Add 13 one-atom residues to the site, for 14 in all."""
     for i in range(10, 23):
         stub.atoms.append(_atom("m", i, "C", "CA", "GLY", (0.0, 0.0, float(i))))
         stub.atoms[-1].update(resi=str(i), p=stub.atoms[0]["p"].__class__())
         stub.selections[SITE].append(("m", i))
+
+
+def test_auto_transparency_from_site_size(monkeypatch):
+    m, stub = complex_stub(monkeypatch)
+    _grow_site(stub)
     result = m.style_complex(LIG, frame="0", quiet="1")
     assert result["site_residues"] == 14
     assert result["transparency"] == 0.35
@@ -177,6 +182,32 @@ def test_auto_transparency_is_reported(monkeypatch, capsys):
     m, _ = complex_stub(monkeypatch)
     m.style_complex(LIG, frame="0")
     assert "transparency 0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("covered", "big_site", "chosen", "reason"),
+    [
+        (0.5, False, "0.35", "above the 30% coverage limit"),
+        (0.1, True, "0.35", "above the 12 residue limit"),
+        (0.5, True, "0.35", "above the 30% coverage and 12 residue limits"),
+        (0.1, False, "0", "within the 30% and 12 residue limits"),
+    ],
+)
+def test_auto_transparency_reason_names_the_limits_exceeded(  # noqa: PLR0917  # pytest fixtures and parameters
+    monkeypatch, capsys, covered, big_site, chosen, reason
+):
+    m, stub = complex_stub(monkeypatch)
+    if big_site:
+        _grow_site(stub)
+    # The stub cannot frame, so the covered share style_frame would report is supplied directly.
+    monkeypatch.setattr(m, "style_frame", lambda *args, **kwargs: covered)
+    m.style_complex(LIG)
+    residues = 14 if big_site else 1
+    line = (
+        f"style_complex: cartoon transparency {chosen}, {covered * 100:.0f}% of the ligand covered"
+        f" and {residues} site residues ({reason})\n"
+    )
+    assert line in capsys.readouterr().out
 
 
 def test_ligand_spanning_objects_is_refused(monkeypatch):

@@ -26,11 +26,16 @@ Commands go through `do`, one per line. `lig` and `site` are the `using-pymol` s
 3. `style_complex lig`. It prints the cartoon transparency it chose and why, the ligand's accent, the number of bridging waters and of site residues.
    - `site=` defaults to the protein residues within 4 Å of the ligand (`byres (polymer.protein within 4 of lig) and not lig`). `lig` must lie in one object; `site` may span objects.
    - `chains=1` colours the cartoon by chain from `palette` (default `Light`) instead of grey.
-   - `frame=1` (default) runs `style_frame lig, mode=site`. `frame=0` keeps your view.
+   - `frame=1` (default) runs `style_frame lig, mode=site` with its default image size of 900 x 640 px. `style_complex` takes no width or height. `frame=0` keeps your view.
    - `transparency=auto` (default) sets `cartoon_transparency 0.35` when the framed view leaves more than 30% of the ligand covered or the site has more than 12 residues; otherwise 0. `transparency=0` or another number from 0 to 1 sets it directly.
-4. `interactions` as needed (`highlighting-interactions`), before or after styling. Each command undoes only its own changes, in either order.
-5. Preview with a ray-traced `screenshot` of about 600 px, then `style_render <out>`.
-6. Undo with `style_clear <obj>` (one object) or `style_reset` (everything).
+4. **Re-frame for the final image size** unless the final image is 900 x 640 px: `style_frame lig, mode=site, width=<w>, height=<h>`, after `style_complex` and before the preview and `style_render`. Framing depends on the aspect, so without this the image can get wide borders or clip the site.
+   - `<w>` and `<h>` are the final image's pixels: 1200 and 1200 for `size=cell_ga`, 975 and 525 for `size=acs_toc` at 300 dpi, or the `width` and `height` you give `style_render`.
+   - A render that keeps the window aspect (no `size`, which renders `acs1`, or `acs2`, `nature1`, `nature2`, or a `width` alone) gets the viewport size from `get_viewport`.
+   - The re-frame turns to the same view, so it prints the same covered share. It does not change the transparency: `style_complex` chose that at its 900 x 640 framing, and `style_frame` never sets it.
+   - Skip this step after `frame=0`.
+5. `interactions` as needed (`highlighting-interactions`), before or after styling. Each command undoes only its own changes, in either order.
+6. Preview with a ray-traced `screenshot` of about 600 px, then `style_render <out>`.
+7. Undo with `style_clear <obj>` (one object) or `style_reset` (everything).
 
 ## Rules
 
@@ -48,6 +53,7 @@ Commands go through `do`, one per line. `lig` and `site` are the `using-pymol` s
 | Chains in colour | `style_complex lig, chains=1, palette=Tint` |
 | Keep the cartoon opaque | `style_complex lig, transparency=0` |
 | Keep the current view | `style_complex lig, frame=0` |
+| Re-frame for `size=cell_ga` | `style_frame lig, mode=site, width=1200, height=1200` |
 | Another accent | `style_ligand lig, accent=hp_st_accent_3` |
 | Grade the bridging waters | `interactions lig, site, classes=default+water_bridge` |
 | Aligned series | `style_scene ortho=1`, then `style_grid obj1 obj2 obj3` (`chains=1` for chain colours) |
@@ -61,6 +67,7 @@ Commands go through `do`, one per line. `lig` and `site` are the `using-pymol` s
 | Mistake | Result | Fix |
 |---|---|---|
 | Hiding `name C+N+O` by hand to tidy the pocket | Backbone atoms that take part in an interaction disappear, undoing the overrides `using-pymol` and `interactions` set | Leave the backbone to the side-chain helper and `interactions`; `style_complex` never hides it |
+| `style_render` at a size other than 900 x 640 px straight after `style_complex` | The site is framed for 900 x 640: wide borders, or the pocket cut off at the edges | `style_frame lig, mode=site, width=<w>, height=<h>` with the final image size, then render |
 | A transparent cartoon without telling the user | Sticks in front of it lose their outlines, unexplained | Say that the cartoon is transparent and costs those outlines, or use `transparency=0` |
 | Choosing bridging waters with your own cutoff, or showing every water | Waters that do not bridge, or a crowded figure | `style_complex` shows the bridging ones; grade them with `interactions ... classes=default+water_bridge` |
 | Colouring with built-in names (`red`, `grey70`, `tv_orange`) | A startup script may have redefined them, and `style_clear` does not track them | Let `style_complex` colour, or use the `hp_st_` names |

@@ -2053,6 +2053,11 @@ def style_ligand(selection: str, accent: str = "", radius: str = "0.22", quiet: 
     return name
 
 
+# The spec's triggers for a transparent cartoon in ``style_complex``.
+AUTO_COVERED_LIMIT = 0.30
+AUTO_RESIDUE_LIMIT = 12
+
+
 def auto_transparency(covered: float, site_residues: int) -> float:
     """Choose the cartoon transparency from how much of the ligand the view leaves covered.
 
@@ -2060,7 +2065,7 @@ def auto_transparency(covered: float, site_residues: int) -> float:
     :param site_residues: The number of residues in the site.
     :returns: 0.35 when more than 30% is covered or the site has more than 12 residues, else 0.0.
     """
-    return 0.35 if covered > 0.30 or site_residues > 12 else 0.0  # noqa: PLR2004  # the spec's triggers
+    return 0.35 if covered > AUTO_COVERED_LIMIT or site_residues > AUTO_RESIDUE_LIMIT else 0.0
 
 
 def water_selection(lig: str, site: str) -> str:
@@ -2143,10 +2148,17 @@ def style_complex(  # noqa: PLR0917  # PyMOL passes command arguments positional
         chosen, reason = fixed, "set by the transparency argument"
     else:
         chosen = auto_transparency(covered, len(residues))
-        reason = (
-            f"{covered * 100:.0f}% of the ligand covered and {len(residues)} site residues"
-            f" ({'above the 30% or 12 residue limit' if chosen else 'within the 30% and 12 residue limits'})"
-        )
+        pct, count = f"{AUTO_COVERED_LIMIT * 100:.0f}%", AUTO_RESIDUE_LIMIT
+        over_covered, over_residues = covered > AUTO_COVERED_LIMIT, len(residues) > AUTO_RESIDUE_LIMIT
+        if over_covered and over_residues:
+            limits = f"above the {pct} coverage and {count} residue limits"
+        elif over_covered:
+            limits = f"above the {pct} coverage limit"
+        elif over_residues:
+            limits = f"above the {count} residue limit"
+        else:
+            limits = f"within the {pct} and {count} residue limits"
+        reason = f"{covered * 100:.0f}% of the ligand covered and {len(residues)} site residues ({limits})"
     waters = water_selection(ligand, pocket)
     protein = f"({obj}) and polymer.protein"
     # Every object that holds a ligand or site atom, as the bridging query is not limited to one.

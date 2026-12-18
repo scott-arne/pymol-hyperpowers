@@ -439,6 +439,73 @@ def test_close_range_outlines_stay_visible(tmp_path: Path) -> None:
     assert r["loop_radius"] == pytest.approx(0.2), r
 
 
+# style_complex frames at style_frame's 900 x 640 default; styling-complexes re-frames for the final size.
+BODY_REFRAME = """
+import math
+from PIL import Image
+
+cmd.load(HSG, "hsg")
+prep("MK1")
+cmd.viewport(900, 600)
+style_scene(quiet="1")
+result = style_complex("lig", quiet="1")
+transparency = float(cmd.get("cartoon_transparency", "hsg"))
+reported = style_frame("lig", "site", width="1200", height="1200", quiet="1")
+context = (
+    "polymer and name N+CA+C+O and "
+    "(byres (polymer within 12 of (lig))) and not (byres (polymer within 4 of (lig)))"
+)
+view = cmd.get_view()
+to_camera = G["to_camera"]
+f = [to_camera(view, p) for p in cmd.get_coords("lig").tolist()]
+c = [to_camera(view, p) for p in cmd.get_coords(context).tolist()]
+# Pixel position of each ligand atom in a 1200 x 1200 image: perspective from the camera, which
+# sits view[9:12] from the origin of rotation, with field_of_view as the vertical angle.
+half = math.tan(math.radians(float(cmd.get("field_of_view"))) / 2.0)
+
+
+def pixel(x, y, z):
+    ex, ey, depth = x + view[9], y + view[10], -(z + view[11])
+    return [600.0 * (1.0 + ex / (depth * half)), 600.0 * (1.0 - ey / (depth * half))]
+
+
+pixels = [pixel(*p) for p in f]
+# The site mode's frame: the ligand's box plus the 4 A buffer, at the depth of its front face.
+xs, ys, front = [p[0] for p in f], [p[1] for p in f], max(p[2] for p in f) + 4.0
+buffer_box = [pixel(min(xs) - 4.0, min(ys) - 4.0, front), pixel(max(xs) + 4.0, max(ys) + 4.0, front)]
+out = os.path.join(OUT, "cell_ga.png")
+size = style_render(out, size="cell_ga")
+emit({
+    "complex_covered": result["covered"],
+    "complex_transparency": result["transparency"],
+    "transparency": transparency,
+    "transparency_after": float(cmd.get("cartoon_transparency", "hsg")),
+    "reported": reported,
+    "recomputed": G["covered_fraction"](f, c),
+    "pixels": pixels,
+    "buffer_box": buffer_box,
+    "returned": list(size),
+    "size": list(Image.open(out).size),
+})
+"""
+
+
+def test_reframe_for_a_square_render_after_complex(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_REFRAME, timeout=300)
+    assert r["size"] == [1200, 1200]
+    assert r["returned"] == r["size"]
+    assert r["reported"] == pytest.approx(r["recomputed"], abs=1e-6)
+    # The re-frame turns to the same view and leaves the transparency style_complex chose.
+    assert r["reported"] == pytest.approx(r["complex_covered"], abs=1e-6)
+    assert r["transparency"] == pytest.approx(r["complex_transparency"])
+    assert r["transparency_after"] == pytest.approx(r["transparency"])
+    outside = [p for p in r["pixels"] if not (0.0 <= p[0] <= 1200.0 and 0.0 <= p[1] <= 1200.0)]
+    assert r["pixels"], r
+    assert not outside, outside
+    # The ligand alone fits even without the re-frame; the buffer does not (about -244 to 1444 px wide).
+    assert all(-1.0 <= v <= 1201.0 for corner in r["buffer_box"] for v in corner), r["buffer_box"]
+
+
 BODY_BLUR = """
 from PIL import Image
 
