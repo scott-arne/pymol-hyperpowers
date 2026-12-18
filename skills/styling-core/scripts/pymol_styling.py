@@ -2408,7 +2408,7 @@ def style_surface(  # noqa: PLR0917  # PyMOL passes command arguments positional
             raise CmdException(f"{argument} matches no atoms: {selection}")
     surf = derived_name(cmd, target, "surf", name)
     carve_name = derived_name(cmd, target, "carve", name)
-    chains = list(cmd.get_chains(f"({target})"))
+    chains = list(cmd.get_chains(f"({target}) and polymer and not hydro"))
 
     def build(temp: Callable[[str], str]) -> dict[str, str]:
         staged = temp("surf")
