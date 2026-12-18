@@ -1537,6 +1537,154 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     return covered
 
 
+# Scene presets. Every preset writes every key, so the outcome never depends on the preset applied
+# before it. Columns: publication, goodsell, toon, rubber, xray.
+_PRESET_NAMES = ("publication", "goodsell", "toon", "rubber", "xray")
+_PRESET_ROWS: tuple[tuple[str, tuple[object, object, object, object, object]], ...] = (
+    ("space", ("rgb",) * 5),
+    ("bg_color", ("hp_st_white",) * 5),
+    ("ray_opaque_background", (1,) * 5),
+    ("ray_trace_mode", (1, 1, 3, 1, 1)),
+    ("ray_trace_color", ("hp_st_black",) * 5),
+    ("ray_trace_gain", (0.06, 0.1, 0.1, 0.06, 0.06)),
+    ("ambient", (0.45, 1.0, 1.0, 0.8, 0.45)),
+    ("direct", (0.5, 0, 0, 0.2, 0.5)),
+    ("specular", (0.2, 0, 0, 0, 0.2)),
+    ("shininess", (30,) * 5),
+    ("reflect", (0.45, 0, 0, 0.45, 1)),
+    ("light_count", (2, 2, 2, 2, 1)),
+    ("ray_shadows", (0,) * 5),
+    ("depth_cue", (1, 0, 0, 1, 1)),
+    ("fog_start", (0.45,) * 5),
+    ("antialias", (2,) * 5),
+    ("ray_trace_disco_factor", (0.05, 1, 1, 0.05, 0.05)),
+    ("ray_trace_depth_factor", (0.1, 1, 1, 0.1, 0.1)),
+    ("cartoon_discrete_colors", (1,) * 5),
+    ("cartoon_fancy_helices", (1,) * 5),
+    ("transparency", (0,) * 5),
+    ("valence", (1,) * 5),
+)
+PRESETS: dict[str, dict[str, object]] = {
+    name: {key: values[column] for key, values in _PRESET_ROWS} for column, name in enumerate(_PRESET_NAMES)
+}
+_PRESET_LABEL = ", ".join(_PRESET_NAMES)
+
+
+def preset_settings(preset: str, ortho: bool, fov: float) -> dict[str, object]:
+    """Return every setting a preset writes, with the projection settings.
+
+    :param preset: A key of ``PRESETS``.
+    :param ortho: Whether to use an orthographic projection.
+    :param fov: Field of view in degrees.
+    :returns: The preset's 22 keys plus ``orthoscopic`` and ``field_of_view``.
+    """
+    return {**PRESETS[preset], "orthoscopic": 1 if ortho else 0, "field_of_view": fov}
+
+
+def note_on_screen(record: dict[str, Any], names: Iterable[str]) -> None:
+    """Record colours a command put on screen, so that ligand accents are chosen against them.
+
+    :param record: The styling record, as held by a transaction.
+    :param names: ``hp_st_`` colour names; ones already noted are skipped.
+    """
+    shown: list[str] = record["accents"].setdefault("on_screen", [])
+    shown.extend(n for n in dict.fromkeys(names) if n not in shown)
+
+
+def style_scene(preset: str = "publication", ortho: str = "0", fov: str = "20", quiet: str = "0") -> None:
+    """Set the global look: colour space, background, lighting, ray-tracing and projection.
+
+    :param preset: ``publication``, ``goodsell``, ``toon``, ``rubber`` or ``xray``.
+    :param ortho: ``1`` for an orthographic projection.
+    :param fov: Field of view in degrees; ``ortho`` and ``fov`` are written on every call.
+    :param quiet: ``1`` to skip the summary line.
+    :raises CmdException: When an argument is invalid; nothing is changed.
+    """
+    cmd = _cmd()
+    name = parse_choice(preset, "preset", _PRESET_NAMES)
+    use_ortho = parse_flag(ortho, "ortho")
+    angle = parse_number(fov, "fov", 1, 179)
+    silent = parse_flag(quiet, "quiet")
+    define_colours(cmd)
+    with Transaction(cmd) as tx:
+        for key, value in preset_settings(name, use_ortho, angle).items():
+            tx.set_global(key, value)
+        tx.record["preset"] = name
+    if not silent:
+        print(f"style_scene: applied {name}")
+
+
+def _chain_selection(obj: str, chain: str) -> str:
+    # An empty chain identifier needs quotes to parse as a chain test at all.
+    return f"({obj}) and chain {chain or chr(34) * 2}"
+
+
+def style_chains(obj: str, palette: str = "Light", quiet: str = "0") -> dict[str, str]:
+    """Colour each chain's carbons, cartoon and surface with the next palette colour.
+
+    :param obj: A molecule object.
+    :param palette: ``Light``, ``Muted``, ``Tint`` or ``Bright``.
+    :param quiet: ``1`` to skip the summary line.
+    :returns: A chain to colour-name map.
+    :raises CmdException: When ``obj`` is not a molecule or an argument is invalid; nothing is changed.
+    """
+    cmd = _cmd()
+    target = str(obj).strip()
+    require_molecule(cmd, target)
+    palette_names(palette)
+    silent = parse_flag(quiet, "quiet")
+    chains = list(cmd.get_chains(f"({target})"))
+    if not chains:
+        raise CmdException(f"obj matches no atoms: {target}")
+    colours, repeated = assign_palette(chains, palette)
+    with Transaction(cmd) as tx:
+        for chain, name in colours.items():
+            chain_sel = _chain_selection(target, chain)
+            tx.save_atoms(chain_sel)
+            cmd.color(name, f"{chain_sel} and elem C")
+            tx.set_atoms("cartoon_color", name, chain_sel)
+            tx.set_atoms("surface_color", name, chain_sel)
+        note_on_screen(tx.record, colours.values())
+    if repeated:
+        print(f"style_chains: palette repeats for chains {', '.join(repeated)}")
+    if not silent:
+        print(f"style_chains: coloured {len(colours)} chains of {target}")
+    return colours
+
+
+def style_ligand(selection: str, accent: str = "", radius: str = "0.22", quiet: str = "0") -> str:
+    """Colour a ligand's carbons with an accent that stands out from everything on screen.
+
+    :param selection: The ligand atoms.
+    :param accent: An accent name, ``hp_st_accent_1`` and so on; empty to choose one.
+    :param radius: Stick radius in angstroms.
+    :param quiet: ``1`` to skip the summary line.
+    :returns: The accent used.
+    :raises CmdException: When an argument is invalid or the selection holds no atoms; nothing is changed.
+    """
+    cmd = _cmd()
+    sel = f"({str(selection).strip()})"
+    chosen = parse_choice(accent, "accent", ACCENTS) if str(accent).strip() else ""
+    r = parse_number(radius, "radius")
+    if r <= 0:
+        raise CmdException(f"radius must be a number > 0, not {radius!r}")
+    silent = parse_flag(quiet, "quiet")
+    if cmd.count_atoms(sel) == 0:
+        raise CmdException(f"selection matches no atoms: {selection}")
+    with Transaction(cmd) as tx:
+        shown = tx.record["accents"].setdefault("on_screen", [])
+        taken: list[str] = tx.record["accents"].setdefault("taken", [])
+        name = chosen or choose_accent([COLOURS[n] for n in shown], taken)
+        if name not in taken:
+            taken.append(name)
+        tx.save_atoms(sel)
+        cmd.color(name, f"{sel} and elem C")
+        tx.set_bonds("stick_radius", r, sel)
+    if not silent:
+        print(f"style_ligand: {name}")
+    return name
+
+
 try:
     from pymol import cmd as _pymol_cmd
 except ImportError:
@@ -1547,3 +1695,6 @@ else:
     _pymol_cmd.extend("style_clear", style_clear)
     _pymol_cmd.extend("style_frame", style_frame)
     _pymol_cmd.extend("style_fit", style_fit)
+    _pymol_cmd.extend("style_scene", style_scene)
+    _pymol_cmd.extend("style_chains", style_chains)
+    _pymol_cmd.extend("style_ligand", style_ligand)
