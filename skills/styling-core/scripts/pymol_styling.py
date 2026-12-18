@@ -2629,8 +2629,29 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
                 outputs[staged_iso] = iso_name
             return outputs
 
+        owned = tx.record["owned"]
+        # The ramp's owned entry remembers which surface it coloured, so a rerun with another
+        # destination (density mode, another ``name``) can give the old surface its settings back.
+        earlier = {
+            entry["coloured"]
+            for entry in owned.values()
+            if entry["target"] == target and entry["command"] == "style_esp" and "coloured" in entry
+        }
         replace_outputs(tx, target, "style_esp", build)
         coloured = iso_name if density_map else surf
+        owned[ramp_name]["coloured"] = coloured
+        present = set(cmd.get_names("all"))
+        for old in sorted(earlier - {coloured}):
+            if old not in present:
+                continue
+            originals = tx.record["objects"].get(old, {}).get("settings", {})
+            for setting in ("surface_color", "surface_ramp_above_mode"):
+                if setting not in originals:
+                    continue
+                if originals[setting] is None:
+                    tx.unset_object(setting, old)
+                else:
+                    tx.set_object(setting, originals[setting], old)
         # The ramp's final name is only known now, and the temporary ramp is gone by then.
         tx.set_object("surface_color", ramp_name, coloured)
         tx.set_object("surface_ramp_above_mode", 1, coloured)

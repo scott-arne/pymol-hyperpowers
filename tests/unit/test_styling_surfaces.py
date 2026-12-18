@@ -1,6 +1,7 @@
 """Tests for yrb_class, style_surface and style_esp."""
 
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -250,6 +251,105 @@ def test_esp_refuses_another_targets_surface_under_the_same_base(monkeypatch):
     m.style_surface("n", name="shared")
     with pytest.raises(m.CmdException, match="'shared_surf' belongs to styling of n"):
         m.style_esp("m", source="map", map="pot", name="shared")
+
+
+_ESP_KEYS = ("surface_color", "surface_ramp_above_mode")
+
+
+def _esp_settings(stub, obj):
+    return {k: stub.object_settings.get(obj, {}).get(k) for k in _ESP_KEYS}
+
+
+def test_switching_to_density_uncolours_the_molecular_surface(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map", "dens": "object:map"})
+    m.style_surface("m", scheme="plain")
+    before = _esp_settings(stub, "m_surf")
+    m.style_esp("m", source="map", map="pot")
+    assert _esp_settings(stub, "m_surf") == {"surface_color": "m_esp_ramp", "surface_ramp_above_mode": 1}
+    m.style_esp("m", source="map", map="pot", density="dens")
+    assert _esp_settings(stub, "m_surf") == before
+    assert _esp_settings(stub, "m_esp_iso") == {"surface_color": "m_esp_ramp", "surface_ramp_above_mode": 1}
+    m.style_reset(quiet="1")
+    assert _esp_settings(stub, "m_surf") == before
+
+
+def test_changing_name_uncolours_the_old_surface(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    m.style_esp("m", source="map", map="pot")
+    m.style_esp("m", source="map", map="pot", name="alt")
+    assert _esp_settings(stub, "m_surf") == {"surface_color": None, "surface_ramp_above_mode": None}
+    assert _esp_settings(stub, "alt_surf")["surface_color"] == "alt_esp_ramp"
+    m.style_reset(quiet="1")
+    assert _esp_settings(stub, "alt_surf") == {"surface_color": None, "surface_ramp_above_mode": None}
+
+
+def test_a_failed_switch_keeps_the_previous_surface_coloured(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map", "dens": "object:map"})
+    m.style_esp("m", source="map", map="pot")
+    monkeypatch.setattr(stub, "isosurface", lambda *a, **k: (_ for _ in ()).throw(m.CmdException("boom")))
+    with pytest.raises(m.CmdException, match="boom"):
+        m.style_esp("m", source="map", map="pot", density="dens")
+    assert _esp_settings(stub, "m_surf") == {"surface_color": "m_esp_ramp", "surface_ramp_above_mode": 1}
+
+
+def _fake_tools(tmp_path, body):
+    script = tmp_path / "tool.sh"
+    script.write_text("#!/bin/sh\n" + body)
+    script.chmod(0o755)
+    return str(script)
+
+
+_NOISY = "for i in $(seq 1 15); do echo out$i; echo err$i >&2; done\n"
+
+
+def _capture_workdirs(monkeypatch, m):
+    made = []
+    real = m.tempfile.TemporaryDirectory
+
+    class Spy(real):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self.name)
+
+    monkeypatch.setattr(m.tempfile, "TemporaryDirectory", Spy)
+    return made
+
+
+def test_apbs_nonzero_exit_reports_the_last_twenty_lines(monkeypatch, tmp_path):
+    m, stub = surface_stub(monkeypatch)
+    tool = _fake_tools(tmp_path, _NOISY + "exit 3\n")
+    monkeypatch.setattr(m, "find_tool", lambda n: tool)
+    made = _capture_workdirs(monkeypatch, m)
+    before, owned = dict(stub.objects), dict(m.read_record(stub)["owned"])
+    with pytest.raises(m.CmdException) as info:
+        m.style_esp("m")
+    header, _, tail = str(info.value).partition("\n")
+    assert header == "style_esp: pdb2pqr30 failed with exit status 3"
+    stdout = [f"out{i}" for i in range(1, 16)]
+    stderr = [f"err{i}" for i in range(1, 16)]
+    assert tail.splitlines() == (stdout + stderr)[-20:]
+    assert dict(stub.objects) == before
+    assert m.read_record(stub)["owned"] == owned
+    assert len(made) == 1
+    assert not Path(made[0]).exists()
+
+
+def test_apbs_timeout_reports_the_last_twenty_lines(monkeypatch, tmp_path):
+    m, stub = surface_stub(monkeypatch)
+    tool = _fake_tools(tmp_path, _NOISY + "sleep 30\n")
+    monkeypatch.setattr(m, "find_tool", lambda n: tool)
+    monkeypatch.setattr(m.run_apbs, "__defaults__", (0.5,))
+    made = _capture_workdirs(monkeypatch, m)
+    before, owned = dict(stub.objects), dict(m.read_record(stub)["owned"])
+    with pytest.raises(m.CmdException) as info:
+        m.style_esp("m")
+    header, _, tail = str(info.value).partition("\n")
+    assert header == "style_esp: pdb2pqr30 timed out"
+    assert tail.splitlines() == ([f"out{i}" for i in range(1, 16)] + [f"err{i}" for i in range(1, 16)])[-20:]
+    assert dict(stub.objects) == before
+    assert m.read_record(stub)["owned"] == owned
+    assert len(made) == 1
+    assert not Path(made[0]).exists()
 
 
 def test_apbs_failure_reports_tail_and_leaves_nothing(monkeypatch, tmp_path):
