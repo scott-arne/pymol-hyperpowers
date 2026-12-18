@@ -2145,7 +2145,7 @@ def style_complex(  # noqa: PLR0917  # PyMOL passes command arguments positional
         chosen = auto_transparency(covered, len(residues))
         reason = (
             f"{covered * 100:.0f}% of the ligand covered and {len(residues)} site residues"
-            f" ({'above' if chosen else 'within'} the 30% and 12 residue limits)"
+            f" ({'above the 30% or 12 residue limit' if chosen else 'within the 30% and 12 residue limits'})"
         )
     waters = water_selection(ligand, pocket)
     protein = f"({obj}) and polymer.protein"
