@@ -1092,17 +1092,18 @@ def replace_outputs(
     cmd, record = tx.cmd, tx.record
     token = fresh_token(cmd)
     before = copy.deepcopy(record["owned"])
-    temps: list[str] = []
+    temp_prefix = f"{_TEMP_PREFIX}{token}_"
     finals: list[str] = []
     backups: dict[str, str] = {}
 
     def temp(suffix: str) -> str:
-        name = f"{_TEMP_PREFIX}{token}_{suffix}"
-        temps.append(name)
-        return name
+        return temp_prefix + suffix
 
     def undo() -> None:
         failures: list[str] = []
+        # A build may derive more names from one temporary, as symexp does from its prefix, so every
+        # name carrying the fresh token goes, not only those ``temp`` returned.
+        temps = [n for n in cmd.get_names("all") if n.startswith(temp_prefix)]
         for name in finals + temps:
             try:
                 if name in cmd.get_names("all"):

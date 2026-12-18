@@ -176,6 +176,38 @@ def test_foreign_final_found_after_build_aborts_and_cleans_up(monkeypatch):
     assert private_names(stub) == []
 
 
+def build_mates(stub):
+    """A build that, like ``symexp``, derives several temporaries from one ``temp()`` prefix."""
+
+    def build(temp):
+        prefix = temp("m")
+        mates = [make(stub, prefix + suffix) for suffix in ("01000000", "02000000")]
+        return {mate: "m_m" + mate.removeprefix(prefix) for mate in mates}
+
+    return build
+
+
+def test_foreign_final_aborts_and_deletes_temporaries_derived_from_one_prefix(monkeypatch):
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
+    add_molecule(stub, "m_m01000000")  # the user's
+    with pytest.raises(m.CmdException, match="'m_m01000000' exists"), m.Transaction(stub) as tx:
+        m.replace_outputs(tx, "m", "style_lattice", build_mates(stub))
+    assert private_names(stub) == []
+    assert "m_m01000000" in stub.objects
+
+
+def test_build_failure_deletes_temporaries_derived_from_one_prefix(monkeypatch):
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
+
+    def build(temp):
+        build_mates(stub)(temp)
+        raise RuntimeError("symexp found no cell")
+
+    with pytest.raises(RuntimeError), m.Transaction(stub) as tx:
+        m.replace_outputs(tx, "m", "style_lattice", build)
+    assert private_names(stub) == []
+
+
 def test_failure_after_replacement_in_the_same_command_restores_previous_output(monkeypatch):
     m, stub, _ = owned_surface(monkeypatch)
     token_before = first_atom(stub, "m_surf")["p"].hp_st_owner
