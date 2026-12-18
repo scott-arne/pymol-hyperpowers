@@ -937,9 +937,6 @@ def style_clear(obj: str, quiet: str = "0") -> None:
 # Screen-space rotations tried by ``best_rotation``.
 FRAME_X_STEPS = tuple(range(0, 360, 15))
 FRAME_Y_STEPS = (-30, -15, 0, 15, 30)
-# Padding in angstroms added to the focus bounding box when scoring, so that a line of atoms seen
-# end-on does not score the same as one seen from the side (both have zero projected area).
-FRAME_AREA_PAD = 1.0
 SITE_FRONT_CLIP = 3.0
 SITE_REAR_CLIP = 12.0
 FIT_CLIP_MARGIN = 5.0
@@ -1017,7 +1014,8 @@ def view_score(focus: Sequence[Vec], context: Sequence[Vec]) -> float:
         return 0.0
     xs = [p[0] for p in focus]
     ys = [p[1] for p in focus]
-    area = (max(xs) - min(xs) + FRAME_AREA_PAD) * (max(ys) - min(ys) + FRAME_AREA_PAD)
+    # Plain area: any padding would rank thin edge-on projections above larger compact ones.
+    area = (max(xs) - min(xs)) * (max(ys) - min(ys))
     return area * (1.0 - covered_fraction(focus, context)) ** 2
 
 
@@ -1114,7 +1112,9 @@ def style_fit(selection: str, width: str = "900", height: str = "640", margin: s
     cmd = _cmd()
     w = parse_number(width, "width", 1)
     h = parse_number(height, "height", 1)
-    m = parse_number(margin, "margin", 0, 0.9)
+    m = parse_number(margin, "margin", 0)
+    if m >= 1:
+        raise CmdException(f"margin must be a number >= 0 and < 1, not {margin!r}")
     points = _coords(cmd, selection)
     if not points:
         raise CmdException(f"{selection} selects no atoms")
@@ -1166,8 +1166,8 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     if kind == "site":
         _place_camera(cmd, focus_points, pad=pad, clip=(SITE_FRONT_CLIP, SITE_REAR_CLIP), width=w, height=h, margin=0.0)
     else:
-        owners = cmd.get_object_list(f"({focus})")
-        style_fit(owners[0] if owners else focus, width, height)
+        # Fit every object holding a focus atom, not just the first, so none is cropped.
+        style_fit(f"byobj ({focus})", width, height)
     if not silent:
         print(f"style_frame: {covered * 100:.0f}% of the focus covered")
     return covered

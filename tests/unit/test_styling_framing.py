@@ -91,8 +91,17 @@ def test_covered_face_on_view_loses_to_uncovered():
 
 def test_end_on_view_loses_to_face_on():
     m = load_script()
-    rod = [(0.0, 0.0, z) for z in range(-5, 6)]
+    rod = [(x, 0.0, z) for x in (0.0, 1.0) for z in range(-5, 6)]
     assert m.view_score(m.rotate_xy(rod, 90, 0), []) > m.view_score(rod, [])
+
+
+def test_thin_sliver_scores_below_a_compact_set():
+    m = load_script()
+    sliver = [(0.0, 0.0, 0.0), (0.1, 10.0, 0.0)]
+    compact = [(0.0, 0.0, 0.0), (1.0, 2.0, 0.0)]
+    assert m.view_score(sliver, []) == pytest.approx(1.0)
+    assert m.view_score(compact, []) == pytest.approx(2.0)
+    assert m.view_score(sliver, []) < m.view_score(compact, [])
 
 
 def test_rotate_xy_matches_the_turn_convention():
@@ -171,3 +180,30 @@ def test_fit_centres_and_sets_clips(monkeypatch):
     assert -view[11] == pytest.approx(expected)
     assert view[15] == pytest.approx(expected - 0 - 5)
     assert view[16] == pytest.approx(expected - 0 + 5)
+
+
+def test_fit_accepts_a_margin_below_one(monkeypatch):
+    m, stub = framing_stub(monkeypatch)
+    m.style_fit("lig", margin="0.95")
+    assert -stub.view[11] > 0
+
+
+def test_fit_rejects_a_margin_of_one(monkeypatch):
+    m, stub = framing_stub(monkeypatch)
+    with pytest.raises(m.CmdException, match="margin"):
+        m.style_fit("lig", margin="1.0")
+    assert not [c for c in stub.calls if c[0] == "set_view"]
+
+
+def test_overview_fits_every_focus_object(monkeypatch):
+    m, stub = framing_stub(monkeypatch)
+    near = stub.coords["lig"]
+    far = [(x + 60.0, y, z) for x, y, z in near]
+    stub.coords["both"] = near + far
+    stub.coords["byobj (both)"] = near + far
+    stub.coords["obj"] = near
+    m.style_frame("both", mode="overview", quiet="1")
+    wide = -stub.view[11]
+    stub.coords["byobj (both)"] = near
+    m.style_frame("both", mode="overview", quiet="1")
+    assert wide > -stub.view[11]
