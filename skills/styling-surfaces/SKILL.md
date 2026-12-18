@@ -36,8 +36,10 @@ Commands go through `do`, one per line.
    - `source=map, map=<name>` colours by a map you loaded, for example a QM potential cube. With `density=<map>` it draws the `iso` (default 0.002) isosurface of the density map as `<obj>_esp_iso` and colours that instead of the surface: the usual small-molecule ESP figure. Maps named by `map=` and `density=` are only read; styling never changes or deletes them.
    - `range=5` is symmetric about zero, in kT/e for APBS. For `source=map` it is in the map's own units, but the printed line always says `au`; give the caption the map's real units.
    - `ramp=rwb` (default) or `rainbow`. The ramp is `<obj>_esp_ramp`. It sets `surface_color` to the ramp and `surface_ramp_above_mode 1`, so the colour is read one solvent radius out, where a ligand atom would sit.
-4. Preview with a ray-traced `screenshot` of about 600 px, then `style_render <out>`.
-5. Undo with `style_clear <obj>` (that object's surface, carve, map, ramp and settings) or `style_reset` (everything, the global occlusion settings included).
+   - The ramp object is left disabled, so PyMOL's colour bar, whose labels render garbled, stays out of the image; give the range in the caption instead. `enable <obj>_esp_ramp` shows the bar.
+4. `style_frame <focus>, width=<w>, height=<h>` (see `styling-core`), after `style_surface`, with the final image size. With a carved surface, framing then keeps the carved surface's near side whole, where the usual front plane 3 Å in front of the focus would slice it.
+5. Preview with a ray-traced `screenshot` of about 600 px, then `style_render <out>`.
+6. Undo with `style_clear <obj>` (that object's surface, carve, map, ramp and settings) or `style_reset` (everything, the global occlusion settings included).
 
 Running either command again on the same object replaces its previous output. A name it would create that already belongs to something else is refused with `'<name>' exists and was not created by styling; rename it or pass name=`.
 

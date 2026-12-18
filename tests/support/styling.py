@@ -133,10 +133,11 @@ class StubCmd:
       storage. ``reinitialize`` drops every object and colour but keeps ``_pymol.session``, as PyMOL does.
 
     ``iterate`` and ``alter`` exec the expression once per selected atom, with the atom's fields,
-    ``p``, ``s`` and the ``space`` dict; ``alter`` writes changed fields back. ``fail`` maps a method
-    to n: its n-th call raises before it acts. ``fail_after`` does the same after the call has acted.
-    A method name the stub does not know raises ``AttributeError``, so a misspelled call in the script
-    fails here as it would in PyMOL.
+    ``p``, ``s`` and the ``space`` dict; ``alter`` writes changed fields back. ``iterate_state`` does
+    as ``iterate`` and also exposes the atom's ``coord`` as ``x``, ``y`` and ``z``, whatever the
+    state. ``fail`` maps a method to n: its n-th call raises before it acts. ``fail_after`` does the
+    same after the call has acted. A method name the stub does not know raises ``AttributeError``, so
+    a misspelled call in the script fails here as it would in PyMOL.
     """
 
     def __init__(
@@ -540,7 +541,9 @@ class StubCmd:
         def act():
             if map not in self.objects:
                 raise load_script().CmdException(f"ramp_new: map {map!r} not found")
+            # PyMOL enables a new ramp, which then draws its colour bar.
             self.objects[name] = "object:ramp"
+            self.enabled.add(name)
 
         self._record("ramp_new", (name, map, range, color, *args), kwargs, act)
 
@@ -653,10 +656,12 @@ class StubCmd:
 
     # Atom expressions
 
-    def _run(self, selection, expression, space, *, write):
+    def _run(self, selection, expression, space, *, write, coords=False):
         for a in self._selected_atoms(selection):
             fields = {k: v for k, v in a.items() if k != "p"}
             scope = {**fields, "p": a["p"], "s": _SettingReader(self, a)}
+            if coords:
+                scope.update(zip("xyz", a["coord"], strict=True))
             # A copy of space, so that the recorded call does not show the __builtins__ exec adds;
             # the values in it (lists, dicts) are the caller's own objects.
             exec(expression, dict(space or {}), scope)  # noqa: S102 - plays PyMOL's iterate and alter
@@ -670,6 +675,15 @@ class StubCmd:
             (selection, expression, *args),
             kwargs,
             lambda: self._run(selection, expression, space, write=False),
+        )
+
+    def iterate_state(self, state, selection, expression, *args, **kwargs):
+        space = kwargs.get("space")
+        self._record(
+            "iterate_state",
+            (state, selection, expression, *args),
+            kwargs,
+            lambda: self._run(selection, expression, space, write=False, coords=True),
         )
 
     def alter(self, selection, expression, *args, **kwargs):

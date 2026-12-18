@@ -1345,6 +1345,10 @@ FRAME_Y_STEPS = (-30, -15, 0, 15, 30)
 # cartoon, the cut faces show ``ray_interior_color``, which every scene preset sets to a light grey.
 SITE_FRONT_CLIP = 3.0
 SITE_REAR_CLIP = 12.0
+# A carve has already removed the foreground of a carved surface, and the 3 A plane sliced the
+# surface's near lip into a grey band over the pocket, so the front plane moves this far in front
+# of the carved surface's nearest point instead, when that is nearer the camera.
+CARVED_FRONT_CLEARANCE = 1.0
 # style_frame's default image size, at which style_complex frames and so measures the ligand's coverage.
 FRAME_WIDTH = 900
 FRAME_HEIGHT = 640
@@ -1562,6 +1566,65 @@ def _place_camera(
     cmd.set_view(tuple(view))
 
 
+def carved_surface(cmd: Any, obj: str) -> tuple[str, str, float] | None:  # noqa: ANN401
+    """Return the carved ``style_surface`` output of ``obj``: the surface, its carve selection and cutoff.
+
+    The carve and cutoff are read from the surface's own ``surface_carve_selection`` and
+    ``surface_carve_cutoff``, which ``style_surface`` sets, so they are what PyMOL draws.
+
+    :param cmd: The PyMOL command module.
+    :param obj: The object the surface was made from.
+    :returns: ``(surface, carve, cutoff)``, or ``None`` unless the surface and its carve selection
+        are both ``style_surface`` outputs of ``obj`` that pass their ownership check.
+    """
+    record = read_record(cmd)
+    for name, entry in record["owned"].items():
+        if entry["marker"]["type"] != "object:molecule" or not owned_by(record, name, obj, "style_surface"):
+            continue
+        if not is_owned(cmd, record, name):
+            return None
+        carve = object_own_setting(cmd, "surface_carve_selection", name)
+        cutoff = object_own_setting(cmd, "surface_carve_cutoff", name)
+        if not carve or cutoff is None:
+            return None
+        carve = str(carve)
+        if not (owned_by(record, carve, obj, "style_surface") and is_owned(cmd, record, carve)):
+            return None
+        return name, carve, float(cutoff)  # type: ignore[arg-type]
+    return None
+
+
+def _clear_carved_surfaces(cmd: Any, focus: str) -> None:  # noqa: ANN401
+    """Move the front clip plane in front of the carved surfaces of the objects holding ``focus``.
+
+    The plane goes :data:`CARVED_FRONT_CLEARANCE` in front of the nearest atom of each surface
+    within the carve cutoff of its carve, less that atom's van der Waals radius, only when this is
+    nearer the camera than the plane already is.
+    """
+    view = list(cmd.get_view())
+    distance = -view[11]
+    front = view[15]
+    for obj in cmd.get_object_list(f"({focus})") or ():
+        found = carved_surface(cmd, obj)
+        if found is None:
+            continue
+        surf, carve, cutoff = found
+        rows: list[tuple[float, float, float, float]] = []
+        cmd.iterate_state(
+            cmd.get_state(),
+            f"({surf}) within {cutoff} of ({carve})",
+            "rows.append((x, y, z, vdw))",
+            space={"rows": rows},
+        )
+        for x, y, z, vdw in rows:
+            # Clip distances run from the camera, so a point at height z lies distance - z away.
+            near_side = distance - to_camera(view, (x, y, z))[2] - vdw
+            front = min(front, near_side - CARVED_FRONT_CLEARANCE)
+    if front < view[15]:
+        view[15] = max(front, 0.1)
+        cmd.set_view(tuple(view))
+
+
 def style_fit(selection: str, width: str = "900", height: str = "640", margin: str = "0.06") -> None:
     """Fit the camera to the projected extent of a selection, keeping the view direction.
 
@@ -1598,6 +1661,8 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     """Orient the camera for the clearest view of a selection and fit it to the image.
 
     In ``site`` mode the front clip plane goes 3 A in front of the focus and the rear plane 12 A behind it.
+    When an object holding the focus has a carved ``style_surface`` output, the front plane goes
+    1 A in front of the carved surface instead, if that is nearer the camera.
 
     :param focus: The selection to show.
     :param mode: ``site`` to fit the focus plus ``buffer``; ``overview`` to fit the whole object.
@@ -1633,6 +1698,7 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     cmd.turn("y", y_deg)
     if kind == "site":
         _place_camera(cmd, focus_points, pad=pad, clip=(SITE_FRONT_CLIP, SITE_REAR_CLIP), width=w, height=h, margin=0.0)
+        _clear_carved_surfaces(cmd, focus)
     else:
         # Fit every object holding a focus atom, not just the first, so none is cropped.
         style_fit(f"byobj ({focus})", width, height)
@@ -2648,6 +2714,9 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
         # fails its ownership check was replaced by the user's own object, which is never touched.
         restorable = {old for old in earlier if is_owned(cmd, tx.record, old)}
         replace_outputs(tx, target, "style_esp", build)
+        # The ramp still colours the surface when disabled; enabled, it draws PyMOL's colour bar,
+        # whose labels render garbled, so the range goes in the caption instead.
+        cmd.disable(ramp_name)
         coloured = iso_name if density_map else surf
         owned[ramp_name]["coloured"] = coloured
         # Destinations outside this command's outputs (a ``style_surface`` surface), which

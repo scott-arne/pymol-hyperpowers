@@ -724,6 +724,64 @@ def test_carved_surface_draws(tmp_path: Path) -> None:
     assert r["ao_scale"] == pytest.approx(10.0)
 
 
+BODY_CARVED_FRAME = """
+import numpy as np
+from PIL import Image
+
+cmd.load(M17, "m17")
+prep("AQ4")
+style_scene(quiet="1")
+cmd.hide("everything")
+cmd.show("sticks", "lig and not (hydro and nbr. elem C)")
+style_surface("m17", "yrb", "lig", ao="0", ligand="lig")
+style_frame("lig", quiet="1")
+view = list(cmd.get_view())
+to_camera = G["to_camera"]
+distance = -view[11]
+rows = []
+cmd.iterate_state(1, "m17_surf within 7 of m17_carve", "rows.append((x, y, z, vdw))", space={"rows": rows})
+near_side = min(distance - to_camera(view, (x, y, z))[2] - vdw for x, y, z, vdw in rows)
+three = min(-(to_camera(view, p)[2] + view[11]) for p in cmd.get_coords("lig").tolist()) - 3.0
+flat()
+grey = np.array(cmd.get_color_tuple("hp_st_gray70"))
+
+
+def grey_pixels(name):
+    out = os.path.join(OUT, name)
+    cmd.png(out, width=300, height=300, ray=1)
+    img = np.asarray(Image.open(out).convert("RGB"), dtype=float) / 255.0
+    return int((np.abs(img - grey).max(axis=2) < 0.02).sum())
+
+
+carved = grey_pixels("carved.png")
+front = view[15]
+view[15] = three
+cmd.set_view(view)
+emit({
+    "front": front,
+    "three": three,
+    "near_side": near_side,
+    "kept_atoms": len(rows),
+    "interior": cmd.get("ray_interior_color"),
+    "grey_carved": carved,
+    "grey_three": grey_pixels("three.png"),
+})
+"""
+
+
+def test_site_frame_keeps_the_carved_surface_whole(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_CARVED_FRAME, timeout=300)
+    assert r["kept_atoms"] > 0, r
+    assert r["interior"] == "hp_st_gray70", r
+    # No kept atom of the carved surface reaches in front of the front plane, which sits 1 A in
+    # front of the nearest one and nearer the camera than the 3 A plane.
+    assert r["near_side"] >= r["front"], r
+    assert r["front"] == pytest.approx(r["near_side"] - 1.0, abs=1e-3), r
+    assert r["front"] < r["three"], r
+    # The 3 A plane cut the near lip into grey cut faces.
+    assert r["grey_carved"] < r["grey_three"], r
+
+
 BODY_YRB = """
 cmd.load(M17, "1m17")
 style_surface("1m17", scheme="yrb")
@@ -884,3 +942,42 @@ def test_esp_then_reset_leaves_surface_color_default(tmp_path: Path) -> None:
     assert r["object"] == "default"
     assert r["global"] == "default"
     assert r["source_atoms_after"] == gray25
+
+
+BODY_ESP_RAMP_HIDDEN = """
+import numpy as np
+from PIL import Image
+
+cmd.load(M17, "m17")
+cmd.hide("everything")
+# A map of the whole protein, strong enough at range 0.05 to colour every part of the surface.
+cmd.map_new("pot", "gaussian", 1.0, "m17")
+cmd.orient("resn AQ4")
+style_esp("m17", "map", "pot", "0.05")
+first = cmd.get_names("public_objects", enabled_only=1)
+surface_color = cmd.get("surface_color", "m17_surf")
+flat()
+out = os.path.join(OUT, "esp.png")
+cmd.png(out, width=300, height=300, ray=1)
+img = np.asarray(Image.open(out).convert("RGB"), dtype=float) / 255.0
+style_esp("m17", "map", "pot", "0.05")
+emit({
+    "first": first,
+    "second": cmd.get_names("public_objects", enabled_only=1),
+    "ramp_type": cmd.get_type("m17_esp_ramp"),
+    "surface_color": surface_color,
+    "coloured": int((np.abs(img[..., 0] - img[..., 2]) > 0.2).sum()),
+})
+"""
+
+
+def test_esp_leaves_the_ramp_disabled(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_ESP_RAMP_HIDDEN, timeout=300)
+    # PyMOL's colour bar for an enabled ramp renders with garbled labels.
+    assert r["ramp_type"] == "object:ramp", r
+    assert "m17_esp_ramp" not in r["first"], r
+    assert "m17_esp_ramp" not in r["second"], r
+    assert "m17_surf" in r["second"], r
+    # The disabled ramp still colours the surface red and blue.
+    assert r["surface_color"] == "m17_esp_ramp", r
+    assert r["coloured"] > 1000, r

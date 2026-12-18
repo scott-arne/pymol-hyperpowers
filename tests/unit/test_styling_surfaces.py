@@ -253,6 +253,22 @@ def test_esp_refuses_another_targets_surface_under_the_same_base(monkeypatch):
         m.style_esp("m", source="map", map="pot", name="shared")
 
 
+def test_esp_leaves_the_ramp_disabled_on_every_run(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    # PyMOL's colour bar for an enabled ramp renders with garbled labels.
+    m.style_esp("m", source="map", map="pot")
+    assert stub.objects.get("m_esp_ramp") == "object:ramp"
+    assert "m_esp_ramp" not in stub.enabled
+    m.style_esp("m", source="map", map="pot")
+    assert stub.objects.get("m_esp_ramp") == "object:ramp"
+    assert "m_esp_ramp" not in stub.enabled
+    m.style_clear("m", quiet="1")
+    assert "m_esp_ramp" not in stub.objects
+    m.style_esp("m", source="map", map="pot")
+    m.style_reset(quiet="1")
+    assert "m_esp_ramp" not in stub.objects
+
+
 _ESP_KEYS = ("surface_color", "surface_ramp_above_mode")
 
 

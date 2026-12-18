@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from support.styling import StubCmd, install_stub, load_script
+from support.styling import AtomProperties, StubCmd, install_stub, load_script, two_atoms
 
 IDENTITY = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -50, 0, 0, 0, 40, 60, 0]
 
@@ -174,6 +174,65 @@ def test_site_front_clip_is_three_angstroms_before_the_focus(monkeypatch):
     distance = -view[11]
     assert view[15] == pytest.approx(distance - 3)
     assert view[16] == pytest.approx(distance + 12)
+
+
+# The atoms of the surface copy within the carve cutoff of the carve, as style_frame selects them.
+KEPT_BY_CARVE = "(obj_surf) within 7.0 of (obj_carve)"
+
+
+def carved_stub(monkeypatch, *, near=8.0, carve=True):
+    """``framing_stub`` plus a ``style_surface`` copy of ``obj`` whose kept atom lies ``near`` A before the focus.
+
+    ``obj`` holds two polymer atoms of radius 1.7, at depth ``near`` and 5 A behind the focus, and the
+    ligand atom ``lig`` at the focus. ``carve`` carves the surface around ``lig``.
+    """
+    m, stub = framing_stub(monkeypatch)
+    polymer = two_atoms("obj")
+    polymer[0]["coord"] = (0.0, 0.0, near)
+    polymer[1]["coord"] = (0.0, 0.0, -5.0)
+    ligand = {**two_atoms("obj")[0], "index": 3, "ID": 3, "coord": (0.0, 0.0, 0.0)}
+    stub.atoms = [{**a, "p": AtomProperties()} for a in (*polymer, ligand)]
+    stub.objects = {"obj": "object:molecule"}
+    stub.selections = {
+        "(obj) and polymer and not hydro": [("obj", 1), ("obj", 2)],
+        "lig": [("obj", 3)],
+        KEPT_BY_CARVE: [("obj_surf", 1), ("obj_surf", 2)],
+    }
+    m.style_surface("obj", scheme="plain", carve="lig" if carve else "", ao="0")
+    return m, stub
+
+
+def test_site_front_clip_clears_a_carved_surface(monkeypatch):
+    m, stub = carved_stub(monkeypatch)
+    m.style_frame("lig", quiet="1")
+    view = stub.view
+    distance = -view[11]
+    # 1 A in front of the near side of the kept atom 8 A before the focus, whose radius is 1.7 A.
+    assert view[15] == pytest.approx(distance - 8.0 - 1.7 - 1.0)
+    assert view[16] == pytest.approx(distance + 12)
+
+
+def test_site_front_clip_never_moves_back_for_a_carved_surface(monkeypatch):
+    m, stub = carved_stub(monkeypatch, near=-1.0)
+    m.style_frame("lig", quiet="1")
+    assert stub.view[15] == pytest.approx(-stub.view[11] - 3)
+
+
+def test_uncarved_surface_keeps_the_three_angstrom_plane(monkeypatch):
+    m, stub = carved_stub(monkeypatch, carve=False)
+    m.style_frame("lig", quiet="1")
+    assert stub.view[15] == pytest.approx(-stub.view[11] - 3)
+
+
+def test_a_user_object_under_the_surface_name_keeps_the_three_angstrom_plane(monkeypatch):
+    m, stub = carved_stub(monkeypatch)
+    # The user replaced the output with an object of the same name, so it fails its ownership check.
+    for atom in stub.atoms:
+        if atom["model"] == "obj_surf":
+            atom["p"].hp_st_owner = "users"
+    assert not m.is_owned(stub, m.read_record(stub), "obj_surf")
+    m.style_frame("lig", quiet="1")
+    assert stub.view[15] == pytest.approx(-stub.view[11] - 3)
 
 
 def test_frame_prints_the_covered_percentage(monkeypatch, capsys):
