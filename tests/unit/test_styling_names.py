@@ -253,3 +253,54 @@ def test_failure_deleting_a_backup_keeps_the_new_output_and_reports_it(monkeypat
     left = [n for n in stub.objects if n.startswith("_hp_st_bak_")]
     assert len(left) == 1
     assert capsys.readouterr().out.strip() == f"styling: left backup objects {left[0]}"
+
+
+def styled_then_replaced_surface(monkeypatch):
+    """An owned ``m_surf`` that a later command styled, then deleted and replaced by the user's own object."""
+    m, stub, _ = owned_surface(monkeypatch)
+    with m.Transaction(stub) as tx:
+        tx.set_object("transparency", 0.5, "m_surf")
+    stub.delete("m_surf")
+    add_molecule(stub, "m_surf")  # the user's own object, no token
+    stub.set("transparency", 0.9, "m_surf")
+    return m, stub
+
+
+def test_reset_leaves_a_replaced_styled_output_untouched(monkeypatch):
+    m, stub = styled_then_replaced_surface(monkeypatch)
+    m.style_reset(quiet="1")
+    assert "m_surf" in stub.objects
+    assert stub.object_settings["m_surf"]["transparency"] == 0.9
+
+
+@pytest.mark.parametrize("target", ["m_surf", "m"])
+def test_clear_leaves_a_replaced_styled_output_untouched(monkeypatch, target):
+    m, stub = styled_then_replaced_surface(monkeypatch)
+    m.style_clear(target, quiet="1")
+    assert stub.object_settings["m_surf"]["transparency"] == 0.9
+    assert "m_surf" not in m.read_record(stub)["objects"]
+    m.style_reset(quiet="1")  # nothing stale is left for a later reset to apply
+    assert stub.object_settings["m_surf"]["transparency"] == 0.9
+
+
+def test_rollback_moves_a_foreign_member_of_a_new_group_out(monkeypatch):
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
+
+    def build(temp):
+        group, mate = temp("mates"), make(stub, temp("m01000000"))
+        stub.group(group, mate)
+        return {group: "m_mates", mate: "m_m01000000"}
+
+    def replace_then_fail():
+        with m.Transaction(stub) as tx:
+            m.replace_outputs(tx, "m", "style_lattice", build)
+            add_molecule(stub, "mine")
+            stub.group("m_mates", "mine")
+            raise RuntimeError("a later step failed")
+
+    with pytest.raises(RuntimeError):
+        replace_then_fail()
+    assert "mine" in stub.objects
+    assert stub.groups.get("mine", "") == ""
+    assert not {"m_mates", "m_m01000000"} & set(stub.objects)
+    assert private_names(stub) == []

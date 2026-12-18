@@ -1106,8 +1106,11 @@ def replace_outputs(
         temps = [n for n in cmd.get_names("all") if n.startswith(temp_prefix)]
         for name in finals + temps:
             try:
+                # One name at a time through the group-aware path, so one failure does not stop the
+                # rest and an object the user put into a new group moves out instead of going with
+                # it. A fellow output released from a group is deleted on its own turn.
                 if name in cmd.get_names("all"):
-                    cmd.delete(name)
+                    _delete_outputs(cmd, [name])
             except Exception as error:  # noqa: BLE001, PERF203  # the backups must still come back
                 failures.append(f"deleting {name} ({error})")
         for backup, previous in backups.items():
@@ -1159,6 +1162,23 @@ def replace_outputs(
     tx.add_undo(undo)
     tx.on_commit(drop_backups)
     return finals
+
+
+def _drop_replaced(cmd: Any, record: dict[str, Any], names: Iterable[str]) -> list[str]:  # noqa: ANN401
+    """Drop the owned entries among ``names`` whose object exists but fails its check, with their object entries.
+
+    Such an object is the user's replacement under the output's name, so what was recorded for the
+    output must never be applied to it.
+
+    :returns: Note lines for the dropped entries.
+    """
+    present = set(cmd.get_names("all"))
+    notes: list[str] = []
+    for name in [n for n in names if n in record["owned"] and n in present and not is_owned(cmd, record, n)]:
+        del record["owned"][name]
+        record["objects"].pop(name, None)
+        notes.append(f"{name}: changed since styling created it, left in place")
+    return notes
 
 
 def delete_owned(cmd: Any, record: dict[str, Any], target: str | None) -> list[str]:  # noqa: ANN401
@@ -1220,7 +1240,7 @@ def style_reset(quiet: str = "0") -> None:
     for name, value in record["baseline"].items():
         _write_global(cmd, name, value)
     present = set(cmd.get_names("all"))
-    notes: list[str] = []
+    notes = _drop_replaced(cmd, record, list(record["owned"]))
     for obj in record["objects"]:
         notes += restore_object(cmd, record, obj)
     for obj, atom_settings in copies.items():
@@ -1252,7 +1272,12 @@ def style_clear(obj: str, quiet: str = "0") -> None:
             print("style_clear: nothing recorded")
         return
     present = name in cmd.get_names("all")
-    notes = restore_object(cmd, record, name) if name in record["objects"] else []
+    was_owned = name in record["owned"]
+    outputs = [n for n, entry in record["owned"].items() if entry["target"] == name]
+    notes = _drop_replaced(cmd, record, [name, *outputs])
+    # A replaced output is the user's object now, and nothing was restored on it.
+    present = present and not (was_owned and name not in record["owned"])
+    notes += restore_object(cmd, record, name) if name in record["objects"] else []
     record["objects"].pop(name, None)
     notes += delete_owned(cmd, record, name)
     write_record(cmd, record)
