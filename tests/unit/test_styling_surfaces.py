@@ -1,6 +1,9 @@
 """Tests for yrb_class, style_surface and style_esp."""
 
+import os
 import shutil
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -403,6 +406,17 @@ def _fake_tools(tmp_path, body):
     return str(script)
 
 
+def _warmed_tool(tmp_path, body):
+    """A fake tool already run once, so the time limit of a test covers only the run under test.
+
+    macOS checks a new executable on its first run: measured, 0.2 s alone and over a second with
+    ten at once, which used up a 0.5 s limit before the tool printed anything.
+    """
+    tool = _fake_tools(tmp_path, '[ "$1" = warm ] && exit 0\n' + body)
+    subprocess.run([tool, "warm"], check=True)
+    return tool
+
+
 _NOISY = "for i in $(seq 1 15); do echo out$i; echo err$i >&2; done\n"
 
 
@@ -440,7 +454,7 @@ def test_apbs_nonzero_exit_reports_the_last_twenty_lines(monkeypatch, tmp_path):
 
 def test_apbs_timeout_reports_the_last_twenty_lines(monkeypatch, tmp_path):
     m, stub = surface_stub(monkeypatch)
-    tool = _fake_tools(tmp_path, _NOISY + "sleep 30\n")
+    tool = _warmed_tool(tmp_path, _NOISY + "sleep 30\n")
     monkeypatch.setattr(m, "find_tool", lambda n: tool)
     monkeypatch.setattr(m.run_apbs, "__defaults__", (0.5,))
     made = _capture_workdirs(monkeypatch, m)
@@ -454,6 +468,33 @@ def test_apbs_timeout_reports_the_last_twenty_lines(monkeypatch, tmp_path):
     assert m.read_record(stub)["owned"] == owned
     assert len(made) == 1
     assert not Path(made[0]).exists()
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_apbs_timeout_stops_the_processes_the_tool_started(monkeypatch, tmp_path):
+    m, _stub = surface_stub(monkeypatch)
+    pid_file = tmp_path / "child.pid"
+    # The background sleep holds the pipes; killing only the shell left it running and holding them.
+    tool = _warmed_tool(tmp_path, _NOISY + f"sleep 30 &\necho $! > {pid_file}\nwait\n")
+    monkeypatch.setattr(m, "find_tool", lambda n: tool)
+    monkeypatch.setattr(m.run_apbs, "__defaults__", (0.5,))
+    with pytest.raises(m.CmdException, match="pdb2pqr30 timed out") as info:
+        m.style_esp("m")
+    assert str(info.value).splitlines()[-1] == "err15"
+    child = int(pid_file.read_text())
+    # The orphaned child is reaped by init once killed, which can take a moment.
+    for _ in range(50):
+        if not _alive(child):
+            break
+        time.sleep(0.1)
+    assert not _alive(child)
 
 
 def test_apbs_failure_reports_tail_and_leaves_nothing(monkeypatch, tmp_path):

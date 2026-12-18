@@ -13,6 +13,7 @@ import math
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -2567,26 +2568,67 @@ def _tail(text: str, lines: int = 20) -> str:
     return "\n".join(text.strip().splitlines()[-lines:])
 
 
+# How long a stopped tool's pipes are read for, in case a process outside its group still holds them.
+_DRAIN_SECONDS = 5.0
+
+
+def _text(data: str | bytes | None) -> str:
+    return data.decode(errors="replace") if isinstance(data, bytes) else data or ""
+
+
+def _stop_tool(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    """Kill a tool with every process it started, then return all it wrote to its pipes."""
+    killpg = getattr(os, "killpg", None)
+    try:
+        if killpg is None:
+            proc.kill()
+        else:
+            # The tool leads its own session (start_new_session), so its group id is its pid.
+            killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        # The group is gone already, or macOS refuses a group whose leader is a zombie.
+        proc.kill()
+    try:
+        # A repeated communicate returns everything read before the timeout as well.
+        stdout, stderr = proc.communicate(timeout=_DRAIN_SECONDS)
+    except subprocess.TimeoutExpired as error:
+        stdout, stderr = _text(error.stdout), _text(error.stderr)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        proc.wait()
+    return stdout or "", stderr or ""
+
+
 def _run_tool(name: str, argv: Sequence[str], workdir: Path, deadline: float) -> None:
     """Run one tool in ``workdir`` until ``deadline`` (a ``time.monotonic`` value), or raise with its output tail."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise CmdException(f"style_esp: {name} not started, the time limit was used up")
     try:
-        done = subprocess.run(  # noqa: S603  # the arguments are paths and fixed options
-            list(argv), cwd=workdir, timeout=remaining, capture_output=True, text=True, check=False
+        # A session of its own lets a timeout stop the processes the tool started as well: a child
+        # left running would hold the pipes open and keep computing after the call gave up.
+        proc = subprocess.Popen(  # noqa: S603  # the arguments are paths and fixed options
+            list(argv),
+            cwd=workdir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
         )
     except OSError as error:
         raise CmdException(f"style_esp: {name} could not run: {error}") from error
+    try:
+        stdout, stderr = proc.communicate(timeout=remaining)
     except subprocess.TimeoutExpired as error:
-        partial = error.stdout or b""
-        extra = error.stderr or b""
-        output = "".join(x.decode(errors="replace") if isinstance(x, bytes) else x for x in (partial, extra))
-        raise CmdException(f"style_esp: {name} timed out\n{_tail(output)}") from error
-    if done.returncode != 0:
-        raise CmdException(
-            f"style_esp: {name} failed with exit status {done.returncode}\n{_tail(done.stdout + done.stderr)}"
-        )
+        stdout, stderr = _stop_tool(proc)
+        raise CmdException(f"style_esp: {name} timed out\n{_tail(stdout + stderr)}") from error
+    except BaseException:
+        # Such as a KeyboardInterrupt, which the tool in its own session never received.
+        _stop_tool(proc)
+        raise
+    if proc.returncode != 0:
+        raise CmdException(f"style_esp: {name} failed with exit status {proc.returncode}\n{_tail(stdout + stderr)}")
 
 
 def run_apbs(cmd: Any, obj: str, workdir: Path, timeout: float = 300) -> Path:  # noqa: ANN401
