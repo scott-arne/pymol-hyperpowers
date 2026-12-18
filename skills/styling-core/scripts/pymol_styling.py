@@ -1595,7 +1595,7 @@ def style_tidy_ss(selection: str, min_len: str = "4") -> int:
     :raises CmdException: When an argument is invalid; nothing is changed.
     """
     cmd = _cmd()
-    shortest = int(parse_number(min_len, "min_len", 1))
+    shortest = int(_whole_pixels(parse_number(min_len, "min_len", 1), "min_len"))
     if cmd.count_atoms(f"({str(selection).strip()})") == 0:
         raise CmdException(f"selection matches no atoms: {selection}")
     short = {key for run in residue_runs(cmd, selection) for key in short_segments(run, shortest)}

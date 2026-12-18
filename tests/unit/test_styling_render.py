@@ -289,6 +289,12 @@ def test_tidy_ss_rejects_an_empty_selection(monkeypatch):
         m.style_tidy_ss("nothing")
 
 
+def test_tidy_ss_requires_a_whole_number_min_len(monkeypatch):
+    m, _stub, _atoms = _tidy_stub(monkeypatch)
+    with pytest.raises(m.CmdException, match="min_len"):
+        m.style_tidy_ss("all", min_len="2.9")
+
+
 @pytest.mark.parametrize("text", ["inf", "-inf", "nan", "Infinity"])
 def test_non_finite_numbers_are_rejected(text):
     m = load_script()
