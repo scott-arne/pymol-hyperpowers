@@ -82,13 +82,14 @@ def flat():
         cmd.set(name, value)
 
 
-def spy_gain():
-    # The ray_trace_gain in effect at each cmd.png call, as style_render sets it for the render only.
+def spy_render():
+    # The outline gain and loop radius in effect at each cmd.png call, as style_render sets them
+    # for the render only.
     seen = []
     original = cmd.png
 
     def png(*args, **kwargs):
-        seen.append(float(cmd.get("ray_trace_gain")))
+        seen.append({{k: float(cmd.get(k)) for k in ("ray_trace_gain", "cartoon_loop_radius")}})
         return original(*args, **kwargs)
 
     cmd.png = png
@@ -334,11 +335,15 @@ style_scene(quiet="1")
 style_chains("t35", quiet="1")
 cmd.orient("t35")
 style_fit("t35", "900", "600")
-seen, png = spy_gain()
+seen, png = spy_render()
+loop_radius_before = float(cmd.get("cartoon_loop_radius"))
 out = os.path.join(OUT, "overview.png")
 size = style_render(out)
 cmd.png = png
-# Loop pixels: those that show the marker colour in a flat render with only the loops in it.
+loop_radius_after = float(cmd.get("cartoon_loop_radius"))
+# Loop pixels: those that show the marker colour in a flat render with only the loops in it, drawn
+# at the loop radius of the render so that the mask covers the whole width of each loop.
+cmd.set("cartoon_loop_radius", seen[0]["cartoon_loop_radius"])
 cmd.set_color("t8_marker", [1.0, 0.0, 1.0])
 cmd.set_color("t8_other", [0.0, 1.0, 0.0])
 cmd.set("cartoon_color", "t8_other", "t35")
@@ -354,7 +359,10 @@ dark = img.mean(axis=2) < 0.2
 emit({
     "size": list(Image.open(out).size),
     "returned": list(size),
-    "gain": seen[0],
+    "gain": seen[0]["ray_trace_gain"],
+    "loop_radius": seen[0]["cartoon_loop_radius"],
+    "loop_radius_before": loop_radius_before,
+    "loop_radius_after": loop_radius_after,
     "loop_pixels": int(loops.sum()),
     "dark_loop_fraction": float((loops & dark).sum() / loops.sum()),
 })
@@ -365,6 +373,9 @@ def test_render_size_and_overview_loops_stay_coloured(tmp_path: Path) -> None:
     r = probe(tmp_path, BODY_RENDER, timeout=300)
     assert r["size"] == [999, 666]
     assert r["dark_loop_fraction"] < 0.5, r
+    # The overview scale (about 0.21 angstrom per pixel) thickens the loops for the render only.
+    assert r["loop_radius"] > r["loop_radius_before"], r
+    assert r["loop_radius_after"] == r["loop_radius_before"], r
     assert r["returned"] == r["size"]
     assert r["loop_pixels"] > 1000, r
 
@@ -378,7 +389,7 @@ prep("MK1")
 cmd.viewport(900, 600)
 style_scene(quiet="1")
 result = style_complex("lig", transparency=TRANSPARENCY, quiet="1")
-seen, png = spy_gain()
+seen, png = spy_render()
 out = os.path.join(OUT, "close.png")
 size = style_render(out)
 cmd.png = png
@@ -408,7 +419,8 @@ for dy, dx in steps:
 edge = grown & ~shrunk
 dark = img.mean(axis=2) < 0.2
 emit({
-    "gain": seen[0],
+    "gain": seen[0]["ray_trace_gain"],
+    "loop_radius": seen[0]["cartoon_loop_radius"],
     "size": list(size),
     "transparency": result["transparency"],
     "edge_pixels": int(edge.sum()),
@@ -421,8 +433,10 @@ def test_close_range_outlines_stay_visible(tmp_path: Path) -> None:
     # Transparency 0: a transparent cartoon removes the outlines of the opaque sticks as well (spec,
     # Decisions), which is a separate, documented cost and not what this test measures.
     r = probe(tmp_path, BODY_CLOSE.replace("TRANSPARENCY", '"0"'), timeout=300)
-    assert r["gain"] == pytest.approx(0.15, abs=0.02), r
+    assert r["gain"] == pytest.approx(0.12, abs=0.02), r
     assert r["dark_edge_fraction"] > 0.3, r
+    # At close range the loop radius rule leaves PyMOL's default alone.
+    assert r["loop_radius"] == pytest.approx(0.2), r
 
 
 BODY_BLUR = """

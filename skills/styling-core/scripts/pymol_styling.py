@@ -1631,6 +1631,20 @@ def outline_gain(scale: float) -> float:
     return float(min(max(0.013 * scale**-0.63, 0.03), 0.15))
 
 
+def loop_radius(scale: float, current: float) -> float:
+    """Return the ``cartoon_loop_radius`` that keeps loops coloured at a coarse image scale.
+
+    Outlines have a fixed width in pixels, so a loop only about 2 px wide is mostly outline.
+    The radius keeps a loop at least about 3 px wide, up to 0.5 angstrom, and never goes
+    below the user's own value.
+
+    :param scale: Angstroms per pixel at the depth of the origin of rotation.
+    :param current: The loop radius set before the render.
+    :returns: The radius for the render.
+    """
+    return max(current, min(1.6 * scale, 0.5))
+
+
 def image_scale(distance: float, fov_deg: float, height_px: int) -> float:
     """Return angstroms per pixel at the depth of the origin of rotation.
 
@@ -1736,7 +1750,8 @@ def style_render(  # noqa: PLR0917  # PyMOL passes command arguments positionall
 ) -> tuple[int, int]:
     """Ray-trace to a PNG file without loading it into the session.
 
-    The settings the render needs are changed only while it runs.
+    The settings the render needs are changed only while it runs, including a thicker
+    ``cartoon_loop_radius`` at a coarse image scale (see :func:`loop_radius`).
 
     :param out: The output path.
     :param size: ``acs1``, ``acs2``, ``acs_toc``, ``nature1``, ``nature2`` or ``cell_ga``.
@@ -1753,14 +1768,18 @@ def style_render(  # noqa: PLR0917  # PyMOL passes command arguments positionall
     clear = parse_flag(transparent, "transparent")
     fixed_gain = _outline_override(outline)
     w, h = render_size(size, width, height, resolution, _window_aspect(cmd))
-    overrides: dict[str, object] = {"cartoon_sampling": 14, "surface_quality": 1}
+    scale = image_scale(abs(cmd.get_view()[11]), float(cmd.get("field_of_view")), h)
+    overrides: dict[str, object] = {
+        "cartoon_sampling": 14,
+        "surface_quality": 1,
+        "cartoon_loop_radius": loop_radius(scale, float(cmd.get("cartoon_loop_radius"))),
+    }
     if clear:
         overrides["ray_opaque_background"] = 0
     if fixed_gain is not None:
         overrides["ray_trace_gain"] = fixed_gain
     # The Goodsell look depends on its preset's gain, which the scale law would replace.
     elif read_record(cmd)["preset"] not in ("goodsell", "toon"):
-        scale = image_scale(abs(cmd.get_view()[11]), float(cmd.get("field_of_view")), h)
         overrides["ray_trace_gain"] = outline_gain(scale)
     originals: dict[str, object] = {}
     try:

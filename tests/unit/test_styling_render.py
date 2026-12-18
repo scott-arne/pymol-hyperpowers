@@ -7,7 +7,7 @@ import pytest
 
 from support.styling import StubCmd, install_stub, load_script
 
-DEFAULT_SETTINGS = {"ray_trace_gain": 0.06, "cartoon_sampling": -1, "surface_quality": 0}
+DEFAULT_SETTINGS = {"ray_trace_gain": 0.06, "cartoon_sampling": -1, "surface_quality": 0, "cartoon_loop_radius": 0.2}
 # A view whose camera sits 40 angstroms from the origin of rotation.
 CAMERA_VIEW = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -40, 0, 0, 0, 30, 60, 0]
 
@@ -64,6 +64,14 @@ def test_outline_gain_passes_the_measured_points_and_clamps():
     assert m.outline_gain(0.005) == 0.15
     assert m.outline_gain(1.0) == 0.03
     assert m.outline_gain(0.0) == 0.15
+
+
+def test_loop_radius_floor_and_cap():
+    m = load_script()
+    assert m.loop_radius(0.03, 0.2) == 0.2
+    assert m.loop_radius(0.213, 0.2) == pytest.approx(0.3408)
+    assert m.loop_radius(1.0, 0.2) == 0.5
+    assert m.loop_radius(0.213, 0.6) == 0.6
 
 
 def test_image_scale():
@@ -171,6 +179,32 @@ def test_render_restores_settings_when_the_render_fails(monkeypatch, tmp_path):
     m, stub = render_stub(monkeypatch, settings=dict(DEFAULT_SETTINGS), fail={"png": 1})
     with pytest.raises(m.CmdException, match="injected png"):
         m.style_render(str(tmp_path / "f.png"), width="600", height="400")
+    assert stub.settings == DEFAULT_SETTINGS
+
+
+def test_render_restores_loop_radius(monkeypatch, tmp_path):
+    m, stub = render_stub(monkeypatch, settings=dict(DEFAULT_SETTINGS))
+    # A distant camera gives a coarse scale, so the render thickens the loops.
+    stub.view[11] = -400.0
+    seen = []
+    original = stub.png
+
+    def png(filename, *args, **kwargs):
+        seen.append(stub.settings.get("cartoon_loop_radius"))
+        original(filename, *args, **kwargs)
+
+    stub.png = png
+    m.style_render(str(tmp_path / "f.png"), width="600", height="400", outline="0")
+    expected = m.loop_radius(m.image_scale(400.0, 20.0, 400), 0.2)
+    assert seen == [pytest.approx(expected)]
+    assert expected > 0.2
+    assert stub.settings == DEFAULT_SETTINGS
+
+    stub.fail = {"png": 2}
+    with pytest.raises(m.CmdException, match="injected png"):
+        m.style_render(str(tmp_path / "g.png"), width="600", height="400")
+    assert len(seen) == 2
+    assert seen[1] == pytest.approx(expected)
     assert stub.settings == DEFAULT_SETTINGS
 
 
