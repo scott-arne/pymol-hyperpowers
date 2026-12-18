@@ -44,6 +44,8 @@ style_scene = cmd.keyword["style_scene"][0]
 style_chains = cmd.keyword["style_chains"][0]
 style_ligand = cmd.keyword["style_ligand"][0]
 style_complex = cmd.keyword["style_complex"][0]
+style_surface = cmd.keyword["style_surface"][0]
+style_esp = cmd.keyword["style_esp"][0]
 interactions = cmd.keyword["interactions"][0]
 interactions_clear = cmd.keyword["interactions_clear"][0]
 G = style_reset.__globals__
@@ -675,3 +677,210 @@ def test_reps_colours_enabled_restored(tmp_path: Path) -> None:
     # AQ4 sits in an open cleft: no backbone between the clip planes covers it, so the cartoon stays opaque.
     assert r["covered"] <= 0.30, r
     assert r["transparency"] == 0.0, r
+
+
+# --- Surfaces and electrostatics -------------------------------------------------------------------
+
+BODY_CARVE = """
+import numpy as np
+from PIL import Image
+
+cmd.load(M17, "1m17")
+cmd.hide("everything")
+cmd.orient("resn AQ4")
+surf = style_surface("1m17", carve="resn AQ4")
+cmd.set("ray_opaque_background", 1)
+out = os.path.join(OUT, "carve.png")
+cmd.png(out, width=300, height=300, ray=1)
+img = np.asarray(Image.open(out).convert("RGB"), dtype=float) / 255.0
+background = np.array(cmd.get_setting_tuple("bg_rgb")[1], dtype=float)
+emit({
+    "surf": surf,
+    "names": sorted(cmd.get_names("all")),
+    "carve_type": cmd.get_type("1m17_carve"),
+    "carve_selection": cmd.get("surface_carve_selection", surf),
+    "carve_cutoff": float(cmd.get("surface_carve_cutoff", surf)),
+    "two_sided": int(cmd.get("two_sided_lighting", surf)),
+    "ao_mode": int(cmd.get("ambient_occlusion_mode")),
+    "ao_scale": float(cmd.get("ambient_occlusion_scale")),
+    "size": list(Image.open(out).size),
+    "non_background": int((np.abs(img - background).max(axis=2) > 0.02).sum()),
+})
+"""
+
+
+def test_carved_surface_draws(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_CARVE, timeout=300)
+    assert r["non_background"] > 1000, r
+    assert r["size"] == [300, 300]
+    assert r["surf"] == "1m17_surf"
+    assert r["names"] == ["1m17", "1m17_carve", "1m17_surf"]
+    # The carve is always a named selection: an inline expression made the surface vanish.
+    assert r["carve_type"] == "selection"
+    assert r["carve_selection"] == "1m17_carve"
+    assert r["carve_cutoff"] == pytest.approx(7.0)
+    assert r["two_sided"] == 1
+    assert r["ao_mode"] == 1
+    assert r["ao_scale"] == pytest.approx(10.0)
+
+
+BODY_YRB = """
+cmd.load(M17, "1m17")
+style_surface("1m17", scheme="yrb")
+index = {key: cmd.get_color_index(f"hp_st_yrb_{key}") for key in "yrbw"}
+# Residue names and atom names decide the groups, not PyMOL's bonds, which the command reads.
+has = lambda name: f"byres (1m17_surf and name {name})"
+groups = {
+    # Carbons with an N or O neighbour, in residues that hold that neighbour: backbone CA (N) and
+    # C (O), Ser CB (OG), Lys CE (NZ). Some residues of 1M17 are modelled as a CA atom alone.
+    "polar_carbon": (
+        f"(name CA and {has('N')}) or (name C and {has('O')})"
+        f" or (resn SER and name CB and {has('OG')}) or (resn LYS and name CE and {has('NZ')})"
+    ),
+    # A CA with no other atom in its residue has no N or O neighbour, so the rule makes it yellow.
+    "lone_ca": f"name CA and not {has('N+C+O')}",
+    "aliphatic_carbon": "resn LEU and name CD1+CD2",
+    "acidic_oxygen": "(resn ASP and name OD1+OD2) or (resn GLU and name OE1+OE2)",
+    "basic_nitrogen": "(resn LYS and name NZ) or (resn ARG and name NE+NH1+NH2)",
+}
+colours = {}
+for key, selection in groups.items():
+    seen = []
+    cmd.iterate(f"1m17_surf and ({selection})", "seen.append(color)", space={"seen": seen})
+    colours[key] = {"count": len(seen), "colours": sorted(set(seen))}
+emit({"index": index, "colours": colours})
+"""
+
+
+def test_yrb_colours_by_bonded_neighbours(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_YRB, timeout=300)
+    index, colours = r["index"], r["colours"]
+    assert len(set(index.values())) == 4, index
+    assert all(group["count"] > 0 for group in colours.values()), colours
+    # A carbon bonded to N or O is not hydrophobic; it falls under "everything else".
+    assert colours["polar_carbon"]["colours"] == [index["w"]], colours
+    assert colours["aliphatic_carbon"]["colours"] == [index["y"]], colours
+    assert colours["lone_ca"]["colours"] == [index["y"]], colours
+    assert colours["acidic_oxygen"]["colours"] == [index["r"]], colours
+    assert colours["basic_nitrogen"]["colours"] == [index["b"]], colours
+
+
+BODY_APBS = """
+import contextlib, io, time
+from PIL import Image
+
+cmd.load(M17, "1m17")
+cmd.hide("everything")
+cmd.orient("1m17")
+printed = io.StringIO()
+start = time.monotonic()
+with contextlib.redirect_stdout(printed):
+    result = style_esp("1m17")
+seconds = time.monotonic() - start
+points = int(cmd.get_volume_field(result["map"], copy=0).size)
+out = os.path.join(OUT, "esp.png")
+cmd.png(out, width=600, height=450, ray=1)
+rendered = os.path.exists(out) and Image.open(out).size == (600, 450)
+emit({
+    "result": result,
+    "printed": printed.getvalue().strip().splitlines(),
+    "seconds": seconds,
+    "points": points,
+    "map_type": cmd.get_type(result["map"]),
+    "ramp_type": cmd.get_type(result["ramp"]),
+    "surface_color": cmd.get("surface_color", result["surface"]),
+    "above_mode": int(cmd.get("surface_ramp_above_mode", result["surface"])),
+    "rendered": rendered,
+    # The session still answers after loading the map and ray-tracing with it.
+    "atoms": cmd.count_atoms("all"),
+})
+"""
+
+
+def test_apbs_on_1m17_renders_and_session_answers(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_APBS, timeout=600)
+    assert r["map_type"] == "object:map", r
+    assert r["rendered"], r
+    assert r["atoms"] > 0, r
+    assert r["result"] == {"surface": "1m17_surf", "map": "1m17_esp_map", "ramp": "1m17_esp_ramp", "range": 5.0}
+    assert r["printed"][-1] == "style_esp: range ±5 kT/e", r["printed"]
+    assert r["ramp_type"] == "object:ramp"
+    assert r["surface_color"] == "1m17_esp_ramp"
+    assert r["above_mode"] == 1
+    # The spec measured about 7 million grid points for 1M17.
+    assert r["points"] > 1_000_000, r
+
+
+BODY_RAMP = """
+cmd.load(M17, "1m17")
+cmd.map_new("gauss", "gaussian", 1.0, "1m17 and resn AQ4")
+results = {}
+for kind in ("rwb", "rainbow"):
+    levels, colours = G["esp_ramp"](kind, 5)
+    cmd.ramp_new(f"ramp_{kind}", "gauss", levels, colours)
+    results[kind] = {
+        "type": cmd.get_type(f"ramp_{kind}"),
+        "floats": all(type(c) is float for rgb in colours for c in rgb) and all(type(v) is float for v in levels),
+    }
+emit({"results": results, "ramp_type": results["rwb"]["type"], "atoms": cmd.count_atoms("all")})
+"""
+
+
+def test_integer_ramp_guard(tmp_path: Path) -> None:
+    # PyMOL 3.2 crashed in ramp_new on integer RGB components; esp_ramp converts every one to float.
+    r = probe(tmp_path, BODY_RAMP)
+    assert r["ramp_type"] == "object:ramp"
+    assert r["results"] == {
+        "rwb": {"type": "object:ramp", "floats": True},
+        "rainbow": {"type": "object:ramp", "floats": True},
+    }
+    assert r["atoms"] > 0
+
+
+BODY_ESP_RESET = """
+cmd.load(M17, "1m17")
+default = cmd.get("surface_color")
+# An atom-level surface colour on the source, which a plain copy would carry to the surface.
+cmd.set("surface_color", "hp_st_gray25", "(1m17)")
+
+
+def atom_colours(obj):
+    seen = []
+    cmd.iterate(f"{obj} and name CA", "seen.append(s.surface_color)", space={"seen": seen})
+    return sorted(set(seen), key=repr)
+
+
+source_atoms = atom_colours("1m17")
+style_surface("1m17")
+after_surface = {"object": cmd.get("surface_color", "1m17_surf"), "atoms": atom_colours("1m17_surf")}
+style_esp("1m17")
+after_esp = cmd.get("surface_color", "1m17_surf")
+style_reset(quiet="1")
+emit({
+    "default": default,
+    "source_atoms": source_atoms,
+    "after_surface": after_surface,
+    "after_esp": after_esp,
+    "names": sorted(cmd.get_names("all")),
+    "object": cmd.get("surface_color", "1m17"),
+    "global": cmd.get("surface_color"),
+    "source_atoms_after": atom_colours("1m17"),
+})
+"""
+
+
+def test_esp_then_reset_leaves_surface_color_default(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_ESP_RESET, timeout=600)
+    assert r["default"] == "default"
+    gray25 = r["source_atoms"]
+    assert len(gray25) == 1, r
+    assert gray25[0] is not None, r
+    # style_surface unsets the atom-level colour the copy inherited, so the scheme shows.
+    assert r["after_surface"] == {"object": "default", "atoms": [None]}, r
+    assert r["after_esp"] == "1m17_esp_ramp"
+    # The reset deletes the surface, map and ramp and leaves the user's own settings as they were.
+    assert r["names"] == ["1m17"], r
+    assert not [n for n in r["names"] if "esp" in n or n.startswith("_hp_st_")]
+    assert r["object"] == "default"
+    assert r["global"] == "default"
+    assert r["source_atoms_after"] == gray25
