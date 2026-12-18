@@ -84,6 +84,7 @@ class _SettingReader:
 
 
 _INDEX_FILTER = re.compile(r"^(?P<base>.+?) and (?P<field>index|id) (?P<values>\d+(?:\+\d+)*)$")
+_ATOM_FILTER = re.compile(r"^(?P<base>.+) and (?P<field>chain|elem) (?P<value>\S+)$")
 
 
 class StubCmd:
@@ -206,6 +207,15 @@ class StubCmd:
             return [
                 (a["model"], a["index"]) for a in self.atoms if (a["model"], a["index"]) in base and a[field] in wanted
             ]
+        filtered = _ATOM_FILTER.match(text)
+        if filtered:
+            field, value = filtered["field"], filtered["value"]
+            base = set(self._resolve(filtered["base"]))
+            return [
+                (a["model"], a["index"])
+                for a in self.atoms
+                if (a["model"], a["index"]) in base and a[field if field == "chain" else "elem"] == value
+            ]
         if " or " in text:
             left, _, right = text.partition(" or ")
             joined = self._resolve(left) + self._resolve(right)
@@ -227,6 +237,9 @@ class StubCmd:
 
     def count_atoms(self, selection, *args, **kwargs):
         return self._record("count_atoms", (selection, *args), kwargs, lambda: len(self._resolve(selection)))
+
+    def index(self, selection, *args, **kwargs):
+        return self._record("index", (selection, *args), kwargs, lambda: list(self._resolve(selection)))
 
     def select(self, name, selection="", *args, **kwargs):
         def act():
@@ -524,7 +537,22 @@ class StubCmd:
 
         self._record("unbond", (atom1, atom2, *args), kwargs, act)
 
+    def get_chains(self, selection="all", *args, **kwargs):
+        return self._record(
+            "get_chains",
+            (selection, *args),
+            kwargs,
+            lambda: sorted({a["chain"] for a in self._selected_atoms(selection)}),
+        )
+
     # Colours
+
+    def color(self, name, selection="all", *args, **kwargs):
+        def act():
+            for a in self._selected_atoms(selection):
+                a["color"] = name
+
+        self._record("color", (name, selection, *args), kwargs, act)
 
     def set_color(self, name, rgb, *args, **kwargs):
         self._record("set_color", (name, rgb, *args), kwargs, lambda: self.colors.__setitem__(name, tuple(rgb)))
