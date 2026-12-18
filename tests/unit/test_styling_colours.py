@@ -136,4 +136,6 @@ def test_colours_are_defined_when_the_script_loads_inside_pymol(monkeypatch):
     spec.loader.exec_module(module)
     assert {name for name, _ in calls} == set(module.COLOURS)
     assert all(isinstance(c, float) for _, rgb in calls for c in rgb)
-    assert registered == {"style_reset": module.style_reset, "style_clear": module.style_clear}
+    # Later tasks register more commands, so check the ones this test is about.
+    expected = {"style_reset": module.style_reset, "style_clear": module.style_clear}
+    assert registered.items() >= expected.items()

@@ -931,6 +931,248 @@ def style_clear(obj: str, quiet: str = "0") -> None:
         print(f"style_clear: restored {name}")
 
 
+# Camera geometry. Camera coordinates are ``(p - o) @ R`` with ``o = view[12:15]`` and ``R`` read
+# row-major from ``view[0:9]``, so ``c_j = sum_i (p - o)_i * view[3 * i + j]``. Larger z is nearer the camera.
+
+# Screen-space rotations tried by ``best_rotation``.
+FRAME_X_STEPS = tuple(range(0, 360, 15))
+FRAME_Y_STEPS = (-30, -15, 0, 15, 30)
+# Padding in angstroms added to the focus bounding box when scoring, so that a line of atoms seen
+# end-on does not score the same as one seen from the side (both have zero projected area).
+FRAME_AREA_PAD = 1.0
+SITE_FRONT_CLIP = 3.0
+SITE_REAR_CLIP = 12.0
+FIT_CLIP_MARGIN = 5.0
+
+
+def to_camera(view: Sequence[float], point: Vec) -> Vec:
+    """Express a model-space point in camera space for a PyMOL view.
+
+    :param view: The 18-number view from ``cmd.get_view``.
+    :param point: A model-space point.
+    :returns: The point in camera space, with the origin of rotation at 0.
+    """
+    d = [point[i] - view[12 + i] for i in range(3)]
+    c = [sum(d[i] * view[3 * i + j] for i in range(3)) for j in range(3)]
+    return (c[0], c[1], c[2])
+
+
+def camera_to_model(view: Sequence[float], c: Vec) -> Vec:
+    """Invert :func:`to_camera`.
+
+    :param view: The 18-number view from ``cmd.get_view``.
+    :param c: A camera-space point.
+    :returns: The model-space point.
+    """
+    d = [sum(c[j] * view[3 * i + j] for j in range(3)) for i in range(3)]
+    return (view[12] + d[0], view[13] + d[1], view[14] + d[2])
+
+
+def rotate_xy(points: Sequence[Vec], x_deg: float, y_deg: float) -> list[Vec]:
+    """Rotate camera-space points about the camera x axis, then about the camera y axis.
+
+    The convention is that of ``cmd.turn``: a right-handed rotation of the scene, so about x
+    ``y' = y cos - z sin`` and ``z' = y sin + z cos``, and about y ``x' = x cos + z sin`` and
+    ``z' = -x sin + z cos``.
+
+    :param points: Camera-space points.
+    :param x_deg: Rotation about x in degrees.
+    :param y_deg: Rotation about y in degrees.
+    :returns: The rotated points.
+    """
+    ax, ay = math.radians(x_deg), math.radians(y_deg)
+    cx, sx, cy, sy = math.cos(ax), math.sin(ax), math.cos(ay), math.sin(ay)
+    rotated: list[Vec] = []
+    for x, y, z in points:
+        y1, z1 = y * cx - z * sx, y * sx + z * cx
+        rotated.append((x * cy + z1 * sy, y1, -x * sy + z1 * cy))
+    return rotated
+
+
+def covered_fraction(focus: Sequence[Vec], context: Sequence[Vec], radius: float = 1.5) -> float:
+    """Return the share of focus points hidden behind a context point on screen.
+
+    :param focus: Camera-space focus points.
+    :param context: Camera-space context points.
+    :param radius: On-screen distance in angstroms within which a context point covers a focus point.
+    :returns: A fraction from 0 to 1; 0 when there are no focus points.
+    """
+    if not focus:
+        return 0.0
+    limit = radius * radius
+    covered = sum(
+        any((cx - fx) ** 2 + (cy - fy) ** 2 <= limit and cz > fz for cx, cy, cz in context) for fx, fy, fz in focus
+    )
+    return covered / len(focus)
+
+
+def view_score(focus: Sequence[Vec], context: Sequence[Vec]) -> float:
+    """Score a view: the focus's projected box area times the uncovered share, squared.
+
+    :param focus: Camera-space focus points.
+    :param context: Camera-space context points.
+    :returns: The score; higher is better.
+    """
+    if not focus:
+        return 0.0
+    xs = [p[0] for p in focus]
+    ys = [p[1] for p in focus]
+    area = (max(xs) - min(xs) + FRAME_AREA_PAD) * (max(ys) - min(ys) + FRAME_AREA_PAD)
+    return area * (1.0 - covered_fraction(focus, context)) ** 2
+
+
+def best_rotation(focus: Sequence[Vec], context: Sequence[Vec]) -> tuple[float, float, float]:
+    """Search screen rotations for the clearest view of the focus.
+
+    :param focus: Camera-space focus points.
+    :param context: Camera-space context points.
+    :returns: ``(x_deg, y_deg, covered)`` of the best-scoring rotation; ties keep the first found.
+    """
+    best = (0.0, 0.0, covered_fraction(focus, context))
+    best_score = -1.0
+    for x_deg in FRAME_X_STEPS:
+        for y_deg in FRAME_Y_STEPS:
+            f = rotate_xy(focus, x_deg, y_deg)
+            c = rotate_xy(context, x_deg, y_deg)
+            score = view_score(f, c)
+            if score > best_score:
+                best_score = score
+                best = (float(x_deg), float(y_deg), covered_fraction(f, c))
+    return best
+
+
+def fit_distance(  # noqa: PLR0917  # each geometric quantity reads best positional
+    half_width: float, half_height: float, depth_front: float, fov_deg: float, aspect: float, margin: float
+) -> float:
+    """Return the camera distance at which a box fills the frame less a margin.
+
+    :param half_width: Half the box's screen width.
+    :param half_height: Half the box's screen height.
+    :param depth_front: How far the box's nearest face lies in front of the origin of rotation.
+    :param fov_deg: Vertical field of view in degrees.
+    :param aspect: Image width divided by height.
+    :param margin: Fraction of the frame left empty.
+    :returns: The distance from the camera to the origin of rotation.
+    """
+    half = max(half_height, half_width / aspect)
+    return half / (1.0 - margin) / math.tan(math.radians(fov_deg) / 2.0) + depth_front
+
+
+def _coords(cmd: Any, selection: str) -> list[Vec]:  # noqa: ANN401
+    """Read a selection's coordinates in the current state; PyMOL answers ``None`` for none."""
+    raw = cmd.get_coords(selection, state=cmd.get_state())
+    if raw is None:
+        return []
+    rows = raw.tolist() if hasattr(raw, "tolist") else raw
+    return [(float(r[0]), float(r[1]), float(r[2])) for r in rows]
+
+
+def _place_camera(
+    cmd: Any,  # noqa: ANN401
+    points: Sequence[Vec],
+    *,
+    pad: float,
+    clip: tuple[float, float],
+    width: float,
+    height: float,
+    margin: float,
+) -> None:
+    """Centre the view on the projected box of ``points`` and set its distance and clip planes.
+
+    :param pad: Angstroms added around the box on every side.
+    :param clip: Front clip in front of the nearest point and rear clip behind the farthest, in angstroms.
+    """
+    view = list(cmd.get_view())
+    cam = [to_camera(view, p) for p in points]
+    xs, ys, zs = [p[0] for p in cam], [p[1] for p in cam], [p[2] for p in cam]
+    cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+    z_near, z_far = max(zs), min(zs)
+    fov = float(cmd.get("field_of_view"))
+    distance = fit_distance(
+        (max(xs) - min(xs)) / 2 + pad, (max(ys) - min(ys)) / 2 + pad, z_near + pad, fov, width / height, margin
+    )
+    # Only x and y are recentred: the origin keeps its depth, so the rotation centre stays put.
+    view[12:15] = camera_to_model(view, (cx, cy, 0.0))
+    view[9:12] = [0.0, 0.0, -distance]
+    # Clip distances run from the camera, so a point at height z lies distance - z away.
+    view[15] = max(distance - z_near - clip[0], 0.1)
+    view[16] = distance - z_far + clip[1]
+    cmd.set_view(tuple(view))
+
+
+def style_fit(selection: str, width: str = "900", height: str = "640", margin: str = "0.06") -> None:
+    """Fit the camera to the projected extent of a selection, keeping the view direction.
+
+    PyMOL's ``zoom`` fits a bounding sphere and leaves wide borders around elongated systems.
+
+    :param selection: The selection to fit.
+    :param width: Image width in pixels, for the aspect ratio.
+    :param height: Image height in pixels, for the aspect ratio.
+    :param margin: Fraction of the frame left empty, from 0 up to but excluding 1.
+    :raises CmdException: When an argument is invalid or the selection holds no atoms.
+    """
+    cmd = _cmd()
+    w = parse_number(width, "width", 1)
+    h = parse_number(height, "height", 1)
+    m = parse_number(margin, "margin", 0, 0.9)
+    points = _coords(cmd, selection)
+    if not points:
+        raise CmdException(f"{selection} selects no atoms")
+    _place_camera(cmd, points, pad=0.0, clip=(FIT_CLIP_MARGIN, FIT_CLIP_MARGIN), width=w, height=h, margin=m)
+
+
+def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
+    focus: str,
+    mode: str = "site",
+    context: str = "",
+    buffer: str = "4",
+    width: str = "900",
+    height: str = "640",
+    quiet: str = "0",
+) -> float:
+    """Orient the camera for the clearest view of a selection and fit it to the image.
+
+    :param focus: The selection to show.
+    :param mode: ``site`` to fit the focus plus ``buffer``; ``overview`` to fit the whole object.
+    :param context: Selection that may hide the focus. Empty for the polymer backbone near the focus,
+        excluding the focus's own pocket.
+    :param buffer: Angstroms around the focus in ``site`` mode.
+    :param width: Image width in pixels, for the aspect ratio.
+    :param height: Image height in pixels, for the aspect ratio.
+    :param quiet: ``1`` to skip the summary line.
+    :returns: The fraction of the focus covered in the chosen view.
+    :raises CmdException: When an argument is invalid or the focus holds no atoms.
+    """
+    cmd = _cmd()
+    kind = parse_choice(mode, "mode", ("site", "overview"))
+    pad = parse_number(buffer, "buffer", 0)
+    w = parse_number(width, "width", 1)
+    h = parse_number(height, "height", 1)
+    silent = parse_flag(quiet, "quiet")
+    around = context.strip() or (
+        "polymer and name N+CA+C+O and "
+        f"(byres (polymer within 12 of ({focus}))) and not (byres (polymer within 4 of ({focus})))"
+    )
+    cmd.orient(focus)
+    focus_points = _coords(cmd, focus)
+    if not focus_points:
+        raise CmdException(f"{focus} selects no atoms")
+    view = list(cmd.get_view())
+    x_deg, y_deg, covered = best_rotation(
+        [to_camera(view, p) for p in focus_points], [to_camera(view, p) for p in _coords(cmd, around)]
+    )
+    cmd.turn("x", x_deg)
+    cmd.turn("y", y_deg)
+    if kind == "site":
+        _place_camera(cmd, focus_points, pad=pad, clip=(SITE_FRONT_CLIP, SITE_REAR_CLIP), width=w, height=h, margin=0.0)
+    else:
+        owners = cmd.get_object_list(f"({focus})")
+        style_fit(owners[0] if owners else focus, width, height)
+    if not silent:
+        print(f"style_frame: {covered * 100:.0f}% of the focus covered")
+    return covered
+
+
 try:
     from pymol import cmd as _pymol_cmd
 except ImportError:
@@ -939,3 +1181,5 @@ else:
     define_colours(_pymol_cmd)
     _pymol_cmd.extend("style_reset", style_reset)
     _pymol_cmd.extend("style_clear", style_clear)
+    _pymol_cmd.extend("style_frame", style_frame)
+    _pymol_cmd.extend("style_fit", style_fit)
