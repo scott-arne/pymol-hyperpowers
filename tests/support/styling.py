@@ -83,6 +83,9 @@ class _SettingReader:
         return stub.settings.get(name)
 
 
+# The representation bits of an atom's ``reps`` that the stub models for ``show`` and ``hide``.
+_REP_BITS = {"spheres": 1 << 1, "everything": 0xFFFFFFFF}
+
 _INDEX_FILTER = re.compile(r"^(?P<base>.+?) and (?P<field>index|id) (?P<values>\d+(?:\+\d+)*)$")
 _ATOM_FILTER = re.compile(r"^(?P<base>.+) and (?P<field>chain|elem) (?P<value>\S+)$")
 
@@ -452,10 +455,20 @@ class StubCmd:
     def disable(self, name, *args, **kwargs):
         self._record("disable", (name, *args), kwargs, lambda: self.enabled.discard(name))
 
+    def _set_reps(self, representation, selection, *, on):
+        # The representation bits of the atoms' ``reps``; "everything" is every one of them.
+        bit = _REP_BITS.get(representation)
+        if bit is None:
+            return
+        for a in self._selected_atoms(selection):
+            a["reps"] = (a["reps"] | bit) if on else (a["reps"] & ~bit)
+
     def show(self, representation="", selection="", *args, **kwargs):
         def act():
             if representation == "cell":
                 self.cell.add(selection)
+            else:
+                self._set_reps(representation, selection, on=True)
 
         self._record("show", (representation, selection, *args), kwargs, act)
 
@@ -463,6 +476,8 @@ class StubCmd:
         def act():
             if representation == "cell":
                 self.cell.discard(selection)
+            else:
+                self._set_reps(representation, selection, on=False)
 
         self._record("hide", (representation, selection, *args), kwargs, act)
 
