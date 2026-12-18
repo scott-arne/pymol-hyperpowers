@@ -55,6 +55,8 @@ Rules every styling skill states:
 
 Stored in PyMOL's session storage under `cmd._pymol.session.hp_styling`, so a saved `.pse` carries it, the way the interactions record does (decision record `2026-12-17-interactions-records-live-in-the-session.md`). The record is a dict with a `version` field (1).
 
+PyMOL's `reinitialize` deletes every object and every colour defined with `set_color`, but leaves `cmd._pymol.session` in place, so the record would outlive the session it describes (found in the stage 1 gallery, 2026-12-18: a new ligand skipped an accent held by a deleted object, and every colouring command failed with "Unknown color"). Every command therefore first checks that the `hp_st_` colours exist. When they are missing, the session was reinitialized: the command defines the colours again and replaces the record with an empty one before doing anything else. Loading a `.pse` brings back both its colours and its record, so a loaded session keeps its record.
+
 ### What is restored
 
 | Category | Recorded as | Restored by |
@@ -166,7 +168,7 @@ The framing search, verified on 1HSG, 1M17 and the 1UBQ crystal interface:
 2. Try each rotation about the screen x axis from 0 to 345° in 15° steps, combined with y tilts of −30, −15, 0, 15 and 30°.
 3. For each, project the focus atoms and the context atoms to the screen. A focus atom is covered when a context atom lies within 1.5 Å of it on screen and nearer the camera. Score = projected focus area (screen bounding box) × (1 − covered fraction)². A pure least-occlusion score picked an end-on view in testing; the area term prevents that.
 4. Apply the best rotation.
-5. `mode=site`: fit the focus plus `buffer` (default 4 Å) and set the front clip plane 3 Å in front of the focus and the back plane 12 Å behind it. `mode=overview`: keep the direction and fit the whole object containing the focus by its projected extent (`style_fit`).
+5. `mode=site`: fit the focus plus `buffer` (default 4 Å) and set the back clip plane 12 Å behind the focus. The front clip plane goes 1 Å in front of the nearest atom of any enabled object that lies in front of the camera and projects inside the image, so no shown representation is cut (changed 2026-12-18 after the stage 1 gallery: the earlier plane 3 Å in front of the focus cut 1HSG's cartoon strands and showed their unlit inside as black patches; the user chose this over a backlog entry, accepting that more foreground can lie over the site). `mode=overview`: keep the direction and fit the whole object containing the focus by its projected extent (`style_fit`).
 
 `context` defaults to the backbone atoms (N, CA, C, O) of polymers within 12 Å of the focus that are not in the focus's pocket, the residues with any atom within 4 Å of the focus (`byres (polymer within 4 of <focus>)`). The command prints the covered fraction of the chosen view, which `style_complex` uses for `transparency=auto`.
 
@@ -218,9 +220,9 @@ Prerequisite: the scene from `using-pymol` (polar hydrogens, `byres` site, side-
 - The command never hides backbone atoms and never changes which hydrogens are shown, so the `using-pymol` display and the backbone overrides from `interactions` stay as they are.
 - Waters: a water is shown when its O lies within 3.3 Å of an N or O of the ligand and of an N or O of `site` (the upper edge of the interactions skill's Medium band for a water-bridge leg). Shown waters are spheres at `sphere_scale 0.25` in `hp_st_water`; other waters are hidden. This geometry rule alone decides; the command does not read `interactions` output.
 - `frame=1` runs `style_frame <lig>, mode=site`.
-- `transparency=auto` sets `cartoon_transparency 0.35` when the framed view leaves more than 30% of the ligand covered or `site` has more than 12 residues, and prints that it did and why. `0` or a number sets it directly.
+- `transparency=auto` sets `cartoon_transparency 0.35` when the framed view leaves more than 30% of the ligand covered, and prints that it did and why. `0` or a number sets it directly.
 
-Assumption: 30% covered and 12 residues are the right triggers, validate via the stage 1 gallery on 1HSG (buried) and 1M17 (open cleft).
+Assumption: 30% covered is the right trigger, validate via the stage 1 gallery on 1HSG (buried) and 1M17 (open cleft). (The stage 1 gallery dropped the second trigger, more than 12 site residues: a 4 Å site usually has 15 to 30 residues, so it made 1M17's open cleft transparent at 0% covered. The user chose coverage only, 2026-12-18.)
 
 ### `style_grid <objs>, chains=0`
 
