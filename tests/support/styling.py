@@ -104,9 +104,14 @@ class StubCmd:
       not an object name act here, on the bonds whose two atoms are both selected, as PyMOL does.
       ``get_bond`` answers in PyMOL's shape, ``[[model, [[index1, index2, value or None], ...]], ...]``,
       and ``set_bond`` and ``unset_bond`` act on the bonds between their two selections.
-    - ``objects``: name to type string (``"object:molecule"`` and so on). ``groups``: member to group.
+    - ``objects``: name to type string (``"object:molecule"``, ``"selection"`` and so on); ``get_names``
+      leaves selections out unless asked for ``"all"``. ``groups``: member to group. ``group`` adds and
+      removes members, ``set_name`` renames an object everywhere it appears, keeping its atoms'
+      properties, and ``get_session(group, partial=1)`` lists the group and everything below it.
     - ``enabled``: the set of enabled names. ``cell``: the objects whose unit cell is shown.
     - ``colors``: colour name to RGB, which ``set_color`` writes.
+    - ``extents``: name to ``[[min x, y, z], [max x, y, z]]`` for ``get_extent``; a name absent from it
+      gets the extent of its atoms.
     - ``atoms``: dicts with ``model``, ``index``, ``ID``, ``elem``, ``name``, ``resn``, ``resi``,
       ``chain``, ``segi``, ``color``, ``vdw``, ``ss``, ``reps``, ``coord`` and ``p`` (an
       ``AtomProperties``, added when missing).
@@ -115,7 +120,8 @@ class StubCmd:
     - ``selections``: selection text, without outer parentheses, to a list of ``(model, index)``.
       Besides these, an object name selects its atoms, ``all`` selects every atom, ``A or B`` joins two
       selections, and ``A and index i+j`` or ``A and id i+j`` narrows one, the forms the script builds;
-      anything else raises ``CmdException("Invalid selection")``.
+      anything else raises ``CmdException("Invalid selection")``. ``select`` adds a named selection.
+      ``get_legal_name`` returns every name unchanged; a test may assign its own rule.
     - ``view`` (18 floats), ``state`` (the current state), and ``_pymol.session``, PyMOL's session
       storage.
 
@@ -138,6 +144,7 @@ class StubCmd:
         enabled=None,
         cell=None,
         colors=None,
+        extents=None,
         atoms=None,
         bonds=None,
         selections=None,
@@ -155,6 +162,7 @@ class StubCmd:
         self.enabled = enabled or set()
         self.cell = cell or set()
         self.colors = colors or {}
+        self.extents = extents or {}
         self.atoms = atoms or []
         for a in self.atoms:
             a.setdefault("p", AtomProperties())
@@ -219,6 +227,15 @@ class StubCmd:
 
     def count_atoms(self, selection, *args, **kwargs):
         return self._record("count_atoms", (selection, *args), kwargs, lambda: len(self._resolve(selection)))
+
+    def select(self, name, selection="", *args, **kwargs):
+        def act():
+            keys = self._resolve(selection)
+            self.selections[name] = keys
+            self.objects[name] = "selection"
+            return len(keys)
+
+        return self._record("select", (name, selection, *args), kwargs, act)
 
     # Settings
 
@@ -328,12 +345,86 @@ class StubCmd:
 
     def get_names(self, type="objects", enabled_only=0, *args, **kwargs):  # noqa: A002 - PyMOL's name
         def read():
-            return [n for n in self.objects if not enabled_only or n in self.enabled]
+            return [
+                n
+                for n, kind in self.objects.items()
+                if (type == "all" or kind != "selection") and (not enabled_only or n in self.enabled)
+            ]
 
         return self._record("get_names", (type, enabled_only, *args), kwargs, read)
 
     def get_type(self, name, *args, **kwargs):
         return self._record("get_type", (name, *args), kwargs, lambda: self.objects[name])
+
+    def get_legal_name(self, name, *args, **kwargs):
+        return self._record("get_legal_name", (name, *args), kwargs, lambda: name)
+
+    def get_extent(self, name, *args, **kwargs):
+        def read():
+            if name in self.extents:
+                return copy.deepcopy(self.extents[name])
+            coords = [a["coord"] for a in self._selected_atoms(name)]
+            return [[min(c[i] for c in coords) for i in range(3)], [max(c[i] for c in coords) for i in range(3)]]
+
+        return self._record("get_extent", (name, *args), kwargs, read)
+
+    def group(self, name, members="", action="add", *args, **kwargs):
+        def act():
+            if action == "add":
+                if name not in self.objects:
+                    self.objects[name] = "object:group"
+                    self.enabled.add(name)
+                for member in members.split():
+                    self.groups[member] = name
+            elif action == "remove":
+                # PyMOL acts only on the listed names whose group is ``name``; they move to the top level.
+                for member in members.split():
+                    if self.groups.get(member) == name:
+                        del self.groups[member]
+            else:
+                raise NotImplementedError(f"StubCmd.group does not model action={action!r}")
+
+        self._record("group", (name, members, action, *args), kwargs, act)
+
+    def get_session(self, names="", partial=0, *args, **kwargs):
+        def read():
+            if not partial or names not in self.objects:
+                raise NotImplementedError("StubCmd.get_session models only get_session(<existing name>, partial=1)")
+            subtree = [names]
+            for parent in subtree:
+                subtree += [m for m, g in self.groups.items() if g == parent]
+            # PyMOL's entries hold more fields; the group is always the last one.
+            return {"names": [[n, self.objects[n], self.groups.get(n, "")] for n in subtree]}
+
+        return self._record("get_session", (names, partial, *args), kwargs, read)
+
+    def set_name(self, old, new, *args, **kwargs):
+        def act():
+            if old not in self.objects:
+                raise load_script().CmdException(f"set_name: {old!r} not found")
+            if new in self.objects:
+                raise load_script().CmdException(f"set_name: {new!r} already exists")
+
+            def rename(name):
+                return new if name == old else name
+
+            self.objects = {rename(n): kind for n, kind in self.objects.items()}
+            self.groups = {rename(m): rename(g) for m, g in self.groups.items()}
+            self.object_settings = {rename(n): v for n, v in self.object_settings.items()}
+            self.extents = {rename(n): v for n, v in self.extents.items()}
+            self.enabled = {rename(n) for n in self.enabled}
+            self.cell = {rename(n) for n in self.cell}
+            # Atom properties stay with the atoms, as PyMOL keeps them through set_name.
+            for a in self.atoms:
+                a["model"] = rename(a["model"])
+            self.atom_settings = {(rename(k[0]), *k[1:]): v for k, v in self.atom_settings.items()}
+            self.bond_settings = {(rename(k[0]), *k[1:]): v for k, v in self.bond_settings.items()}
+            self.bonds = {(rename(b[0]), *b[1:]) for b in self.bonds}
+            self.selections = {
+                rename(n): [(rename(model), index) for model, index in keys] for n, keys in self.selections.items()
+            }
+
+        self._record("set_name", (old, new, *args), kwargs, act)
 
     def get_vis(self, *args, **kwargs):
         def read():
@@ -397,8 +488,10 @@ class StubCmd:
             for member in [m for m, g in self.groups.items() if g == name]:
                 self._delete(member)
         self.objects.pop(name, None)
+        self.selections.pop(name, None)
         self.groups.pop(name, None)
         self.object_settings.pop(name, None)
+        self.extents.pop(name, None)
         self.enabled.discard(name)
         self.cell.discard(name)
         self.atoms = [a for a in self.atoms if a["model"] != name]
@@ -493,3 +586,33 @@ def install_stub(monkeypatch, stub):
         setting=types.SimpleNamespace(_get_index=setting_index),
     )
     monkeypatch.setitem(sys.modules, "pymol", fake)
+
+
+def setup(monkeypatch, **tables):
+    """Install a ``StubCmd`` built from ``tables`` and return the script module and the stub."""
+    stub = StubCmd(**tables)
+    install_stub(monkeypatch, stub)
+    return load_script(), stub
+
+
+def two_atoms(obj):
+    """Two carbon atoms of object ``obj``, indices and IDs 1 and 2, as ``StubCmd`` atom dicts."""
+    return [
+        {
+            "model": obj,
+            "index": i,
+            "ID": i,
+            "elem": "C",
+            "name": f"C{i}",
+            "resn": "LIG",
+            "resi": "1",
+            "chain": "A",
+            "segi": "",
+            "color": 3,
+            "vdw": 1.7,
+            "ss": "L",
+            "reps": 33,
+            "coord": (float(i), 0.0, 0.0),
+        }
+        for i in (1, 2)
+    ]
