@@ -618,6 +618,7 @@ git commit -m "Add style_scene presets, chain palettes and ligand accents"
   - `fit_distance(half_width: float, half_height: float, depth_front: float, fov_deg: float, aspect: float, margin: float) -> float`: `max(half_height, half_width / aspect) / (1 − margin) / tan(fov/2) + depth_front`.
   - Command `style_frame(focus: str, mode: str = "site", context: str = "", buffer: str = "4", width: str = "900", height: str = "640", quiet: str = "0") -> float`: the spec's five steps. Reads coordinates with `cmd.get_coords(sel, state=cmd.get_state())`. Applies the rotation with `cmd.turn("x", x_deg)` then `cmd.turn("y", y_deg)` after `cmd.orient(focus)`. `context` default: `polymer and name N+CA+C+O and (byres (polymer within 12 of (<focus>))) and not (byres (polymer within 4 of (<focus>)))`. Site mode: fit focus plus `buffer`, front clip 3 Å in front of the focus's nearest atom, rear 12 Å behind its farthest (view[15], view[16] measured from the camera). Overview: `style_fit` on the object holding the focus. Prints `"style_frame: <covered as percent> of the focus covered"`, returns the covered fraction.
   - Command `style_fit(selection: str, width: str = "900", height: str = "640", margin: str = "0.06") -> None`: recentres the origin on the projected box centre (`camera_to_model`), sets view[9:12] to `(0, 0, −fit_distance(...))`, clip planes 5 Å beyond the selection's depth; `aspect = width / height`, `fov = cmd.get("field_of_view")`.
+  - Correction (2026-12-17), from Task 5's review: a rod of atoms on one line has zero bounding-box area both face-on and end-on, so `test_end_on_view_loses_to_face_on` uses two parallel lines 1 Å apart in x. `view_score` uses the plain bounding-box area, with no padding: a pad ranks thin edge-on projections above larger compact ones.
 
 **Mirror:** none: no existing camera geometry in the repository.
 
@@ -641,7 +642,7 @@ def test_covered_face_on_view_loses_to_uncovered():
 
 def test_end_on_view_loses_to_face_on():
     m = load_script()
-    rod = [(0.0, 0.0, z) for z in range(-5, 6)]
+    rod = [(x, 0.0, z) for x in (0.0, 1.0) for z in range(-5, 6)]
     assert m.view_score(m.rotate_xy(rod, 90, 0), []) > m.view_score(rod, [])
 
 def test_best_rotation_avoids_a_blocker():
