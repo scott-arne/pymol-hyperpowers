@@ -1732,7 +1732,9 @@ def water_selection(lig: str, site: str) -> str:
     :param site: The site selection.
     :returns: A selection expression.
     """
-    return f"resn HOH and name O and (within 3.3 of (({lig}) and elem N+O)) and (within 3.3 of (({site}) and elem N+O))"
+    # PyMOL 3.2 needs a selection on the left of each within, so the waters are named in both clauses.
+    oxygens = "resn HOH and name O"
+    return f"(({oxygens}) within 3.3 of (({lig}) and elem N+O)) and (({oxygens}) within 3.3 of (({site}) and elem N+O))"
 
 
 def _parse_transparency(value: object) -> float | None:
@@ -1806,7 +1808,8 @@ def style_complex(  # noqa: PLR0917  # PyMOL passes command arguments positional
         )
     waters = water_selection(ligand, pocket)
     protein = f"({obj}) and polymer.protein"
-    all_waters = f"({obj}) and resn HOH"
+    # Every object that holds a ligand or site atom, as the bridging query is not limited to one.
+    all_waters = f"resn HOH and (byobj (({ligand}) or ({pocket})))"
     with Transaction(cmd) as tx:
         if by_chain:
             cartoon = list(style_chains(obj, palette, quiet="1").values())
@@ -1828,7 +1831,7 @@ def style_complex(  # noqa: PLR0917  # PyMOL passes command arguments positional
         cmd.color("hp_st_water", f"({waters})")
         tx.set_atoms("sphere_scale", 0.25, waters)
         cmd.show("spheres", f"({waters})")
-        cmd.hide("everything", f"{all_waters} and not ({waters})")
+        cmd.hide("everything", f"({all_waters}) and not ({waters})")
         shown = cmd.count_atoms(f"({waters})")
     if not silent:
         print(f"style_complex: cartoon transparency {chosen:g}, {reason}")

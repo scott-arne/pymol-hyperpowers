@@ -2,7 +2,7 @@
 
 import pytest
 
-from support.styling import StubCmd, install_stub, load_script
+from support.styling import AtomProperties, StubCmd, install_stub, load_script
 
 LIG = "resn MK1"
 SITE = f"byres (polymer.protein within 4 of ({LIG})) and not ({LIG})"
@@ -25,6 +25,11 @@ def _atom(model, index, elem, name, resn, coord):  # noqa: PLR0917  # one parame
         "reps": 33,
         "coord": coord,
     }
+
+
+def water_scope():
+    """The waters of every object that holds a ligand or site atom, as style_complex words it."""
+    return f"resn HOH and (byobj (({LIG}) or ({SITE})))"
 
 
 def complex_stub(monkeypatch, *, second_ligand_object=False, extra_objects=()):
@@ -61,8 +66,8 @@ def complex_stub(monkeypatch, *, second_ligand_object=False, extra_objects=()):
         SITE: site_atoms,
         "(m) and polymer.protein": site_atoms,
         waters: [("m", 8)],
-        "(m) and resn HOH": [("m", 8), ("m", 9)],
-        f"(m) and resn HOH and not ({waters})": [("m", 9)],
+        water_scope(): [("m", 8), ("m", 9)],
+        f"({water_scope()}) and not ({waters})": [("m", 9)],
     }
     stub = StubCmd(
         atoms=atoms,
@@ -98,7 +103,8 @@ def test_auto_transparency(covered, residues, expected):
 
 def test_water_selection_text():
     assert load_script().water_selection("L", "S") == (
-        "resn HOH and name O and (within 3.3 of ((L) and elem N+O)) and (within 3.3 of ((S) and elem N+O))"
+        "((resn HOH and name O) within 3.3 of ((L) and elem N+O))"
+        " and ((resn HOH and name O) within 3.3 of ((S) and elem N+O))"
     )
 
 
@@ -210,6 +216,40 @@ def test_complex_then_reset_restores_reps_and_colours(monkeypatch):
     m.style_complex(LIG, frame="0", quiet="1")
     m.style_reset(quiet="1")
     assert [(a["color"], a["reps"]) for a in stub.atoms] == before
+
+
+def test_reset_restores_water_reps_that_the_command_hid(monkeypatch):
+    m, stub = complex_stub(monkeypatch)
+    waters = [a for a in stub.atoms if a["resn"] == "HOH"]
+    m.style_complex(LIG, frame="0", quiet="1")
+    assert [a["reps"] for a in waters] == [35, 0]
+    m.style_reset(quiet="1")
+    assert [a["reps"] for a in waters] == [33, 33]
+
+
+def test_failure_rolls_back_water_reps(monkeypatch):
+    m, stub = complex_stub(monkeypatch)
+    stub.fail_after["hide"] = 1
+    with pytest.raises(m.CmdException, match="injected hide failure after acting"):
+        m.style_complex(LIG, frame="0", quiet="1")
+    assert [a["reps"] for a in stub.atoms if a["resn"] == "HOH"] == [33, 33]
+
+
+def test_waters_in_a_second_object_are_hidden_unless_bridging(monkeypatch):
+    m, stub = complex_stub(monkeypatch, extra_objects=("n",))
+    for index, x in ((2, 0.5), (3, 30.0)):
+        stub.atoms.append(_atom("n", index, "O", "O", "HOH", (x, 0.0, 9.0)) | {"p": AtomProperties()})
+    waters = m.water_selection(LIG, SITE)
+    stub.selections[SITE] = [("m", 1), ("m", 2), ("m", 3), ("m", 4), ("n", 1)]
+    stub.selections[waters] = [("m", 8), ("n", 2)]
+    stub.selections[water_scope()] = [("m", 8), ("m", 9), ("n", 2), ("n", 3)]
+    stub.selections[f"({water_scope()}) and not ({waters})"] = [("m", 9), ("n", 3)]
+    result = m.style_complex(LIG, frame="0", quiet="1")
+    reps = {(a["model"], a["index"]): a["reps"] for a in stub.atoms if a["resn"] == "HOH"}
+    assert reps == {("m", 8): 35, ("m", 9): 0, ("n", 2): 35, ("n", 3): 0}
+    assert result["waters"] == 2
+    m.style_reset(quiet="1")
+    assert [a["reps"] for a in stub.atoms if a["resn"] == "HOH"] == [33] * 4
 
 
 def test_failure_rolls_back(monkeypatch):
