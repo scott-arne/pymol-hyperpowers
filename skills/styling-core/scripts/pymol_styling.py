@@ -1712,6 +1712,163 @@ def style_ligand(selection: str, accent: str = "", radius: str = "0.22", quiet: 
     return name
 
 
+def auto_transparency(covered: float, site_residues: int) -> float:
+    """Choose the cartoon transparency from how much of the ligand the view leaves covered.
+
+    :param covered: The covered fraction of the ligand, from ``style_frame``.
+    :param site_residues: The number of residues in the site.
+    :returns: 0.35 when more than 30% is covered or the site has more than 12 residues, else 0.0.
+    """
+    return 0.35 if covered > 0.30 or site_residues > 12 else 0.0  # noqa: PLR2004  # the spec's triggers
+
+
+def water_selection(lig: str, site: str) -> str:
+    """Select the waters that bridge a ligand and its site.
+
+    A water counts when its oxygen lies within 3.3 A of an N or O of each, the upper edge of the
+    medium band for a water-bridge leg.
+
+    :param lig: The ligand selection.
+    :param site: The site selection.
+    :returns: A selection expression.
+    """
+    return f"resn HOH and name O and (within 3.3 of (({lig}) and elem N+O)) and (within 3.3 of (({site}) and elem N+O))"
+
+
+def _parse_transparency(value: object) -> float | None:
+    """Read ``transparency``: ``None`` for ``auto``, else a number in [0, 1]."""
+    text = str(value).strip()
+    if text.lower() == "auto":
+        return None
+    try:
+        number = float(text)
+    except ValueError:
+        number = math.nan
+    if math.isnan(number) or not 0.0 <= number <= 1.0:
+        raise CmdException(f"transparency must be auto or a number from 0 to 1, not {value!r}")
+    return number
+
+
+def _grey_cartoon(tx: Transaction, protein: str) -> None:
+    """Colour a protein's carbons and cartoon the neutral grey."""
+    tx.save_atoms(protein)
+    tx.cmd.color("hp_st_gray85", f"({protein}) and elem C")
+    tx.set_atoms("cartoon_color", "hp_st_gray85", protein)
+
+
+def style_complex(  # noqa: PLR0917  # PyMOL passes command arguments positionally; one flow
+    lig: str,
+    site: str = "",
+    chains: str = "0",
+    palette: str = "Light",
+    transparency: str = "auto",
+    frame: str = "1",
+    quiet: str = "0",
+) -> dict[str, object]:
+    """Style a protein-ligand complex: grey cartoon, grey pocket, accented ligand and bridging waters.
+
+    The backbone atoms are never hidden and the hydrogens shown are never changed, so the display
+    from ``using-pymol`` stays as it is.
+
+    :param lig: The ligand selection; it must lie in one object.
+    :param site: The pocket selection; empty for the protein residues within 4 A of the ligand.
+    :param chains: ``1`` to colour each chain from ``palette`` instead of grey.
+    :param palette: ``Light``, ``Muted``, ``Tint`` or ``Bright``, used with ``chains=1``.
+    :param transparency: ``auto``, or a cartoon transparency from 0 to 1.
+    :param frame: ``1`` to frame the ligand with ``style_frame``.
+    :param quiet: ``1`` to skip the summary lines.
+    :returns: ``accent``, ``transparency``, ``covered``, ``waters`` and ``site_residues``.
+    :raises CmdException: When an argument is invalid or a selection holds no atoms; nothing is changed.
+    """
+    cmd = _cmd()
+    ligand = str(lig).strip()
+    if not ligand:
+        raise CmdException("lig must not be empty")
+    pocket = str(site).strip() or f"byres (polymer.protein within 4 of ({ligand})) and not ({ligand})"
+    by_chain = parse_flag(chains, "chains")
+    palette_names(palette)
+    fixed = _parse_transparency(transparency)
+    do_frame = parse_flag(frame, "frame")
+    silent = parse_flag(quiet, "quiet")
+    obj = single_object(cmd, ligand, "lig")
+    if cmd.count_atoms(f"({pocket})") == 0:
+        raise CmdException(f"site selects no atoms: {pocket}")
+    residues: set[tuple[object, ...]] = set()
+    cmd.iterate(f"({pocket})", "residues.add((model, segi, chain, resi, resn))", space={"residues": residues})
+    covered = style_frame(ligand, "site", quiet="1") if do_frame else 0.0
+    if fixed is not None:
+        chosen, reason = fixed, "set by the transparency argument"
+    else:
+        chosen = auto_transparency(covered, len(residues))
+        reason = (
+            f"{covered * 100:.0f}% of the ligand covered and {len(residues)} site residues"
+            f" ({'above' if chosen else 'within'} the 30% and 12 residue limits)"
+        )
+    waters = water_selection(ligand, pocket)
+    protein = f"({obj}) and polymer.protein"
+    all_waters = f"({obj}) and resn HOH"
+    with Transaction(cmd) as tx:
+        if by_chain:
+            cartoon = list(style_chains(obj, palette, quiet="1").values())
+        else:
+            _grey_cartoon(tx, protein)
+            cartoon = ["hp_st_gray85"]
+        note_on_screen(tx.record, [*cartoon, "hp_st_gray70", "hp_st_water"], obj)
+        tx.set_object("cartoon_transparency", chosen, obj)
+        tx.save_atoms(pocket)
+        cmd.color("hp_st_gray70", f"({pocket}) and elem C")
+        tx.set_bonds("stick_radius", 0.15, pocket)
+        accent = style_ligand(ligand, quiet="1")
+        for selection in (pocket, ligand):
+            tx.save_atoms(selection)
+            cmd.color("hp_st_white", f"({selection}) and elem H")
+        # Reps are saved first so that a reset brings back the waters this hides.
+        tx.save_atoms(all_waters)
+        tx.save_atoms(waters)
+        cmd.color("hp_st_water", f"({waters})")
+        tx.set_atoms("sphere_scale", 0.25, waters)
+        cmd.show("spheres", f"({waters})")
+        cmd.hide("everything", f"{all_waters} and not ({waters})")
+        shown = cmd.count_atoms(f"({waters})")
+    if not silent:
+        print(f"style_complex: cartoon transparency {chosen:g}, {reason}")
+        print(f"style_complex: accent {accent}, {shown} bridging waters, {len(residues)} site residues")
+    return {
+        "accent": accent,
+        "transparency": chosen,
+        "covered": covered,
+        "waters": shown,
+        "site_residues": len(residues),
+    }
+
+
+def style_grid(objs: str, chains: str = "0") -> None:
+    """Compare aligned complexes side by side with the same colours and one shared view.
+
+    :param objs: Molecule objects, separated by spaces.
+    :param chains: ``1`` to colour each chain with the ``Light`` palette instead of grey.
+    :raises CmdException: When no object is named, one is not a molecule or ``chains`` is invalid;
+        nothing is changed.
+    """
+    cmd = _cmd()
+    names = list(dict.fromkeys(str(objs).split()))
+    if not names:
+        raise CmdException("objs must name at least one object")
+    by_chain = parse_flag(chains, "chains")
+    for name in names:
+        require_molecule(cmd, name)
+    with Transaction(cmd) as tx:
+        tx.set_global("grid_mode", 1)
+        tx.set_global("orthoscopic", 1)
+        for name in names:
+            if by_chain:
+                style_chains(name, quiet="1")
+            else:
+                _grey_cartoon(tx, f"({name}) and polymer.protein")
+                note_on_screen(tx.record, ["hp_st_gray85"], name)
+        cmd.zoom(" or ".join(f"({name})" for name in names))
+
+
 try:
     from pymol import cmd as _pymol_cmd
 except ImportError:
@@ -1725,3 +1882,5 @@ else:
     _pymol_cmd.extend("style_scene", style_scene)
     _pymol_cmd.extend("style_chains", style_chains)
     _pymol_cmd.extend("style_ligand", style_ligand)
+    _pymol_cmd.extend("style_complex", style_complex)
+    _pymol_cmd.extend("style_grid", style_grid)
