@@ -42,7 +42,9 @@ def test_every_preset_writes_the_same_keys():
     m = load_script()
     keys = {frozenset(v) for v in m.PRESETS.values()}
     assert len(keys) == 1
-    assert len(next(iter(keys))) == 22
+    assert len(next(iter(keys))) == 23
+    # Clip planes cut cartoons with grey faces instead of PyMOL's black.
+    assert all(v["ray_interior_color"] == "hp_st_gray70" for v in m.PRESETS.values())
     assert set(m.PRESETS) == {"publication", "goodsell", "toon", "rubber", "xray"}
 
 
@@ -64,7 +66,7 @@ def test_spec_values():
 def test_preset_settings_adds_ortho_and_fov():
     m = load_script()
     values = m.preset_settings("toon", True, 70.0)
-    assert len(values) == 24
+    assert len(values) == 25
     assert (values["orthoscopic"], values["field_of_view"]) == (1, 70.0)
 
 
@@ -76,6 +78,15 @@ def test_goodsell_then_publication_equals_publication(monkeypatch):
     m.style_scene("goodsell", quiet="1")
     m.style_scene("publication", quiet="1")
     assert stub.settings == after_one
+
+
+def test_reset_restores_the_interior_colour(monkeypatch):
+    # PyMOL reports its default, colour index -1, as "default" through cmd.get.
+    m, stub = setup(monkeypatch, settings={"ray_interior_color": "default"})
+    m.style_scene("toon", quiet="1")
+    assert stub.settings["ray_interior_color"] == "hp_st_gray70"
+    m.style_reset(quiet="1")
+    assert stub.settings["ray_interior_color"] == "default"
 
 
 def test_scene_applies_space_background_and_preset_name(monkeypatch):

@@ -154,80 +154,26 @@ def test_frame_site_sets_distance_and_clips(monkeypatch):
     covered = m.style_frame("lig", quiet="1")
     assert covered == 0.0
     view = stub.view
-    # The focus is a 6 x 2 box at depth 0 around the origin and nothing else is shown, so the clips
-    # sit 1 and 12 A around it.
+    # The focus is a 6 x 2 box at depth 0 around the origin, so the clips sit 3 and 12 A around it.
     assert view[9:12] == pytest.approx((0, 0, view[11]))
     distance = -view[11]
     assert distance > 0
-    assert view[15] == pytest.approx(distance - 1)
+    assert view[15] == pytest.approx(distance - 3)
     assert view[16] == pytest.approx(distance + 12)
 
 
-def test_site_front_clip_keeps_every_atom_in_frame(monkeypatch):
+def test_site_front_clip_is_three_angstroms_before_the_focus(monkeypatch):
     m, stub = framing_stub(monkeypatch)
-    stub.objects = {"obj": "object:molecule", "off": "object:molecule"}
-    stub.enabled = {"obj"}
-    inside, outside, behind = (0.0, 0.0, 8.0), (200.0, 0.0, 20.0), (0.0, 0.0, 1000.0)
-    stub.coords["obj"] = [*stub.coords["lig"], inside, outside, behind]
-    # A disabled object is not drawn, so it does not move the plane either.
-    stub.coords["off"] = [(0.0, 0.0, 15.0)]
-    m.style_frame("lig", quiet="1")
-    view = stub.view
-    distance = -view[11]
-    # The atom 8 A in front of the focus sets the plane; the one outside the image, the one behind
-    # the camera and the disabled one do not.
-    assert distance - inside[2] > view[15]
-    assert view[15] == pytest.approx(distance - inside[2] - 1)
-    assert view[16] == pytest.approx(distance + 12)
-
-
-def test_site_fog_starts_behind_the_focus(monkeypatch):
-    m, stub = framing_stub(monkeypatch)
-    stub.settings["fog_start"] = 0.45
     stub.objects = {"obj": "object:molecule"}
     stub.enabled = {"obj"}
-    # An atom 8 A in front of the focus moves the front plane forward, deepening the slab.
+    # An enabled atom 8 A in front of the focus and inside the image does not move the plane: the
+    # plane cuts it, and the cut faces show ray_interior_color.
     stub.coords["obj"] = [*stub.coords["lig"], (0.0, 0.0, 8.0)]
     m.style_frame("lig", quiet="1")
     view = stub.view
-    front, back = view[15], view[16]
-    far = max(-view[11] - m.to_camera(view, p)[2] for p in stub.coords["lig"])
-    assert stub.settings["fog_start"] == pytest.approx((far + 1 - front) / (back - front))
-    # The focus lies flat at the origin's depth: front = d - 9, back = d + 12, fog from d + 1.
-    assert stub.settings["fog_start"] == pytest.approx(10 / 21)
-    m.style_reset(quiet="1")
-    assert stub.settings["fog_start"] == 0.45
-
-
-def test_site_fog_start_is_clamped(monkeypatch):
-    m, stub = framing_stub(monkeypatch)
-    # A rear plane nearer than 1 A behind the focus puts the fog start past the end of the slab.
-    monkeypatch.setattr(m, "SITE_REAR_CLIP", 0.5)
-    m.style_frame("lig", quiet="1")
-    assert stub.settings["fog_start"] == 1.0
-
-
-def test_overview_and_fit_leave_fog_alone(monkeypatch):
-    m, stub = framing_stub(monkeypatch)
-    stub.settings["fog_start"] = 0.45
-    stub.coords["byobj (lig)"] = stub.coords["lig"]
-    m.style_frame("lig", mode="overview", quiet="1")
-    m.style_fit("lig")
-    assert stub.settings["fog_start"] == 0.45
-    assert not [c for c in stub.calls if c[0] in ("set", "unset") and c[1][0] == "fog_start"]
-
-
-def test_frame_counts_only_context_atoms_the_view_keeps(monkeypatch):
-    m, stub = framing_stub(monkeypatch)
-    stub.objects = {"obj": "object:molecule"}
-    stub.enabled = {"obj"}
-    # Over the focus point (3, 1, 0) and in frame; and over (0, +-1, 0) but behind the camera.
-    kept, unseen = (3.0, 1.0, 2.0), (0.0, 0.0, 1000.0)
-    stub.coords["obj"] = [*stub.coords["lig"], kept, unseen]
-    stub.coords["ctx"] = [kept, unseen]
-    # Keep the view as it is, so that the behind-camera atom stays over the focus.
-    monkeypatch.setattr(m, "best_rotation", lambda focus, context: (0.0, 0.0, 0.99))
-    assert m.style_frame("lig", context="ctx", quiet="1") == pytest.approx(1 / 6)
+    distance = -view[11]
+    assert view[15] == pytest.approx(distance - 3)
+    assert view[16] == pytest.approx(distance + 12)
 
 
 def test_frame_prints_the_covered_percentage(monkeypatch, capsys):

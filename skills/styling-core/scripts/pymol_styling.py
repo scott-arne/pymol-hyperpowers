@@ -1331,13 +1331,10 @@ def style_clear(obj: str, quiet: str = "0") -> None:
 # Screen-space rotations tried by ``best_rotation``.
 FRAME_X_STEPS = tuple(range(0, 360, 15))
 FRAME_Y_STEPS = (-30, -15, 0, 15, 30)
-# In site mode the front plane goes this far in front of the nearest enabled atom inside the image: a plane
-# through a cartoon shows its unlit inside as black patches.
-SITE_FRONT_CLIP = 1.0
+# In site mode the front plane removes foreground the framing search does not score. Where it cuts a
+# cartoon, the cut faces show ``ray_interior_color``, which every scene preset sets to a light grey.
+SITE_FRONT_CLIP = 3.0
 SITE_REAR_CLIP = 12.0
-# The front clip can deepen the slab enough to put the focus in the depth-cue fog, so in site mode
-# the fog starts this far behind the farthest focus atom instead.
-SITE_FOG_GAP = 1.0
 # style_frame's default image size, at which style_complex frames and so measures the ligand's coverage.
 FRAME_WIDTH = 900
 FRAME_HEIGHT = 640
@@ -1498,11 +1495,6 @@ def _coords(cmd: Any, selection: str) -> list[Vec]:  # noqa: ANN401
     return [(float(r[0]), float(r[1]), float(r[2])) for r in rows]
 
 
-def _enabled_molecules(cmd: Any) -> list[str]:  # noqa: ANN401
-    """Return the enabled objects that hold atoms."""
-    return [name for name in cmd.get_names("objects", enabled_only=1) if cmd.get_type(name) == "object:molecule"]
-
-
 def _place_camera(
     cmd: Any,  # noqa: ANN401
     points: Sequence[Vec],
@@ -1512,15 +1504,11 @@ def _place_camera(
     width: float,
     height: float,
     margin: float,
-    shown: Sequence[Vec] = (),
 ) -> None:
     """Centre the view on the projected box of ``points`` and set its distance and clip planes.
 
     :param pad: Angstroms added around the box on every side.
-    :param clip: Front clip in front of the nearest point and rear clip behind the farthest of ``points``,
-        in angstroms.
-    :param shown: Model-space points of what is drawn. The front clip goes in front of the nearest of
-        them that projects inside the image as well, so that the plane cuts none of them.
+    :param clip: Front clip in front of the nearest point and rear clip behind the farthest, in angstroms.
     """
     view = list(cmd.get_view())
     cam = [to_camera(view, p) for p in points]
@@ -1535,11 +1523,8 @@ def _place_camera(
     # Only x and y are recentred: the origin keeps its depth, so the rotation centre stays put.
     view[12:15] = camera_to_model(view, (cx, cy, 0.0))
     view[9:12] = [0.0, 0.0, -distance]
-    # Whether a shown point is in the image depends on the distance and centre set just above.
-    in_frame = [c[2] for c in (to_camera(view, p) for p in shown) if in_image(view, c, fov, width / height)]
-    z_front = max([z_near, *in_frame])
     # Clip distances run from the camera, so a point at height z lies distance - z away.
-    view[15] = max(distance - z_front - clip[0], 0.1)
+    view[15] = max(distance - z_near - clip[0], 0.1)
     view[16] = distance - z_far + clip[1]
     cmd.set_view(tuple(view))
 
@@ -1587,11 +1572,10 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     :param width: Image width in pixels, for the aspect ratio.
     :param height: Image height in pixels, for the aspect ratio.
     :param quiet: ``1`` to skip the summary line.
-    :returns: The fraction of the focus covered in the chosen view, by the context atoms it draws.
+    :returns: The fraction of the focus covered in the chosen view.
     :raises CmdException: When an argument is invalid or the focus holds no atoms.
 
-    In ``site`` mode it also sets ``fog_start`` so that the depth-cue fog begins 1 A behind the
-    farthest focus atom, recorded so that ``style_reset`` restores it.
+    In ``site`` mode the front clip plane goes 3 A in front of the focus and the rear plane 12 A behind it.
     """
     cmd = _cmd()
     ensure_session(cmd)
@@ -1609,39 +1593,16 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     if not focus_points:
         raise CmdException(f"{focus} selects no atoms")
     view = list(cmd.get_view())
-    context_points = _coords(cmd, around)
-    x_deg, y_deg, _ = best_rotation(
-        [to_camera(view, p) for p in focus_points], [to_camera(view, p) for p in context_points]
+    x_deg, y_deg, covered = best_rotation(
+        [to_camera(view, p) for p in focus_points], [to_camera(view, p) for p in _coords(cmd, around)]
     )
     cmd.turn("x", x_deg)
     cmd.turn("y", y_deg)
     if kind == "site":
-        shown = [p for name in _enabled_molecules(cmd) for p in _coords(cmd, name)]
-        _place_camera(
-            cmd,
-            focus_points,
-            pad=pad,
-            clip=(SITE_FRONT_CLIP, SITE_REAR_CLIP),
-            width=w,
-            height=h,
-            margin=0.0,
-            shown=shown,
-        )
+        _place_camera(cmd, focus_points, pad=pad, clip=(SITE_FRONT_CLIP, SITE_REAR_CLIP), width=w, height=h, margin=0.0)
     else:
         # Fit every object holding a focus atom, not just the first, so none is cropped.
         style_fit(f"byobj ({focus})", width, height)
-    view = list(cmd.get_view())
-    if kind == "site":
-        # fog_start is the fraction of the front-to-back clip distance at which the fog begins.
-        far = max(-(to_camera(view, p)[2] + view[11]) for p in focus_points)
-        start = (far + SITE_FOG_GAP - view[15]) / (view[16] - view[15])
-        with Transaction(cmd) as tx:
-            tx.set_global("fog_start", min(max(start, 0.0), 1.0))
-    # Counted again in the placed view, so that a context atom the clip planes or the image border
-    # remove does not count as covering the focus.
-    fov = float(cmd.get("field_of_view"))
-    kept = [c for c in (to_camera(view, p) for p in context_points) if kept_by_view(view, c, fov, w / h)]
-    covered = covered_fraction([to_camera(view, p) for p in focus_points], kept)
     if not silent:
         print(f"style_frame: {covered * 100:.0f}% of the focus covered")
     return covered
@@ -2006,6 +1967,8 @@ _PRESET_ROWS: tuple[tuple[str, tuple[object, object, object, object, object]], .
     ("cartoon_fancy_helices", (1,) * 5),
     ("transparency", (0,) * 5),
     ("valence", (1,) * 5),
+    # The faces a clip plane cuts through a cartoon, black by default.
+    ("ray_interior_color", ("hp_st_gray70",) * 5),
 )
 PRESETS: dict[str, dict[str, object]] = {
     name: {key: values[column] for key, values in _PRESET_ROWS} for column, name in enumerate(_PRESET_NAMES)
@@ -2019,7 +1982,7 @@ def preset_settings(preset: str, ortho: bool, fov: float) -> dict[str, object]:
     :param preset: A key of ``PRESETS``.
     :param ortho: Whether to use an orthographic projection.
     :param fov: Field of view in degrees.
-    :returns: The preset's 22 keys plus ``orthoscopic`` and ``field_of_view``.
+    :returns: The preset's 23 keys plus ``orthoscopic`` and ``field_of_view``.
     """
     return {**PRESETS[preset], "orthoscopic": 1 if ortho else 0, "field_of_view": fov}
 
@@ -2271,23 +2234,22 @@ def style_complex(  # noqa: PLR0917  # PyMOL passes command arguments positional
         raise CmdException(f"site selects no atoms: {pocket}")
     residues: set[tuple[object, ...]] = set()
     cmd.iterate(f"({pocket})", "residues.add((model, segi, chain, resi, resn))", space={"residues": residues})
+    covered = 0.0
+    if do_frame:
+        style_frame(ligand, "site", quiet="1")
+        covered = ligand_coverage(cmd, ligand)
+    if fixed is not None:
+        chosen, reason = fixed, "set by the transparency argument"
+    else:
+        chosen = auto_transparency(covered)
+        side = "above" if covered > AUTO_COVERED_LIMIT else "within"
+        limit = f"{AUTO_COVERED_LIMIT * 100:.0f}%"
+        reason = f"{covered * 100:.0f}% of the ligand covered ({side} the {limit} coverage limit)"
     waters = water_selection(ligand, pocket)
     protein = f"({obj}) and polymer.protein"
     # Every object that holds a ligand or site atom, as the bridging query is not limited to one.
     all_waters = f"resn HOH and (byobj (({ligand}) or ({pocket})))"
     with Transaction(cmd) as tx:
-        covered = 0.0
-        if do_frame:
-            # Inside the transaction, so that a failure later rolls back the fog start it sets.
-            style_frame(ligand, "site", quiet="1")
-            covered = ligand_coverage(cmd, ligand)
-        if fixed is not None:
-            chosen, reason = fixed, "set by the transparency argument"
-        else:
-            chosen = auto_transparency(covered)
-            side = "above" if covered > AUTO_COVERED_LIMIT else "within"
-            limit = f"{AUTO_COVERED_LIMIT * 100:.0f}%"
-            reason = f"{covered * 100:.0f}% of the ligand covered ({side} the {limit} coverage limit)"
         if by_chain:
             cartoon = list(style_chains(obj, palette, quiet="1").values())
         else:

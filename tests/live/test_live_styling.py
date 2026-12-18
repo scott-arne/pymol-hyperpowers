@@ -443,7 +443,6 @@ emit({
     "loop_radius": seen[0]["cartoon_loop_radius"],
     "size": list(size),
     "transparency": result["transparency"],
-    "fog_start": float(cmd.get("fog_start")),
     "edge_pixels": int(edge.sum()),
     "dark_edge_fraction": float((edge & dark).sum() / edge.sum()),
 })
@@ -460,10 +459,9 @@ def test_close_range_outlines_stay_visible(tmp_path: Path) -> None:
     assert r["loop_radius"] == pytest.approx(0.2), r
 
 
-# The site front clip plane: nothing drawn inside the image may lie in front of it, as a cut cartoon
-# shows its unlit inside as black patches.
-BODY_FRONT_CLIP = """
-import math
+# The site front clip plane cuts the cartoon 3 A in front of the ligand. The cut faces show
+# ray_interior_color, light grey from the preset, instead of PyMOL's black patches.
+BODY_CUT_FACES = """
 import numpy as np
 from PIL import Image
 
@@ -473,24 +471,12 @@ cmd.viewport(900, 600)
 style_scene(quiet="1")
 # An opaque cartoon: a transparent one lightens the cut inside, so the patches would read grey.
 result = style_complex("lig", transparency="0", quiet="1")
+INTERIOR
 out = os.path.join(OUT, "site.png")
 width, height = style_render(out)
 view = cmd.get_view()
 to_camera = G["to_camera"]
-half = math.tan(math.radians(float(cmd.get("field_of_view"))) / 2.0)
-in_frame = cut = 0
-for obj in cmd.get_names("objects", enabled_only=1):
-    if cmd.get_type(obj) != "object:molecule":
-        continue
-    for p in cmd.get_coords(obj).tolist():
-        x, y, z = to_camera(view, p)
-        ex, ey, depth = x + view[9], y + view[10], -(z + view[11])
-        if depth > 0 and abs(ex) <= depth * half * width / height and abs(ey) <= depth * half:
-            in_frame += 1
-            cut += depth < view[15]
-# Fog starts 1 A behind the farthest ligand atom, as a fraction of the clip slab.
-far = max(-(to_camera(view, p)[2] + view[11]) for p in cmd.get_coords("lig").tolist())
-fog_expected = min(max((far + 1.0 - view[15]) / (view[16] - view[15]), 0.0), 1.0)
+nearest = min(-(to_camera(view, p)[2] + view[11]) for p in cmd.get_coords("lig").tolist())
 img = np.asarray(Image.open(out).convert("RGB"), dtype=float) / 255.0
 dark = img.mean(axis=2) < 0.1
 rows, cols = dark.shape
@@ -501,26 +487,23 @@ for dy in range(7):
         patch &= padded[dy:dy + rows, dx:dx + cols]
 emit({
     "size": [width, height],
-    "in_frame": in_frame,
-    "cut": cut,
+    "front": view[15],
+    "nearest": nearest,
+    "interior": cmd.get("ray_interior_color"),
     "patch_fraction": float(patch.mean()),
-    "fog_start": float(cmd.get("fog_start")),
-    "fog_expected": fog_expected,
-    "covered": result["covered"],
     "transparency": result["transparency"],
 })
 """
 
 
-def test_site_front_clip_cuts_nothing_in_frame(tmp_path: Path) -> None:
-    r = probe(tmp_path, BODY_FRONT_CLIP, timeout=300)
+def test_close_render_has_no_black_cut_faces(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_CUT_FACES.replace("INTERIOR", ""), timeout=300)
     assert r["size"] == [999, 666]
-    assert r["in_frame"] > 100, r
-    assert r["cut"] == 0, r
+    assert r["transparency"] == 0.0
+    assert r["interior"] == "hp_st_gray70", r
+    assert r["front"] == pytest.approx(r["nearest"] - 3.0, abs=1e-3), r
+    # PyMOL's black cut faces covered 0.18% of this image.
     assert r["patch_fraction"] < 0.001, r
-    assert r["fog_start"] == pytest.approx(r["fog_expected"], abs=1e-4), r
-    # The preset's 0.45 would fog the ligand; the site's fog starts behind it.
-    assert r["fog_start"] > 0.45, r
 
 
 # style_complex frames at style_frame's 900 x 640 default; styling-complexes re-frames for the final size.
@@ -675,6 +658,8 @@ emit({
     "changed": during != before,
     "after": state(),
     "waters": result["waters"],
+    "covered": result["covered"],
+    "transparency": result["transparency"],
     "expected_waters": bridging(),
     "visible_waters": sum(1 for reps in shown_waters if reps),
 })
@@ -687,3 +672,6 @@ def test_reps_colours_enabled_restored(tmp_path: Path) -> None:
     assert r["changed"]
     assert r["waters"] == r["expected_waters"]
     assert r["visible_waters"] == r["waters"]
+    # AQ4 sits in an open cleft: no backbone between the clip planes covers it, so the cartoon stays opaque.
+    assert r["covered"] <= 0.30, r
+    assert r["transparency"] == 0.0, r
