@@ -561,6 +561,7 @@ class Transaction:
         self._root: Transaction = self
         self._undo: list[Callable[[], None]] = []
         self._commit: list[Callable[[], None]] = []
+        self._checked: set[str] = set()
 
     def __enter__(self) -> Transaction:  # noqa: PYI034 - typing.Self needs Python 3.11
         """Open the transaction, or join the one already open for the same ``cmd``."""
@@ -613,6 +614,12 @@ class Transaction:
         self._root._commit.append(fn)  # noqa: SLF001
 
     def _object(self, obj: str) -> dict[str, Any]:
+        checked = self._root._checked  # noqa: SLF001
+        if obj not in checked:
+            checked.add(obj)
+            # A user's replacement under an owned output's name must have its own originals
+            # recorded, not the stale output's, and reset must not drop them with the output's.
+            _drop_replaced(self.cmd, self.record, [obj])
         entry: dict[str, Any] = self.record["objects"].setdefault(obj, {})
         entry.setdefault("settings", {})
         return entry

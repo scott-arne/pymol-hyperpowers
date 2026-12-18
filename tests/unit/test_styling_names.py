@@ -283,6 +283,35 @@ def test_clear_leaves_a_replaced_styled_output_untouched(monkeypatch, target):
     assert stub.object_settings["m_surf"]["transparency"] == 0.9
 
 
+def test_reset_restores_a_replacement_styled_after_it_replaced_an_output(monkeypatch):
+    m, stub = styled_then_replaced_surface(monkeypatch)
+    with m.Transaction(stub) as tx:
+        tx.set_object("transparency", 0.5, "m_surf")
+    m.style_reset(quiet="1")
+    assert "m_surf" in stub.objects
+    assert stub.object_settings["m_surf"]["transparency"] == 0.9
+
+
+def test_clear_restores_a_replacement_styled_after_it_replaced_an_output(monkeypatch):
+    m, stub = styled_then_replaced_surface(monkeypatch)
+    with m.Transaction(stub) as tx:
+        tx.set_object("transparency", 0.5, "m_surf")
+    m.style_clear("m_surf", quiet="1")
+    assert "m_surf" in stub.objects
+    assert stub.object_settings["m_surf"]["transparency"] == 0.9
+    assert "m_surf" not in m.read_record(stub)["objects"]
+
+
+def test_reset_restores_a_replacement_setting_the_output_never_recorded(monkeypatch):
+    m, stub = styled_then_replaced_surface(monkeypatch)
+    with m.Transaction(stub) as tx:
+        tx.set_object("sphere_transparency", 0.5, "m_surf")
+    m.style_reset(quiet="1")
+    assert "m_surf" in stub.objects
+    assert "sphere_transparency" not in stub.object_settings["m_surf"]
+    assert stub.object_settings["m_surf"]["transparency"] == 0.9
+
+
 def test_rollback_moves_a_foreign_member_of_a_new_group_out(monkeypatch):
     m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
 
