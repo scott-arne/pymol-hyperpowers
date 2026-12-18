@@ -1220,6 +1220,9 @@ git commit -m "Add the styling-surfaces skill with live tests"
 - [ ] **Step 1: Full checks** as in Task 9 Step 1. Expected: all pass.
 - [ ] **Step 2: Render the gallery**: 1M17 YRB carved around AQ4 with `ao=10` and with `ao=0`, `plain`, `chains`; APBS `rwb` and `rainbow` on the carved surface. Show it in the companion with the URL.
 - [ ] **Step 3: Wait for the user's approval.** Requested changes become fix tasks before Stage 3.
+  - Correction (2026-12-18), from the stage 2 gallery. The user approved the look and asked for two fixes before Stage 3, made by one implementer in a lane worktree with the usual task review and Codex gate (run at standard: the fixes change code):
+    1. `style_frame` `mode=site`: when the object containing the focus has an owned, carved `style_surface` output (`<obj>_surf` with a recorded carve), the front plane goes 1 Å in front of the nearest atom of `<obj>_surf` within the carve cutoff of `<obj>_carve`, less that atom's van der Waals radius, when this is nearer the camera than `SITE_FRONT_CLIP`; otherwise the 3 Å plane stays. Unit test: a stub with a carved surface whose near atom lies 8 Å before the focus puts the front plane at that depth minus radius minus 1. Live test on 1M17 (carve around AQ4): after `style_frame`, no atom of the carved region of `m17_surf` lies in front of the front plane, and a 300 px ray render has fewer `hp_st_gray70` pixels than with the 3 Å plane. The skill's workflow runs `style_frame` after `style_surface`.
+    2. `style_esp` disables `<obj>_esp_ramp` after creating it. Unit test: the ramp is disabled after a run and after a rerun; live: `cmd.get_names("public_objects", enabled_only=1)` excludes the ramp.
 
 ## Stage 3: Transition states
 
