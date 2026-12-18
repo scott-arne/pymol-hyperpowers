@@ -924,7 +924,7 @@ def test_render_size_and_overview_loops_stay_coloured(tmp_path):
 
 def test_close_range_outlines_stay_visible(tmp_path):
     r = probe(tmp_path, BODY_CLOSE)   # 1HSG style_complex framed on MK1, style_render outline=auto 999 px; fraction of ligand-edge pixels darker than 0.2
-    assert r["gain"] == pytest.approx(0.15, abs=0.02) and r["dark_edge_fraction"] > 0.3
+    assert r["gain"] == pytest.approx(0.12, abs=0.02) and r["dark_edge_fraction"] > 0.3
 
 def test_blur_writes_restores_and_stops_early(tmp_path):
     r = probe(tmp_path, BODY_BLUR, timeout=300)
@@ -936,6 +936,8 @@ def test_reps_colours_enabled_restored(tmp_path):
 ```
 
 Write each `BODY_*` probe script as `tests/live/test_live_interactions.py` does: load, act, `emit({...})`. The loop-pixel check reads the PNG with PyMOL's bundled numpy and PIL inside the probe, over pixels whose colour in a flat-shaded reference render (outline 0) is the cartoon colour.
+
+  - Correction (2026-12-17), decision 8 (Outline thickness follows the scale), from Task 8's live tests: the gain law alone left 75% of loop pixels dark in the 5T35 overview at 999 px at every gain, because a 0.2 Å loop is about 2 px wide there. `loop_radius(scale: float, current: float) -> float` in `pymol_styling.py` returns `max(current, min(1.6 * scale, 0.5))`; `style_render` adds `cartoon_loop_radius` to its render-only overrides with that value (current = the global value before the render, scale = the same `image_scale` the gain uses), for every preset and any `outline`, restored after the render like `cartoon_sampling`. Unit tests in `tests/unit/test_styling_render.py`: `test_loop_radius_floor_and_cap` (`loop_radius(0.03, 0.2) == 0.2`, `loop_radius(0.213, 0.2) == pytest.approx(0.3408)`, `loop_radius(1.0, 0.2) == 0.5`, `loop_radius(0.213, 0.6) == 0.6`) and `test_render_restores_loop_radius` (the global `cartoon_loop_radius` is back to its earlier value after `style_render`, also when `cmd.png` raises). The overview live test keeps `dark_loop_fraction < 0.5`. The close-range gain assertion is 0.12 ± 0.02 (the spec's formula gives 0.119 at the 1HSG site framing, 0.0296 Å/px; the earlier 0.15 was an arithmetic slip).
 
 - [ ] **Step 3: Run the live tests**
 
