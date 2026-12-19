@@ -8,6 +8,7 @@ imports with no PyMOL present so that its helpers can be tested on their own.
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import math
 import os
@@ -2577,17 +2578,24 @@ def _text(data: str | bytes | None) -> str:
 
 
 def _stop_tool(proc: subprocess.Popen[str]) -> tuple[str, str]:
-    """Kill a tool with every process it started, then return all it wrote to its pipes."""
+    """Kill a tool with every process it started, then return all it wrote to its pipes.
+
+    A tool or group that has exited already counts as stopped, so neither kill raises: the drain and
+    the caller's error with the output tail must follow. A descendant that left the session with
+    ``setsid`` is out of reach; the drain gives up on the pipes it holds after ``_DRAIN_SECONDS``.
+    """
     killpg = getattr(os, "killpg", None)
-    try:
-        if killpg is None:
-            proc.kill()
-        else:
+    killed = False
+    if killpg is not None:
+        # An error means the group is gone already, or macOS refused a group whose leader is a zombie.
+        with contextlib.suppress(OSError):
             # The tool leads its own session (start_new_session), so its group id is its pid.
             killpg(proc.pid, signal.SIGKILL)
-    except OSError:
-        # The group is gone already, or macOS refuses a group whose leader is a zombie.
-        proc.kill()
+            killed = True
+    if not killed:
+        # Popen.kill reaps a tool that has exited, but a race can still report it gone.
+        with contextlib.suppress(OSError):
+            proc.kill()
     try:
         # A repeated communicate returns everything read before the timeout as well.
         stdout, stderr = proc.communicate(timeout=_DRAIN_SECONDS)

@@ -1,9 +1,13 @@
 """Tests for yrb_class, style_surface and style_esp."""
 
+import contextlib
 import copy
 import os
+import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -568,6 +572,70 @@ def test_apbs_timeout_stops_the_processes_the_tool_started(monkeypatch, tmp_path
             break
         time.sleep(0.1)
     assert not _alive(child)
+
+
+def _gone(*args, **kwargs):
+    raise ProcessLookupError(3, "No such process")
+
+
+@pytest.mark.parametrize("kills_find_it_gone", [False, True], ids=["real", "kills-raise"])
+def test_apbs_timeout_after_the_tool_exits_with_a_detached_child_holding_its_pipes(
+    monkeypatch, tmp_path, request, kills_find_it_gone
+):
+    m, stub = surface_stub(monkeypatch)
+    pid_file = tmp_path / "detached.pid"
+
+    def kill_detached():
+        # The detached child left the tool's session, so nothing in style_esp can reach it.
+        if pid_file.exists() and pid_file.read_text().strip():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+    request.addfinalizer(kill_detached)
+    # The tool prints, starts a child that calls setsid (leaving the tool's group) and keeps the
+    # pipes, and exits at once.
+    detached = f"import os, time; os.setsid(); open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)"
+    tool = _warmed_tool(tmp_path, _NOISY + f"{shlex.quote(sys.executable)} -c {shlex.quote(detached)} &\nexit 0\n")
+    monkeypatch.setattr(m, "find_tool", lambda n: tool)
+    real_communicate = subprocess.Popen.communicate
+    timed_out_from = []
+
+    def communicate_once_detached(self, *args, **kwargs):
+        # A fixed limit raced the child's start, which now and then took over 2 s, so the first wait
+        # times out only once the child has detached. The drain after it runs unchanged.
+        if timed_out_from:
+            return real_communicate(self, *args, **kwargs)
+        for _ in range(400):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("the detached child did not start within 20 s")
+        timed_out_from.append(time.monotonic())
+        return real_communicate(self, timeout=0.5)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate_once_detached)
+    if kills_find_it_gone:
+        # As where the tool and its group are gone: CPython's own Popen.kill reaps an exited child
+        # and so returns quietly, but neither kill may let an error replace the timeout message.
+        monkeypatch.setattr(m.os, "killpg", _gone)
+        monkeypatch.setattr(subprocess.Popen, "kill", _gone)
+    made = _capture_workdirs(monkeypatch, m)
+    before, record = dict(stub.objects), copy.deepcopy(m.read_record(stub))
+    with pytest.raises(m.CmdException) as info:
+        m.style_esp("m")
+    elapsed = time.monotonic() - timed_out_from[0]
+    # The child was out of the tool's group and so still running: the drain had to give up on it.
+    assert _alive(int(pid_file.read_text()))
+    header, _, tail = str(info.value).partition("\n")
+    assert header == "style_esp: pdb2pqr30 timed out"
+    assert tail.splitlines() == ([f"out{i}" for i in range(1, 16)] + [f"err{i}" for i in range(1, 16)])[-20:]
+    # The 0.5 s wait and the 5 s drain of the pipes the detached child holds, then the call returns.
+    assert elapsed < 10
+    assert dict(stub.objects) == before
+    assert m.read_record(stub) == record
+    assert len(made) == 1
+    assert not Path(made[0]).exists()
 
 
 def test_apbs_failure_reports_tail_and_leaves_nothing(monkeypatch, tmp_path):
