@@ -19,6 +19,7 @@ INTERACTIONS = ROOT / "skills" / "highlighting-interactions" / "scripts" / "pymo
 HSG = DATA / "1hsg.cif"
 M17 = DATA / "1m17.cif.gz"
 T35 = DATA / "5t35.cif.gz"
+DA_TS = DATA / "da_ts.xyz"
 
 # Shared setup for every probe script. ``prep`` builds the using-pymol scene (skills/using-pymol/SKILL.md,
 # The display recipe) with the ligand residue name as a parameter, and shows the waters so that
@@ -32,6 +33,7 @@ OUT = os.environ["TMPDIR"]
 HSG = {str(HSG)!r}
 M17 = {str(M17)!r}
 T35 = {str(T35)!r}
+DA_TS = {str(DA_TS)!r}
 cmd.run({str(SCRIPT)!r})
 cmd.run({str(INTERACTIONS)!r})
 style_reset = cmd.keyword["style_reset"][0]
@@ -46,6 +48,9 @@ style_ligand = cmd.keyword["style_ligand"][0]
 style_complex = cmd.keyword["style_complex"][0]
 style_surface = cmd.keyword["style_surface"][0]
 style_esp = cmd.keyword["style_esp"][0]
+style_ts = cmd.keyword["style_ts"][0]
+ts_bond = cmd.keyword["ts_bond"][0]
+ts_relabel = cmd.keyword["ts_relabel"][0]
 interactions = cmd.keyword["interactions"][0]
 interactions_clear = cmd.keyword["interactions_clear"][0]
 G = style_reset.__globals__
@@ -1129,3 +1134,103 @@ def test_esp_rerun_is_refused_once_the_previous_map_is_deleted(tmp_path: Path) -
     assert r["same_record"], r
     assert r["names"] == r["before_names"] == ["m17", "m17_esp_ramp", "m17_surf", "pot2"], r
     assert r["surface_color"] == "m17_esp_ramp", r
+
+
+# --- Transition states ----------------------------------------------------------------------------
+
+BODY_TS = """
+cmd.load(DA_TS, "ts")
+vdw_before = {}
+cmd.iterate("ts", "vdw_before.setdefault(elem, vdw)", space={"vdw_before": vdw_before})
+
+
+def vdw_by_element():
+    seen = {}
+    cmd.iterate("ts", "seen.setdefault(elem, round(vdw, 3))", space={"seen": seen})
+    return seen
+
+
+style_ts("ts")
+vdw_after_ts = vdw_by_element()
+for first, second in ((1, 5), (4, 6)):
+    ts_bond(f"ts and index {first}", f"ts and index {second}")
+objects_after_bonds = sorted(cmd.get_names("all"))
+style_reset()
+emit({
+    "vdw_before": {k: round(v, 3) for k, v in vdw_before.items()},
+    "vdw_after_ts": vdw_after_ts,
+    "objects_after_bonds": objects_after_bonds,
+    "vdw_after_reset": vdw_by_element(),
+    "objects_after_reset": sorted(cmd.get_names("all")),
+})
+"""
+
+
+def test_ts_scene_and_reset(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_TS)
+    assert r["vdw_after_ts"]["C"] == 1.7, r
+    assert r["objects_after_bonds"] == ["ts", "ts_ts", "ts_ts_1", "ts_ts_2"], r
+    assert r["vdw_after_reset"] == {k: round(v, 3) for k, v in r["vdw_before"].items()}, r
+    assert r["objects_after_reset"] == ["ts"], r
+
+
+BODY_LABEL = """
+cmd.load(DA_TS, "ts")
+cmd.orient("ts")
+name = ts_bond("ts and index 1", "ts and index 5")
+x, y, z = (float(v) for v in cmd.get("label_position", name).strip("[]() ").split(","))
+emit({"length": (x * x + y * y) ** 0.5, "z": z})
+"""
+
+
+def test_label_position_is_a_screen_offset(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_LABEL)
+    assert r["length"] == pytest.approx(1.5, abs=0.01), r
+    assert r["z"] == 0.0, r
+
+
+BODY_ELEMENTS = """
+G["define_colours"](cmd)
+mismatches = []
+expected = {}
+for elem in ("Fe", "Se", "Mg"):
+    cmd.pseudoatom(f"clean_{elem}", elem=elem)
+    cmd.color("atomic", f"clean_{elem}")
+    colour = []
+    cmd.iterate(f"clean_{elem}", "colour.append(color)", space={"colour": colour})
+    atomic = tuple(round(c, 3) for c in cmd.get_color_tuple(colour[0]))
+    ours = tuple(round(c, 3) for c in cmd.get_color_tuple(f"hp_st_el_{elem}"))
+    if atomic != ours:
+        mismatches.append([elem, atomic, ours])
+emit({"mismatches": mismatches})
+"""
+
+
+def test_element_colours_match_clean_pymol(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_ELEMENTS)
+    assert r["mismatches"] == [], r
+
+
+BODY_KEEP = """
+cmd.load(DA_TS, "ts")
+
+
+def shown():
+    rows = {}
+    cmd.iterate("ts and hydro", "rows[index] = bool(reps)", space={"rows": rows})
+    return rows
+
+
+style_ts("ts", hydrogens="key")
+hidden_all = shown()
+style_ts("ts", hydrogens="key", keep="ts and index 18")
+emit({"hidden_all": hidden_all, "kept": shown(), "n_hydrogens": cmd.count_atoms("ts and hydro")})
+"""
+
+
+def test_style_ts_keep_shows_the_named_hydrogens(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_KEEP)
+    # Every hydrogen of da_ts.xyz sits on carbon, so hydrogens=key hides all ten.
+    assert r["n_hydrogens"] == 10, r
+    assert not any(r["hidden_all"].values()), r
+    assert [i for i, on in r["kept"].items() if on] == ["18"], r
