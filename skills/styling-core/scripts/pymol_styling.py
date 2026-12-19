@@ -722,10 +722,14 @@ class Transaction:
             return
         del _ACTIVE[id(self.cmd)]
         if exc is None:
-            write_record(self.cmd, self.record)
-            for callback in self._commit:
-                callback()
-            return
+            try:
+                write_record(self.cmd, self.record)
+            except Exception as write_error:  # noqa: BLE001  # a record that cannot be saved is a failed command
+                exc = write_error
+            else:
+                for callback in self._commit:
+                    callback()
+                return
         failures: list[str] = []
         for undo in reversed(self._undo):
             try:
@@ -734,6 +738,8 @@ class Transaction:
                 failures.append(str(undo_error))
         if failures:
             raise CmdException(f"{exc}; undoing it failed: {'; '.join(failures)}") from exc
+        if isinstance(exc, BaseException) and exc_type is None:
+            raise exc
 
     def add_undo(self, fn: Callable[[], None]) -> None:
         """Run ``fn`` if the outermost transaction fails, after the undos registered later.
@@ -3240,11 +3246,16 @@ def _ts_pair_name(cmd: Any, record: dict[str, Any], obj: str, command: str, base
     return derived_name(cmd, base, f"ts_{n}")
 
 
-def _drop_empty_ts_groups(cmd: Any, record: dict[str, Any], obj: str, keep: str) -> None:  # noqa: ANN401
-    """Delete the owned pair groups of ``obj`` other than ``keep`` that hold no pair any more.
+def _forget_empty_ts_groups(cmd: Any, record: dict[str, Any], obj: str, keep: str) -> list[str]:  # noqa: ANN401
+    """Drop the record entries of ``obj``'s pair groups other than ``keep`` that hold no pair any more.
 
-    A backup of a replaced pair object does not count as a member: it is deleted on commit.
+    A backup of a replaced pair object does not count as a member: it is deleted on commit. Only
+    the record changes here, so a failed transaction restores it by discarding the record; the
+    caller deletes the returned groups once the transaction has committed.
+
+    :returns: The names of the groups whose entries were dropped.
     """
+    forgotten: list[str] = []
     for name, entry in list(record["owned"].items()):
         if name == keep or entry["target"] != obj or not entry["command"].startswith(f"{_TS_GROUP}:"):
             continue
@@ -3252,8 +3263,19 @@ def _drop_empty_ts_groups(cmd: Any, record: dict[str, Any], obj: str, keep: str)
             continue
         if any(not m.startswith(_BACKUP_PREFIX) for m in _group_members(cmd, name)):
             continue
-        _delete_outputs(cmd, [name])
         del record["owned"][name]
+        forgotten.append(name)
+    return forgotten
+
+
+def _delete_forgotten_groups(cmd: Any, names: Sequence[str]) -> None:  # noqa: ANN401
+    """Delete groups whose ownership entries were dropped, unless one exists again with a member."""
+    for name in names:
+        if name not in cmd.get_names("all") or cmd.get_type(name) != "object:group":
+            continue
+        if any(not m.startswith(_BACKUP_PREFIX) for m in _group_members(cmd, name)):
+            continue
+        _delete_outputs(cmd, [name])
 
 
 def ts_bond(  # noqa: PLR0917  # PyMOL passes command arguments positionally
@@ -3340,8 +3362,11 @@ def ts_bond(  # noqa: PLR0917  # PyMOL passes command arguments positionally
         for stale in [n for n, ids in pairs.items() if ids == [low, high]]:
             del pairs[stale]
         pairs[pair] = [low, high]
-        # Last, so that nothing after a deletion can fail and leave the old group half-removed.
-        _drop_empty_ts_groups(cmd, record, obj, group)
+        # The record entry goes now, where a failure discards it with the rest of the record. The
+        # PyMOL group is deleted only once the outermost transaction has written the record, so an
+        # undo never has to recreate a group; the callback skips a group that has gained a member.
+        emptied = _forget_empty_ts_groups(cmd, record, obj, group)
+        tx.on_commit(functools.partial(_delete_forgotten_groups, cmd, emptied))
     return pair
 
 

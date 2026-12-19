@@ -477,6 +477,47 @@ def test_a_pair_rerun_under_another_base_moves_and_leaves_no_empty_group(monkeyp
     assert record["objects"]["ts"]["bonds"] == [[1, 2, 2]]
 
 
+def _drawn_under_the_default_base(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2)])
+    m.ts_bond("ts and index 1", "ts and index 2")
+    return m, stub, m.read_record(stub), set(stub.objects), dict(stub.groups)
+
+
+def _fail_the_record_write(monkeypatch, m):
+    def write(cmd, record):
+        raise m.CmdException("injected record failure")
+
+    monkeypatch.setattr(m, "write_record", write)
+
+
+def test_a_failed_cross_base_move_keeps_the_old_group_and_pair(monkeypatch):
+    m, stub, before, objects, groups = _drawn_under_the_default_base(monkeypatch)
+    _fail_the_record_write(monkeypatch, m)
+    with pytest.raises(m.CmdException, match="injected record failure"):
+        m.ts_bond("ts and index 1", "ts and index 2", name="fig")
+    assert set(stub.objects) == objects
+    assert stub.groups == groups == {"ts_ts_1": "ts_ts"}
+    assert not any(n.startswith("fig") for n in stub.objects)
+    assert stub.bonds == set()
+    monkeypatch.undo()
+    assert m.read_record(stub) == before
+
+
+def test_a_cross_base_move_in_a_failed_outer_transaction_is_undone(monkeypatch):
+    m, stub, before, objects, groups = _drawn_under_the_default_base(monkeypatch)
+
+    def outer():
+        with m.Transaction(stub):
+            assert m.ts_bond("ts and index 1", "ts and index 2", name="fig") == "fig_ts_1"
+            raise RuntimeError("outer failure")
+
+    with pytest.raises(RuntimeError, match="outer"):
+        outer()
+    assert set(stub.objects) == objects
+    assert stub.groups == groups
+    assert m.read_record(stub) == before
+
+
 def test_a_move_keeps_the_old_group_while_it_still_has_pairs(monkeypatch):
     m, stub = ts_stub(monkeypatch)
     m.ts_bond("ts and index 1", "ts and index 5")
