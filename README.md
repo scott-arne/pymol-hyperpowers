@@ -60,6 +60,28 @@ Codex and Antigravity read personal skills from `~/.agents/skills/`; link the sk
 
 `skills/highlighting-interactions/SKILL.md` tells an agent how to find, grade and draw the interactions between a ligand and its site, such as hydrogen bonds, salt bridges and pi stacking, in Maestro's colours, with the Poor ones hidden. It ships its own script, `scripts/pymol_interactions.py`, which runs inside PyMOL. Like using-pymol, it is not part of the Python package, and the Claude Code plugin carries it. For Codex and Antigravity, link it with `ln -s /path/to/pymol-hyperpowers/skills/highlighting-interactions ~/.agents/skills/highlighting-interactions`.
 
+### The styling skills
+
+Six skills, in `skills/`, tell an agent how to make publication figures in PyMOL:
+
+- `styling-core`: scene presets, chain palettes, colour-blind-safe colours, framing, journal figure sizes, outlines, ray tracing and focal blur.
+- `styling-complexes`: protein-ligand complex figures, such as binding-site and pocket views, ligand close-ups, bridging waters and aligned series.
+- `styling-surfaces`: molecular surfaces, carved pockets, hydrophobicity colouring, electrostatic potential and ambient occlusion.
+- `styling-transition-states`: transition-state and reaction-mechanism figures, with forming and breaking bonds and CYLview or HoukMol style balls and sticks.
+- `styling-lattices`: crystal packing, symmetry mates, the unit cell and the interfaces between molecules of a lattice.
+- `styling-illustrative`: graphical abstracts, TOC graphics, Goodsell and toon looks, and large assemblies drawn as spheres or surfaces.
+
+The shared script is `skills/styling-core/scripts/pymol_styling.py`. It runs inside PyMOL (`run <path>`), and the other styling skills load it from there. Like the other skills, these are not part of the Python package, and the Claude Code plugin carries them. For Codex and Antigravity, link each skill directory:
+
+```bash
+ln -s /path/to/pymol-hyperpowers/skills/styling-core ~/.agents/skills/styling-core
+ln -s /path/to/pymol-hyperpowers/skills/styling-complexes ~/.agents/skills/styling-complexes
+ln -s /path/to/pymol-hyperpowers/skills/styling-surfaces ~/.agents/skills/styling-surfaces
+ln -s /path/to/pymol-hyperpowers/skills/styling-transition-states ~/.agents/skills/styling-transition-states
+ln -s /path/to/pymol-hyperpowers/skills/styling-lattices ~/.agents/skills/styling-lattices
+ln -s /path/to/pymol-hyperpowers/skills/styling-illustrative ~/.agents/skills/styling-illustrative
+```
+
 ### Agents running without prompts
 
 `codex exec` and `agy -p` cannot ask you to approve a tool call, so a pymol tool that needs approval fails instead of running. Approve the pymol tools beforehand. This includes `run`, which executes arbitrary Python inside PyMOL with your permissions.

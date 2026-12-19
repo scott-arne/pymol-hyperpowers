@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "pymol-hyperpowers",
-      "description": "Display conventions for PyMOL scenes driven through the pymol-hyperpowers MCP server.",
+      "description": "Display conventions for PyMOL scenes driven through the pymol-hyperpowers MCP server, and publication styling.",
       "author": {
         "name": "Scott Arne Johnson",
         "email": "scott.johnson@bms.com"

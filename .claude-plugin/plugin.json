@@ -4,5 +4,5 @@
     "name": "Scott Arne Johnson",
     "email": "scott.johnson@bms.com"
   },
-  "description": "Display conventions for PyMOL scenes driven through the pymol-hyperpowers MCP server: bond orders, polar hydrogens, side chains attached to the cartoon, and interactions drawn from hydrogens, plus a classifier that finds, grades and draws interactions in Maestro's colours."
+  "description": "Display conventions for PyMOL scenes driven through the pymol-hyperpowers MCP server: bond orders, polar hydrogens, side chains attached to the cartoon, and interactions drawn from hydrogens, plus a classifier that finds, grades and draws interactions in Maestro's colours, and publication styling: scene presets, palettes, framing, surfaces, electrostatics, transition states and crystal lattices."
 }
