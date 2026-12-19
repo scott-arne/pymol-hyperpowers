@@ -128,7 +128,7 @@ The record stores the name of the preset last applied; `style_render outline=aut
 
 ### Palettes: `style_chains <obj>, palette=Light` and `style_ligand <sel>, accent=, radius=0.22`
 
-`style_chains` colours each chain of `<obj>` with the next palette colour, in the order below, and colours carbons, the cartoon and the surface alike. More chains than colours cycle the palette and print a warning naming the repeated chains.
+`style_chains` colours each chain of `<obj>` with the next palette colour, in the order below, and colours carbons, the cartoon and the surface alike. More chains than colours cycle the palette and print a warning naming the repeated chains. Unless `quiet=1`, the summary line lists each chain with its colour (`style_chains: coloured 4 chains of hhb: A hp_st_light_1, B hp_st_light_2, ...`), so an agent working through printed output alone can use the colours (Task 22 Codex gate, 2026-12-19).
 
 | Palette | Colours, in order |
 |---|---|
