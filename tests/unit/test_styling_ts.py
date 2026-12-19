@@ -1,7 +1,13 @@
 """Tests for the Bondi radii, the element colours, style_ts, ts_bond and ts_relabel."""
 
+import ast
+import sys
+import types
+
 import pytest
 
+from support.interactions import SCRIPT_PATH as INTERACTIONS_PATH
+from support.styling import SCRIPT_PATH as STYLING_PATH
 from support.styling import StubCmd, install_stub, load_script
 
 HYDROGENS = "(ts) and hydro"
@@ -79,6 +85,34 @@ def test_bondi_table():
         1.39,
     )
     assert m.bondi_radius("CL") == m.bondi_radius("Cl") == 1.75
+
+
+def top_level_names(path):
+    names = set()
+    for node in ast.parse(path.read_text()).body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
+def test_scripts_share_no_top_level_name_but_identical_ones():
+    # PyMOL ``run`` loads every script into one namespace, so a shared name is overwritten by the
+    # script run last; these two hold identical values in both scripts.
+    shared = top_level_names(STYLING_PATH) & top_level_names(INTERACTIONS_PATH)
+    assert shared <= {"Vec", "_PROBE_VALUES"}
+
+
+@pytest.mark.parametrize("paths", [(STYLING_PATH, INTERACTIONS_PATH), (INTERACTIONS_PATH, STYLING_PATH)])
+def test_bondi_radius_survives_both_scripts_in_one_namespace(monkeypatch, paths):
+    shared = types.ModuleType("pymol_shared_namespace")
+    monkeypatch.setitem(sys.modules, shared.__name__, shared)
+    for path in paths:
+        exec(compile(path.read_text(), str(path), "exec"), shared.__dict__)  # noqa: S102
+    assert shared.bondi_radius("C") == 1.70
 
 
 def test_element_colours_are_reserved_and_fixed_ones_match_spec():

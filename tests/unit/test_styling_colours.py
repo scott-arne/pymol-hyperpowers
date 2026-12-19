@@ -87,14 +87,14 @@ def test_define_colours_passes_float_lists():
 
 
 @pytest.mark.parametrize(("value", "expected"), [("0", False), ("1", True), (1, True)])
-def test_parse_flag(value, expected):
-    assert load_script().parse_flag(value, "ortho") is expected
+def test_parse_switch(value, expected):
+    assert load_script().parse_switch(value, "ortho") is expected
 
 
 def test_parse_errors_name_the_argument():
     m = load_script()
     with pytest.raises(m.CmdException, match="ortho"):
-        m.parse_flag("yes", "ortho")
+        m.parse_switch("yes", "ortho")
     with pytest.raises(m.CmdException, match="samples"):
         m.parse_number("1", "samples", low=2)
     with pytest.raises(m.CmdException, match=r"mode.*site, overview"):

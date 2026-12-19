@@ -54,7 +54,7 @@ _ACCENT_HEX = ("#009E73", "#E69F00", "#0072B2", "#D55E00", "#CC79A7", "#56B4E9",
 
 # Bondi van der Waals radii in angstroms, the table in pretty.py. Elements it lacks get
 # ``BONDI_DEFAULT`` through ``bondi_radius``.
-BONDI: dict[str, float] = {
+BONDI_RADII: dict[str, float] = {
     "H": 1.20, "C": 1.70, "N": 1.55, "O": 1.52, "F": 1.47, "P": 1.80, "S": 1.80, "Cl": 1.75, "Br": 1.85,
     "I": 1.98, "Ar": 1.88, "As": 1.85, "Cd": 1.58, "Cu": 1.40, "Ga": 1.87, "Au": 1.66, "He": 1.40, "In": 1.93,
     "Kr": 2.02, "Pb": 2.02, "Li": 1.82, "Mg": 1.73, "Hg": 1.55, "Ne": 1.54, "Ni": 1.63, "Pd": 1.63, "Pt": 1.72,
@@ -144,7 +144,7 @@ ELEMENT_RGB: dict[str, RGB] = {
 
 
 def element_symbol(elem: str) -> str:
-    """Return an element symbol in its usual case, as ``ELEMENT_RGB`` and ``BONDI`` key it.
+    """Return an element symbol in its usual case, as ``ELEMENT_RGB`` and ``BONDI_RADII`` key it.
 
     :param elem: An atom's ``elem``, in any case.
     :returns: The symbol, such as ``Cl``.
@@ -157,9 +157,9 @@ def bondi_radius(elem: str) -> float:
     """Return an element's Bondi van der Waals radius.
 
     :param elem: An atom's ``elem``, in any case.
-    :returns: The radius in angstroms; ``BONDI_DEFAULT`` for an element not in ``BONDI``.
+    :returns: The radius in angstroms; ``BONDI_DEFAULT`` for an element not in ``BONDI_RADII``.
     """
-    return BONDI.get(element_symbol(elem), BONDI_DEFAULT)
+    return BONDI_RADII.get(element_symbol(elem), BONDI_DEFAULT)
 
 
 def _build_colours() -> tuple[dict[str, RGB], dict[str, tuple[str, ...]]]:
@@ -290,7 +290,7 @@ def define_colours(cmd: Any) -> None:  # noqa: ANN401  # the real cmd module and
         cmd.set_color(name, [float(c) for c in rgb])
 
 
-def parse_flag(value: object, name: str) -> bool:
+def parse_switch(value: object, name: str) -> bool:
     """Read a 0/1 command argument.
 
     :param value: ``0``, ``1``, ``"0"`` or ``"1"``.
@@ -1401,7 +1401,7 @@ def style_reset(quiet: str = "0") -> None:
     """
     cmd = _cmd()
     ensure_session(cmd)
-    silent = parse_flag(quiet, "quiet")
+    silent = parse_switch(quiet, "quiet")
     record = read_record(cmd)
     copies = copied_atom_records(cmd, record)
     if _is_empty(record) and not copies:
@@ -1435,7 +1435,7 @@ def style_clear(obj: str, quiet: str = "0") -> None:
     """
     cmd = _cmd()
     ensure_session(cmd)
-    silent = parse_flag(quiet, "quiet")
+    silent = parse_switch(quiet, "quiet")
     name = str(obj).strip()
     record = read_record(cmd)
     has_outputs = any(entry["target"] == name for entry in record["owned"].values())
@@ -1805,7 +1805,7 @@ def style_frame(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     pad = parse_number(buffer, "buffer", 0)
     w = parse_number(width, "width", 1)
     h = parse_number(height, "height", 1)
-    silent = parse_flag(quiet, "quiet")
+    silent = parse_switch(quiet, "quiet")
     around = context.strip() or (
         "polymer and name N+CA+C+O and "
         f"(byres (polymer within 12 of ({focus}))) and not (byres (polymer within 4 of ({focus})))"
@@ -2049,7 +2049,7 @@ def style_render(  # noqa: PLR0917  # PyMOL passes command arguments positionall
     cmd = _cmd()
     ensure_session(cmd)
     resolution = parse_number(dpi, "dpi", 1)
-    clear = parse_flag(transparent, "transparent")
+    clear = parse_switch(transparent, "transparent")
     fixed_gain = _outline_override(outline)
     w, h = render_size(size, width, height, resolution, _window_aspect(cmd))
     scale = image_scale(abs(cmd.get_view()[11]), float(cmd.get("field_of_view")), h)
@@ -2122,7 +2122,7 @@ def style_blur(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     count = int(_whole_pixels(parse_number(samples, "samples", 2), "samples"))
     spread = parse_number(aperture, "aperture", 0)
     limit = parse_number(budget, "budget", 0)
-    draft = parse_flag(preview, "preview")
+    draft = parse_switch(preview, "preview")
     window_w, window_h = cmd.get_viewport()
     w = int(_whole_pixels(parse_number(width, "width", 1), "width")) if width.strip() else window_w
     h = int(_whole_pixels(parse_number(height, "height", 1), "height")) if height.strip() else window_h
@@ -2256,9 +2256,9 @@ def style_scene(preset: str = "publication", ortho: str = "0", fov: str = "20", 
     cmd = _cmd()
     ensure_session(cmd)
     name = parse_choice(preset, "preset", _PRESET_NAMES)
-    use_ortho = parse_flag(ortho, "ortho")
+    use_ortho = parse_switch(ortho, "ortho")
     angle = parse_number(fov, "fov", 1, 179)
-    silent = parse_flag(quiet, "quiet")
+    silent = parse_switch(quiet, "quiet")
     define_colours(cmd)
     with Transaction(cmd) as tx:
         for key, value in preset_settings(name, use_ortho, angle).items():
@@ -2287,7 +2287,7 @@ def style_chains(obj: str, palette: str = "Light", quiet: str = "0") -> dict[str
     target = str(obj).strip()
     require_molecule(cmd, target)
     palette_names(palette)
-    silent = parse_flag(quiet, "quiet")
+    silent = parse_switch(quiet, "quiet")
     chains = list(cmd.get_chains(f"({target})"))
     if not chains:
         raise CmdException(f"obj matches no atoms: {target}")
@@ -2324,7 +2324,7 @@ def style_ligand(selection: str, accent: str = "", radius: str = "0.22", quiet: 
     r = parse_number(radius, "radius")
     if r <= 0:
         raise CmdException(f"radius must be a number > 0, not {radius!r}")
-    silent = parse_flag(quiet, "quiet")
+    silent = parse_switch(quiet, "quiet")
     if cmd.count_atoms(sel) == 0:
         raise CmdException(f"selection matches no atoms: {selection}")
     with Transaction(cmd) as tx:
@@ -2453,11 +2453,11 @@ def style_complex(  # noqa: PLR0917  # PyMOL passes command arguments positional
     if not ligand:
         raise CmdException("lig must not be empty")
     pocket = str(site).strip() or f"byres (polymer.protein within 4 of ({ligand})) and not ({ligand})"
-    by_chain = parse_flag(chains, "chains")
+    by_chain = parse_switch(chains, "chains")
     palette_names(palette)
     fixed = _parse_transparency(transparency)
-    do_frame = parse_flag(frame, "frame")
-    silent = parse_flag(quiet, "quiet")
+    do_frame = parse_switch(frame, "frame")
+    silent = parse_switch(quiet, "quiet")
     obj = single_object(cmd, ligand, "lig")
     if cmd.count_atoms(f"({pocket})") == 0:
         raise CmdException(f"site selects no atoms: {pocket}")
@@ -2601,7 +2601,7 @@ def style_surface(  # noqa: PLR0917  # PyMOL passes command arguments positional
         raise CmdException(f"cutoff must be a number > 0, not {cutoff!r}")
     scale = parse_number(ao, "ao", low=0)
     alpha = parse_number(transparency, "transparency", 0, 1)
-    pockets = parse_flag(cavities, "cavities")
+    pockets = parse_switch(cavities, "cavities")
     ligand_sel = str(ligand).strip()
     for argument, selection in (("carve", carve_sel), ("ligand", ligand_sel)):
         if selection and cmd.count_atoms(f"({selection})") == 0:
@@ -2988,7 +2988,7 @@ def style_grid(objs: str, chains: str = "0") -> None:
     names = list(dict.fromkeys(str(objs).split()))
     if not names:
         raise CmdException("objs must name at least one object")
-    by_chain = parse_flag(chains, "chains")
+    by_chain = parse_switch(chains, "chains")
     for name in names:
         require_molecule(cmd, name)
     with Transaction(cmd) as tx:
@@ -3050,7 +3050,7 @@ def style_ts(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     mode = parse_choice(hydrogens, "hydrogens", ("all", "key"))
     keep_sel = str(keep).strip()
     bond_mode = parse_choice(bonds, "bonds", ("uniform", "element"))
-    shell = parse_flag(vdw_shell, "vdw_shell")
+    shell = parse_switch(vdw_shell, "vdw_shell")
     if keep_sel and mode != "key":
         raise CmdException("keep applies only with hydrogens=key")
     if keep_sel and cmd.count_atoms(f"({target}) and ({keep_sel})") == 0:
@@ -3248,8 +3248,8 @@ def ts_bond(a1: str, a2: str, kind: str = "forming", colour: str = "0", label: s
     cmd = _cmd()
     ensure_session(cmd)
     bond_kind = parse_choice(kind, "kind", _TS_KINDS)
-    coloured = parse_flag(colour, "colour")
-    labelled = parse_flag(label, "label")
+    coloured = parse_switch(colour, "colour")
+    labelled = parse_switch(label, "label")
     sel1, sel2 = str(a1).strip(), str(a2).strip()
     obj, first = _ts_atom(cmd, sel1, "a1")
     other, second = _ts_atom(cmd, sel2, "a2")
