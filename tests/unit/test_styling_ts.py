@@ -502,6 +502,28 @@ def test_reset_restores_the_recorded_order_of_a_pair_bonded_again_at_another_ord
     assert stub.bonds == {("ts", 1, 2, 2)}
 
 
+def test_a_pair_removed_twice_resets_to_its_original_order(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2)])
+    m.ts_bond("ts and index 1", "ts and index 2")
+    stub.bonds.add(("ts", 1, 2, 1))
+    m.ts_bond("ts and index 2", "ts and index 1")
+    assert stub.bonds == set()
+    assert m.read_record(stub)["objects"]["ts"]["bonds"] == [[1, 2, 2]]
+    m.style_reset(quiet="1")
+    assert stub.bonds == {("ts", 1, 2, 2)}
+
+
+def test_a_failed_second_removal_rolls_back_to_the_bond_that_call_removed(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2)])
+    m.ts_bond("ts and index 1", "ts and index 2")
+    stub.bonds.add(("ts", 1, 2, 1))
+    stub.fail["distance"] = 2
+    with pytest.raises(m.CmdException, match="injected distance failure"):
+        m.ts_bond("ts and index 1", "ts and index 2", colour="1")
+    assert stub.bonds == {("ts", 1, 2, 1)}
+    assert m.read_record(stub)["objects"]["ts"]["bonds"] == [[1, 2, 2]]
+
+
 def test_ts_relabel_follows_the_view(monkeypatch):
     m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 1)])
     m.ts_bond("ts and index 1", "ts and index 5")

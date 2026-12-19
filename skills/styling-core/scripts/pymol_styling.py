@@ -911,13 +911,19 @@ class Transaction:
     def record_bond(self, obj: str, id1: int, id2: int, order: int) -> None:
         """Record a bond the caller is about to remove, so that reset and rollback put it back.
 
+        Only the first removal of a pair is kept as the durable record, because that is the bond
+        from before styling, which reset must restore. A later removal of the same pair, such as a
+        bond the user made in between, only registers an undo for this call's rollback.
+
         :param obj: The object holding both atoms.
         :param id1: The first atom's ``ID``.
         :param id2: The second atom's ``ID``.
         :param order: The bond order.
         """
         cmd = self.cmd
-        self._object(obj).setdefault("bonds", []).append([int(id1), int(id2), int(order)])
+        bonds = self._object(obj).setdefault("bonds", [])
+        if not any({a, b} == {int(id1), int(id2)} for a, b, _ in bonds):
+            bonds.append([int(id1), int(id2), int(order)])
         self.add_undo(lambda: _restore_bond(cmd, obj, id1, id2, order))
 
 
