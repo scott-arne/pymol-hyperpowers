@@ -400,14 +400,24 @@ def ensure_session(cmd: Any) -> bool:  # noqa: ANN401
     """Start an empty record when the session was reinitialized after the record was written.
 
     ``reinitialize`` deletes every object and every ``hp_st_`` colour but leaves
-    ``cmd._pymol.session``, so a missing colour means the record describes objects that are gone.
-    Loading a .pse brings back both its colours and its record, so a loaded session keeps its record.
-    Once the colours are defined again, later calls in the same command change nothing.
+    ``cmd._pymol.session``, so a session with none of the colours defined holds a record that
+    describes objects that are gone. Measured in PyMOL 3.2, it leaves no colour behind.
+    Loading a .pse brings back both its colours and its record. A .pse saved by an older version
+    of this script has its record but only the colours that version defined, so a session with
+    some colours defined and some missing is an upgrade: the missing ones are defined and the
+    record is kept, so ``style_reset`` still undoes the earlier styling.
+    Once the colours are defined, later calls in the same command change nothing.
 
     :param cmd: The PyMOL command module.
-    :returns: ``True`` when a colour was missing and the colours and an empty record were written.
+    :returns: ``True`` when no colour was defined and the colours and an empty record were written.
+        ``False`` when the record was left alone, whether or not missing colours were defined.
     """
-    if all(cmd.get_color_index(name) != -1 for name in COLOURS):
+    missing = [name for name in COLOURS if cmd.get_color_index(name) == -1]
+    if not missing:
+        return False
+    if len(missing) < len(COLOURS):
+        for name in missing:
+            cmd.set_color(name, [float(c) for c in COLOURS[name]])
         return False
     define_colours(cmd)
     write_record(cmd, _empty_record())

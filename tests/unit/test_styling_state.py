@@ -270,11 +270,12 @@ def test_present_colours_keep_the_record(monkeypatch):
     assert not [c for c in stub.calls if c[0] == "set_color"]
 
 
-def test_a_missing_colour_redefines_them_and_empties_the_record(monkeypatch):
+def test_reinitialize_redefines_the_colours_and_empties_the_record(monkeypatch):
     m, stub = setup(monkeypatch, settings={"ambient": 0.14})
     with m.Transaction(stub) as tx:
         tx.set_global("ambient", 0.45)
-    del stub.colors["hp_st_accent_3"]
+    # reinitialize leaves no hp_st_ colour defined.
+    stub.colors.clear()
     assert m.ensure_session(stub) is True
     assert set(m.COLOURS) <= set(stub.colors)
     assert stub._pymol.session.hp_styling == {
@@ -285,6 +286,24 @@ def test_a_missing_colour_redefines_them_and_empties_the_record(monkeypatch):
         "preset": None,
         "accents": {},
     }
+
+
+def test_a_colour_set_upgrade_keeps_the_record(monkeypatch):
+    m, stub = setup(monkeypatch, settings={"ambient": 0.14})
+    with m.Transaction(stub) as tx:
+        tx.set_global("ambient", 0.45)
+    before = m.read_record(stub)
+    assert before["baseline"]
+    # A .pse saved before the element colours existed has the record and only the older colours.
+    for name in [n for n in m.COLOURS if n.startswith("hp_st_el_")]:
+        del stub.colors[name]
+    assert any(n.startswith("hp_st_el_") for n in m.COLOURS)
+    assert m.ensure_session(stub) is False
+    assert m.read_record(stub) == before
+    assert set(m.COLOURS) <= set(stub.colors)
+    defined = [c[1][0] for c in stub.calls if c[0] == "set_color"]
+    assert defined
+    assert all(n.startswith("hp_st_el_") for n in defined)
 
 
 COMMANDS = {
