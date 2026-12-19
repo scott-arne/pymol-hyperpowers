@@ -283,14 +283,14 @@ Input: an XYZ or SDF file loaded with `load`. PyMOL guesses bonds from distances
 - Colours: C `hp_st_gray70`, H `hp_st_white`, every other element `hp_st_el_<symbol>` (Colours table).
 - `valence 0` on the object; the skill tells the agent to run `style_scene` with `ortho=1`.
 - `hydrogens=key, keep=<sel>` hides hydrogens on carbon except those in `keep` (the transferring H, stereocentre H, H in a key steric contact); `all` shows every hydrogen.
-- `vdw_shell=1` creates `<obj>_vdw`, a copy shown as full Bondi spheres at `sphere_transparency 0.7`, replacing `pretty.py`'s `Add_VDW`.
+- `vdw_shell=1` creates `<obj>_vdw`, a copy shown as full Bondi spheres at `sphere_transparency 0.7`, replacing `pretty.py`'s `Add_VDW`. The shell shows every hydrogen whatever `hydrogens` says, because it draws the molecule's van der Waals envelope (decided at the Stage 3 gallery).
 
-### `ts_bond <a1>, <a2>, kind=forming, colour=0, label=1`
+### `ts_bond <a1>, <a2>, kind=forming, colour=0, label=1, name=`
 
 - Each argument must select one atom, and both atoms must be in the same object; otherwise the command raises an error naming the selection.
 - If PyMOL bonded the pair, the bond is removed and recorded.
-- Creates a distance object `<obj>_ts_<n>` in the owned group `<obj>_ts`, with `<n>` the next free integer: `dash_radius 0.06`, `dash_length 0.18`, `dash_gap 0.16`, colour `hp_st_gray25`. With `colour=1`, forming bonds are `hp_st_ts_forming` (Okabe-Ito blue) and breaking bonds `hp_st_ts_breaking` (vermillion). Running `ts_bond` again on the same pair replaces that pair's object. `pretty.py`'s `dash_gap 0.01` drew forming bonds as solid lines.
-- With `label=1`: two decimals (`label_distance_digits 2`), `label_font_id 7`, `label_size 22`, `hp_st_black` with an `hp_st_white` outline, and `label_position` offset about 1.5 Å perpendicular to the bond on screen, on the side away from the molecule's projected centre.
+- Creates a distance object `<obj>_ts_<n>` in the owned group `<obj>_ts`, with `<n>` the next free integer: `dash_radius 0.06`, `dash_length 0.18`, `dash_gap 0.16`, colour `hp_st_gray25`. With `colour=1`, forming bonds are `hp_st_ts_forming` (Okabe-Ito blue) and breaking bonds `hp_st_ts_breaking` (vermillion). Running `ts_bond` again on the same pair replaces that pair's object. `name=` replaces `<obj>` in both derived names (`<name>_ts`, `<name>_ts_<n>`), as for the other creating commands. `pretty.py`'s `dash_gap 0.01` drew forming bonds as solid lines.
+- With `label=1`: two decimals (`label_distance_digits 2`), `label_font_id 7`, `label_size 22`, `hp_st_black` with an `hp_st_white` outline, and `label_position` offset about 1.5 Å perpendicular to the bond on screen, on the side away from the molecule's projected centre, at depth 1.75 (PyMOL's default label z), so a label is drawn in front of an atom rather than hidden behind it (decided at the Stage 3 gallery).
 
 ### `ts_relabel <obj>`
 

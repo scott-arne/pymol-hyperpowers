@@ -1467,6 +1467,11 @@ git commit -m "Add the styling-transition-states skill with live tests"
 - [ ] **Step 2: Render the gallery** of `da_ts.xyz`: `bonds=uniform` and `bonds=element`, `colour=0` and `colour=1`, labels on, `vdw_shell=1`, and a `style_blur` version. Show it in the companion with the URL.
 - [ ] **Step 3: Wait for the user's approval.** Requested changes become fix tasks before Stage 4.
 
+- Correction (2026-12-18), from the stage 3 gallery. The user approved the look and asked for these changes before Stage 4, made by one implementer in a lane worktree with the usual task review and Codex gate (run at standard: the fixes change code):
+  1. `ts_bond` and `ts_relabel` set `label_position` to `(dx, dy, 1.75)`, PyMOL's default label depth, instead of z 0.0, so a label is drawn in front of an atom rather than hidden behind it. `test_label_position_is_a_screen_offset` asserts `r["z"] == 1.75`; the unit tests that pin z change the same way.
+  2. `ts_bond` gains `name: str = ""` as its last argument: a non-empty base replaces `<obj>` in both derived names (`<name>_ts`, `<name>_ts_<n>`), validated and claimed like the other creating commands' `name=` before any change. The record still lives under `objects[<obj>]`, so `ts_relabel <obj>`, `style_clear <obj>` and `style_reset` cover every pair whatever base drew it. Re-running a pair with another base replaces that pair's object, and an owned group the move leaves empty is deleted. Tests: `name=` puts the objects under the new base; the foreign-name refusal's "pass name=" now names a real option (a call with `name=` succeeds where the default name is taken by a foreign object); a pair re-run under another base leaves one object for the pair and no empty group; `style_clear <obj>` removes outputs under both bases and restores the removed bond.
+  3. The shell keeps every hydrogen with `hydrogens=key` (no code change). `skills/styling-transition-states/SKILL.md` says so, and documents `ts_bond`'s `name=` and the label depth.
+
 ## Stage 4: Lattices
 
 ### Task 18: Object names in the interactions table across objects
