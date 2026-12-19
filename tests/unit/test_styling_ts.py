@@ -488,10 +488,18 @@ def test_a_rollback_does_not_bond_a_pair_that_is_still_bonded(monkeypatch):
 def test_reset_does_not_bond_a_pair_the_user_bonded_again(monkeypatch):
     m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2)])
     m.ts_bond("ts and index 1", "ts and index 2")
-    stub.bonds.add(("ts", 1, 2, 1))
+    stub.bonds.add(("ts", 1, 2, 2))
     m.style_reset(quiet="1")
     assert not [c for c in stub.calls if c[0] == "bond"]
-    assert stub.bonds == {("ts", 1, 2, 1)}
+    assert stub.bonds == {("ts", 1, 2, 2)}
+
+
+def test_reset_restores_the_recorded_order_of_a_pair_bonded_again_at_another_order(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2)])
+    m.ts_bond("ts and index 1", "ts and index 2")
+    stub.bonds.add(("ts", 1, 2, 1))
+    m.style_reset(quiet="1")
+    assert stub.bonds == {("ts", 1, 2, 2)}
 
 
 def test_ts_relabel_follows_the_view(monkeypatch):

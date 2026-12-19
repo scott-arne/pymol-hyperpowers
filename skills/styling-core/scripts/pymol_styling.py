@@ -526,11 +526,18 @@ def _apply_enabled(cmd: Any, obj: str, enabled: bool) -> None:  # noqa: ANN401
 
 
 def _restore_bond(cmd: Any, obj: str, id1: int, id2: int, order: int) -> None:  # noqa: ANN401
-    # Measured in PyMOL 3.2: ``bond`` on atoms already bonded adds a second bond. A rollback after an
-    # ``unbond`` that never acted, or a reset after the user bonded the pair again, must leave it.
-    if cmd.get_model(f"({obj}) and id {id1}+{id2}").bond:
+    # Measured in PyMOL 3.2: ``bond`` on atoms already bonded adds a second bond, so a pair is never
+    # bonded over an existing bond. A pair bonded at the recorded order alone is left (a rollback after
+    # an ``unbond`` that never acted, or a reset after the user re-bonded it the same way). Any other
+    # bonding of the pair is cleared with ``unbond`` first, which removes every bond between the two
+    # atoms, so the recorded order is the only one left.
+    first, second = f"({obj}) and id {id1}", f"({obj}) and id {id2}"
+    orders = [bond.order for bond in cmd.get_model(f"({obj}) and id {id1}+{id2}").bond]
+    if orders == [order]:
         return
-    cmd.bond(f"({obj}) and id {id1}", f"({obj}) and id {id2}", order)
+    if orders:
+        cmd.unbond(first, second)
+    cmd.bond(first, second, order)
 
 
 # PyMOL reports only an atom's effective value of a setting: its own if it has one, the object's or
