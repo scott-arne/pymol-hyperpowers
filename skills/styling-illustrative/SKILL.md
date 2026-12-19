@@ -24,7 +24,7 @@ Use one when the picture is for a reader who looks at the shape of a large assem
 |---|---|---|
 | `goodsell` | Flat ambient light, black outlines, no fog | `ambient 1`, `direct 0`, `specular 0`, `reflect 0`, `depth_cue 0`, `ray_trace_disco_factor 1`, `ray_trace_depth_factor 1`, `ray_trace_gain 0.1` |
 | `toon` | The `goodsell` settings with `ray_trace_mode 3`; PyMOL changes the colours it draws (see Rules) | As `goodsell`, plus `ray_trace_mode 3` |
-| `rubber` | Soft, matte | `ambient 0.8`, `direct 0.2`, `specular 0`, `reflect 0.45`; depth cue stays on |
+| `rubber` | Soft, matte | `ambient 0.8`, `direct 0.2`, `specular 0`; depth cue stays on |
 | `xray` | One light; on a chain-coloured sphere or surface panel it is hard to tell from `rubber` | `light_count 1`, `reflect 1`; depth cue stays on |
 
 On a chain-coloured sphere or surface panel `goodsell` and `toon` are the clearly different looks; `rubber` and `xray` are close to each other. Say so when the user asks to choose, and offer to render two.
@@ -35,7 +35,7 @@ Commands go through `do`, one per line.
 
 1. Build the scene (`using-pymol`): remove solvent for an assembly, show spheres (`show spheres, <obj>`) or a surface (`show surface, <obj>`), hide what is not wanted.
 2. `style_scene goodsell` (or `toon`, `rubber`, `xray`).
-3. `style_chains <obj>` colours each chain's carbons, cartoon and surface, and returns a map of chain to colour name. The Light palette suits all four presets.
+3. `style_chains <obj>` colours each chain's carbons, cartoon and surface, and returns a map of chain to colour name. The Light palette suits `goodsell`, `rubber` and `xray`; `toon` shifts it (see Rules).
 4. **For spheres, colour the whole chain.** `style_chains` colours carbons only, so spheres keep red O and blue N and the chain colours are hard to see. Colour every polymer atom of each chain with the colour it returned, one line per chain from the returned map:
 
    `color hp_st_light_1, <obj> and chain A and polymer`
