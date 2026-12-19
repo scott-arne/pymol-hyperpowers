@@ -51,6 +51,66 @@ _BRIGHT = ("#AFEEEE", "#FFDB58", "#F08080", "#CF9FFF", "#87CEFA", "#A5D785", "#F
 # Bluish green first: it sits far from the grey and pastel colours the other commands put on screen.
 _ACCENT_HEX = ("#009E73", "#E69F00", "#0072B2", "#D55E00", "#CC79A7", "#56B4E9", "#404040")
 
+# Bondi van der Waals radii in angstroms, the table in pretty.py. Elements it lacks get
+# ``BONDI_DEFAULT`` through ``bondi_radius``.
+BONDI: dict[str, float] = {
+    "H": 1.20, "C": 1.70, "N": 1.55, "O": 1.52, "F": 1.47, "P": 1.80, "S": 1.80, "Cl": 1.75, "Br": 1.85,
+    "I": 1.98, "Ar": 1.88, "As": 1.85, "Cd": 1.58, "Cu": 1.40, "Ga": 1.87, "Au": 1.66, "He": 1.40, "In": 1.93,
+    "Kr": 2.02, "Pb": 2.02, "Li": 1.82, "Mg": 1.73, "Hg": 1.55, "Ne": 1.54, "Ni": 1.63, "Pd": 1.63, "Pt": 1.72,
+    "K": 2.75, "Se": 1.90, "Si": 2.10, "Ag": 1.72, "Na": 2.27, "Te": 2.06, "Tl": 1.96, "Sn": 2.17, "U": 1.86,
+    "Xe": 2.16, "Zn": 1.39,
+}  # fmt: skip
+BONDI_DEFAULT = 2.00
+
+# The colour PyMOL 3.2 gives each element it knows (H to Mt) with ``color atomic``, read in a clean
+# session (``pymol -cqk``, so no startup script could redefine a colour) and rounded to 0.001. The
+# script copies them because PyMOL's element colours have no names to refer to. Rows follow the
+# periodic table, one period at a time.
+_PYMOL_ELEMENT_RGB: dict[str, RGB] = {
+    "H":  (0.900, 0.900, 0.900), "He": (0.851, 1.000, 1.000),
+    "Li": (0.800, 0.502, 1.000), "Be": (0.761, 1.000, 0.000), "B":  (1.000, 0.710, 0.710), "C":  (0.200, 1.000, 0.200),
+    "N":  (0.200, 0.200, 1.000), "O":  (1.000, 0.300, 0.300), "F":  (0.702, 1.000, 1.000), "Ne": (0.702, 0.890, 0.961),
+    "Na": (0.671, 0.361, 0.949), "Mg": (0.541, 1.000, 0.000), "Al": (0.749, 0.651, 0.651), "Si": (0.941, 0.784, 0.627),
+    "P":  (1.000, 0.502, 0.000), "S":  (0.900, 0.775, 0.250), "Cl": (0.122, 0.941, 0.122), "Ar": (0.502, 0.820, 0.890),
+    "K":  (0.561, 0.251, 0.831), "Ca": (0.239, 1.000, 0.000), "Sc": (0.902, 0.902, 0.902), "Ti": (0.749, 0.761, 0.780),
+    "V":  (0.651, 0.651, 0.671), "Cr": (0.541, 0.600, 0.780), "Mn": (0.612, 0.478, 0.780), "Fe": (0.878, 0.400, 0.200),
+    "Co": (0.941, 0.565, 0.627), "Ni": (0.314, 0.816, 0.314), "Cu": (0.784, 0.502, 0.200), "Zn": (0.490, 0.502, 0.690),
+    "Ga": (0.761, 0.561, 0.561), "Ge": (0.400, 0.561, 0.561), "As": (0.741, 0.502, 0.890), "Se": (1.000, 0.631, 0.000),
+    "Br": (0.651, 0.161, 0.161), "Kr": (0.361, 0.722, 0.820),
+    "Rb": (0.439, 0.180, 0.690), "Sr": (0.000, 1.000, 0.000), "Y":  (0.580, 1.000, 1.000), "Zr": (0.580, 0.878, 0.878),
+    "Nb": (0.451, 0.761, 0.788), "Mo": (0.329, 0.710, 0.710), "Tc": (0.231, 0.620, 0.620), "Ru": (0.141, 0.561, 0.561),
+    "Rh": (0.039, 0.490, 0.549), "Pd": (0.000, 0.412, 0.522), "Ag": (0.753, 0.753, 0.753), "Cd": (1.000, 0.851, 0.561),
+    "In": (0.651, 0.459, 0.451), "Sn": (0.400, 0.502, 0.502), "Sb": (0.620, 0.388, 0.710), "Te": (0.831, 0.478, 0.000),
+    "I":  (0.580, 0.000, 0.580), "Xe": (0.259, 0.620, 0.690),
+    "Cs": (0.341, 0.090, 0.561), "Ba": (0.000, 0.788, 0.000), "La": (0.439, 0.831, 1.000), "Ce": (1.000, 1.000, 0.780),
+    "Pr": (0.851, 1.000, 0.780), "Nd": (0.780, 1.000, 0.780), "Pm": (0.639, 1.000, 0.780), "Sm": (0.561, 1.000, 0.780),
+    "Eu": (0.380, 1.000, 0.780), "Gd": (0.271, 1.000, 0.780), "Tb": (0.188, 1.000, 0.780), "Dy": (0.122, 1.000, 0.780),
+    "Ho": (0.000, 1.000, 0.612), "Er": (0.000, 0.902, 0.459), "Tm": (0.000, 0.831, 0.322), "Yb": (0.000, 0.749, 0.220),
+    "Lu": (0.000, 0.671, 0.141),
+    "Hf": (0.302, 0.761, 1.000), "Ta": (0.302, 0.651, 1.000), "W":  (0.129, 0.580, 0.839), "Re": (0.149, 0.490, 0.671),
+    "Os": (0.149, 0.400, 0.588), "Ir": (0.090, 0.329, 0.529), "Pt": (0.816, 0.816, 0.878), "Au": (1.000, 0.820, 0.137),
+    "Hg": (0.722, 0.722, 0.816), "Tl": (0.651, 0.329, 0.302), "Pb": (0.341, 0.349, 0.380), "Bi": (0.620, 0.310, 0.710),
+    "Po": (0.671, 0.361, 0.000), "At": (0.459, 0.310, 0.271), "Rn": (0.259, 0.510, 0.588),
+    "Fr": (0.259, 0.000, 0.400), "Ra": (0.000, 0.490, 0.000), "Ac": (0.439, 0.671, 0.980), "Th": (0.000, 0.729, 1.000),
+    "Pa": (0.000, 0.631, 1.000), "U":  (0.000, 0.561, 1.000), "Np": (0.000, 0.502, 1.000), "Pu": (0.000, 0.420, 1.000),
+    "Am": (0.329, 0.361, 0.949), "Cm": (0.471, 0.361, 0.890), "Bk": (0.541, 0.310, 0.890), "Cf": (0.631, 0.212, 0.831),
+    "Es": (0.702, 0.122, 0.831), "Fm": (0.702, 0.122, 0.729), "Md": (0.702, 0.051, 0.651), "No": (0.741, 0.051, 0.529),
+    "Lr": (0.780, 0.000, 0.400),
+    "Rf": (0.800, 0.000, 0.349), "Db": (0.820, 0.000, 0.310), "Sg": (0.851, 0.000, 0.271), "Bh": (0.878, 0.000, 0.220),
+    "Hs": (0.902, 0.000, 0.180), "Mt": (0.922, 0.000, 0.149),
+}  # fmt: skip
+# The spec's colours for the common heteroatoms, which replace PyMOL's.
+_FIXED_ELEMENT_HEX = {
+    "O": "#E0301E",
+    "N": "#3050F8",
+    "S": "#FFD130",
+    "P": "#FF8000",
+    "F": "#90E050",
+    "Cl": "#1FF01F",
+    "Br": "#A62929",
+    "I": "#940094",
+}
+
 
 def hex_rgb(code: str) -> RGB:
     """Convert ``"#RRGGBB"`` to channels in 0..1.
@@ -74,6 +134,31 @@ def blend_white(code: str, t: float = 0.5) -> str:
     # Half up, not Python's banker's rounding, so the tint table is reproducible by hand.
     blended = (math.floor(c + (255 - c) * t + 0.5) for c in channels)
     return "#" + "".join(f"{c:02X}" for c in blended)
+
+
+ELEMENT_RGB: dict[str, RGB] = {
+    symbol: hex_rgb(_FIXED_ELEMENT_HEX[symbol]) if symbol in _FIXED_ELEMENT_HEX else rgb
+    for symbol, rgb in _PYMOL_ELEMENT_RGB.items()
+}
+
+
+def element_symbol(elem: str) -> str:
+    """Return an element symbol in its usual case, as ``ELEMENT_RGB`` and ``BONDI`` key it.
+
+    :param elem: An atom's ``elem``, in any case.
+    :returns: The symbol, such as ``Cl``.
+    """
+    text = str(elem).strip()
+    return text[:1].upper() + text[1:].lower()
+
+
+def bondi_radius(elem: str) -> float:
+    """Return an element's Bondi van der Waals radius.
+
+    :param elem: An atom's ``elem``, in any case.
+    :returns: The radius in angstroms; ``BONDI_DEFAULT`` for an element not in ``BONDI``.
+    """
+    return BONDI.get(element_symbol(elem), BONDI_DEFAULT)
 
 
 def _build_colours() -> tuple[dict[str, RGB], dict[str, tuple[str, ...]]]:
@@ -110,6 +195,7 @@ def _build_colours() -> tuple[dict[str, RGB], dict[str, tuple[str, ...]]]:
             "hp_st_ts_breaking": hex_rgb("#D55E00"),
         }
     )
+    colours.update({f"hp_st_el_{symbol}": rgb for symbol, rgb in ELEMENT_RGB.items()})
     return colours, palettes
 
 
@@ -2881,6 +2967,121 @@ def style_grid(objs: str, chains: str = "0") -> None:
         cmd.zoom(" or ".join(f"({name})" for name in names))
 
 
+def ts_colour(elem: str) -> str | None:
+    """Return the colour ``style_ts`` gives an element.
+
+    :param elem: An atom's ``elem``, in any case.
+    :returns: ``hp_st_gray70`` for carbon, ``hp_st_white`` for hydrogen and deuterium,
+        ``hp_st_el_<symbol>`` for any other element in ``ELEMENT_RGB``, else ``None``.
+    """
+    symbol = element_symbol(elem)
+    if symbol == "C":
+        return "hp_st_gray70"
+    if symbol in ("H", "D"):
+        return "hp_st_white"
+    name = f"hp_st_el_{symbol}"
+    return name if name in COLOURS else None
+
+
+def style_ts(  # noqa: PLR0917  # PyMOL passes command arguments positionally
+    obj: str,
+    hydrogens: str = "all",
+    keep: str = "",
+    bonds: str = "uniform",
+    vdw_shell: str = "0",
+    name: str = "",
+) -> None:
+    """Style a transition state as balls and sticks with Bondi radii and element colours.
+
+    The atoms of ``obj`` get Bondi van der Waals radii, which ``sphere_scale`` then shrinks to
+    balls; the original radii are recorded and come back with ``style_clear`` or ``style_reset``.
+    With ``vdw_shell=1`` the owned copy ``<obj>_vdw`` shows full Bondi spheres; each call replaces
+    it, and a call without ``vdw_shell=1`` removes it.
+
+    :param obj: A molecule object.
+    :param hydrogens: ``all`` to show every hydrogen, or ``key`` to hide those on carbon.
+    :param keep: With ``hydrogens=key``, hydrogens on carbon to show all the same.
+    :param bonds: ``uniform`` for grey bonds, or ``element`` for half-bonds coloured by element.
+    :param vdw_shell: ``1`` to add the transparent van der Waals shell.
+    :param name: A base name replacing ``obj`` in the shell's name.
+    :raises CmdException: When an argument is invalid, ``keep`` matches no atoms of ``obj`` or the
+        shell's name is taken; nothing is changed.
+    """
+    cmd = _cmd()
+    ensure_session(cmd)
+    target = str(obj).strip()
+    require_molecule(cmd, target)
+    mode = parse_choice(hydrogens, "hydrogens", ("all", "key"))
+    keep_sel = str(keep).strip()
+    bond_mode = parse_choice(bonds, "bonds", ("uniform", "element"))
+    shell = parse_flag(vdw_shell, "vdw_shell")
+    if keep_sel and mode != "key":
+        raise CmdException("keep applies only with hydrogens=key")
+    if keep_sel and cmd.count_atoms(f"({target}) and ({keep_sel})") == 0:
+        raise CmdException(f"keep matches no atoms of {target}: {keep_sel}")
+    vdw = derived_name(cmd, target, "vdw", name) if shell else ""
+    sel = f"({target})"
+    hydro = f"{sel} and hydro"
+
+    def build(temp: Callable[[str], str]) -> dict[str, str]:
+        if not shell:
+            return {}
+        staged = temp("vdw")
+        cmd.create(staged, sel, zoom=0)
+        cmd.hide("everything", staged)
+        cmd.show("spheres", staged)
+        return {staged: vdw}
+
+    with Transaction(cmd) as tx:
+        if shell:
+            # Refused before anything changes, rather than after the styling is rolled back.
+            claim(cmd, tx.record, vdw, target, "style_ts")
+        tx.save_atoms(sel)
+        cmd.alter(sel, "vdw = radius(elem)", space={"radius": bondi_radius})
+        cmd.rebuild(sel)
+        by_colour: dict[str, list[int]] = {}
+        unknown: set[str] = set()
+
+        def sort(index: int, elem: str) -> None:
+            colour = ts_colour(elem)
+            if colour is None:
+                unknown.add(elem)
+            else:
+                by_colour.setdefault(colour, []).append(index)
+
+        cmd.iterate(sel, "sort(index, elem)", space={"sort": sort})
+        for colour, indices in by_colour.items():
+            _colour_indices(cmd, target, colour, indices)
+        cmd.show("sticks", sel)
+        cmd.show("spheres", sel)
+        if mode == "key":
+            # PyMOL's ``neighbor`` takes everything to its right, so without the outer parentheses
+            # the ``and not (keep)`` below would narrow the carbons instead of the hydrogens.
+            hidden = f"{hydro} and (neighbor ({sel} and elem C))"
+            cmd.hide("everything", f"{hidden} and not ({keep_sel})" if keep_sel else hidden)
+        tx.set_atoms("sphere_scale", 0.17, sel)
+        if cmd.count_atoms(hydro):
+            tx.set_atoms("sphere_scale", 0.11, hydro)
+        tx.set_object("stick_radius", 0.10, target)
+        if bond_mode == "uniform":
+            tx.set_object("stick_color", "hp_st_gray55", target)
+        else:
+            # Without an object value, each half-bond takes its atom's colour.
+            tx.unset_object("stick_color", target)
+        tx.set_object("valence", 0, target)
+        note_on_screen(tx.record, by_colour, target)
+        replace_outputs(tx, target, "style_ts", build)
+        if shell:
+            # A copy keeps its source's atom-level sphere_scale, which would override the object's.
+            cmd.unset("sphere_scale", f"({vdw})")
+            tx.set_object("sphere_scale", 1.0, vdw)
+            tx.set_object("sphere_transparency", 0.7, vdw)
+    if unknown:
+        print(f"style_ts: no colour for elements {', '.join(sorted(unknown))}; left as they were")
+    if not _read_global(cmd, "orthoscopic"):
+        print("style_ts: run style_scene ortho=1 for an orthographic view")
+
+
 try:
     from pymol import cmd as _pymol_cmd
 except ImportError:
@@ -2902,3 +3103,4 @@ else:
     _pymol_cmd.extend("style_grid", style_grid)
     _pymol_cmd.extend("style_surface", style_surface)
     _pymol_cmd.extend("style_esp", style_esp)
+    _pymol_cmd.extend("style_ts", style_ts)
