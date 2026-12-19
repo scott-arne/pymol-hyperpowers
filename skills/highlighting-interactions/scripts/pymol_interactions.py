@@ -134,6 +134,7 @@ def plane_deviation(points: Sequence[Vec]) -> float:
 
 
 def _object_prefix(a: Atom) -> str:
+    """Return ``<object>:`` for a label when the selections cover more than one object, else an empty string."""
     return f"{a.label_prefix}:" if a.label_prefix else ""
 
 
