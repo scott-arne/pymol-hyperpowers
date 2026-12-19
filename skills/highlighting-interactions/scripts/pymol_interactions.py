@@ -133,6 +133,10 @@ def plane_deviation(points: Sequence[Vec]) -> float:
     return max(abs(dot(sub(p, center), normal)) for p in points)
 
 
+def _object_prefix(a: Atom) -> str:
+    return f"{a.label_prefix}:" if a.label_prefix else ""
+
+
 @dataclass
 class Atom:
     """One atom as the classifier sees it, independent of PyMOL.
@@ -158,11 +162,16 @@ class Atom:
     neighbors: list[tuple[AtomKey, int]] = field(default_factory=list)
     segi: str = ""
     alt: str = ""
+    label_prefix: str = ""
 
     def label(self) -> str:
-        """Return ``chain/resn resi/name``, for example ``B/ASP 29/N``, with `` (alt A)`` for an alternate location."""
+        """Return ``chain/resn resi/name``, for example ``B/ASP 29/N``, with `` (alt A)`` for an alternate location.
+
+        The label starts with ``<object>:`` when ``label_prefix`` is set, which is how rows between
+        separate objects with identical chain, residue and atom names stay distinguishable.
+        """
         suffix = f" (alt {self.alt})" if self.alt else ""
-        return f"{self.chain}/{self.resn} {self.resi}/{self.name}{suffix}"
+        return f"{_object_prefix(self)}{self.chain}/{self.resn} {self.resi}/{self.name}{suffix}"
 
 
 class Structure:
@@ -657,7 +666,8 @@ class Ring:
     def label(self) -> str:
         """Return ``chain/resn resi/ringN``, for example ``B/PHE 82/ring6``, with `` (alt A)`` for one conformer."""
         first = self.atoms[0]
-        return f"{first.chain}/{first.resn} {first.resi}/ring{len(self.atoms)}{_alt_suffix(self.atoms)}"
+        residue = f"{first.chain}/{first.resn} {first.resi}"
+        return f"{_object_prefix(first)}{residue}/ring{len(self.atoms)}{_alt_suffix(self.atoms)}"
 
 
 def _cached_rings(s: Structure, side: int) -> list[Ring]:
@@ -780,7 +790,7 @@ class ChargedGroup:
         """Return ``chain/resn resi/+`` or ``/-`` by the net charge, with `` (alt A)`` for one conformer."""
         first = self.atoms[0]
         sign = "+" if self.charge > 0 else "-"
-        return f"{first.chain}/{first.resn} {first.resi}/{sign}{_alt_suffix(self.atoms)}"
+        return f"{_object_prefix(first)}{first.chain}/{first.resn} {first.resi}/{sign}{_alt_suffix(self.atoms)}"
 
 
 _CENTRAL_ELEMENTS = frozenset({"C", "P", "S"})
@@ -2133,7 +2143,7 @@ def detect_amide_pi(s: Structure, grid: Grid) -> list[Interaction]:  # noqa: ARG
         points = [o.coord, c.coord, n.coord]
         center = centroid(points)
         normal = newell_normal([*points, other.coord] if other is not None else points)
-        label = f"{c.chain}/{c.resn} {c.resi}/amide"
+        label = f"{_object_prefix(c)}{c.chain}/{c.resn} {c.resi}/amide"
         for ring in _cached_rings(s, 3 - c.side):
             v = sub(center, ring.center)
             if norm(v) >= _AMIDE_PI_RADIUS:
@@ -2962,6 +2972,12 @@ def read_structure(  # noqa: PLR0917  # the adapter passes its arguments in this
             a.neighbors = [(k, o) for k, o in a.neighbors if k not in hydrogen_keys]
     for a in atoms:
         a.side = _assign_side(a, set1, set2, external_set)
+    # Symmetry mates are separate objects with the same chain, residue and atom names, so the
+    # labels must say which object an atom is in once the two sides come from different objects.
+    objects_by_side = {side: {a.key[0] for a in atoms if a.side == side} for side in (1, 2)}
+    if objects_by_side[1] != objects_by_side[2]:
+        for a in atoms:
+            a.label_prefix = a.key[0]
     return Structure(atoms, hydrogens)
 
 

@@ -55,7 +55,7 @@ One row per interaction: class, grade, the side-1 atom or group, the side-2 atom
 
 `hydrogens: <mode>; <n> rows graded from heavy atoms; <m> rows with a virtual H`
 
-Use the footer to say how much of the result rests on heavy-atom grading. The call also returns one dict per row (`class`, `grade`, `atoms1`, `atoms2`, `via`, `measures`, `note`, `drawn`, `object`); read those instead of parsing distance objects. Ring and charged-group centroids are pseudoatoms in `<name>_centroids` (hidden); dashes to a ring end there. Distance labels are hidden, since the table has the numbers.
+Use the footer to say how much of the result rests on heavy-atom grading. The call also returns one dict per row (`class`, `grade`, `atoms1`, `atoms2`, `via`, `measures`, `note`, `drawn`, `object`); read those instead of parsing distance objects. Ring and charged-group centroids are pseudoatoms in `<name>_centroids` (hidden); dashes to a ring end there. Distance labels are hidden, since the table has the numbers. Labels start with the object name (`<object>:A/LYS 6/NZ`) when the two selections come from different objects, for example symmetry mates; within one object they carry no prefix.
 
 Grades are `good`, `medium`, `poor`. Clashes are `bad` or `ugly` and are both drawn. Clashes are not reported for pairs that already form an H-bond, salt bridge, halogen bond, metal contact, chalcogen bond, aromatic C-H···O/N, C-F···C=O or n→π* contact, whichever classes you asked for. A metal contact with no target distance is `ungraded`: listed with its distance, not drawn.
 

@@ -456,6 +456,80 @@ def test_read_structure_sides_and_atoms():
     assert stub.model_states == [1]
 
 
+class _TwoObjectCmd(StubCmd):
+    """A stub whose selections span two objects, each reading its own model."""
+
+    def __init__(self, models, **kwargs):
+        super().__init__(**kwargs)
+        self.models = models
+
+    def get_object_list(self, sel):
+        self.queries.append(sel)
+        return list(self.models)
+
+    def get_model(self, sel, state):
+        obj = next(o for o in self.models if sel.endswith(f"and {o})") or f"and {o})" in sel)
+        self.model = self.models[obj]
+        return super().get_model(sel, state)
+
+
+def _read_two_objects(side1_obj="1ubq", side2_obj="1ubq_m01000000"):
+    """Read a Lys NZ in ``side1_obj`` against a Glu carboxylate in ``side2_obj``, same chain A."""
+    m = load_script()
+    lys = SimpleNamespace(
+        atom=[
+            _model_atom(1, "N", "NZ", [0.0, 0.0, 0.0], resn="LYS", resi="6", charge=1),
+            _model_atom(2, "C", "CE", [-1.5, 0.0, 0.0], resn="LYS", resi="6"),
+        ],
+        bond=[SimpleNamespace(index=[0, 1], order=1)],
+    )
+    glu = SimpleNamespace(
+        atom=[
+            _model_atom(1, "C", "CD", [3.5, 1.0, 0.0], resn="GLU", resi="51"),
+            _model_atom(2, "O", "OE1", [2.8, 0.2, 0.0], resn="GLU", resi="51"),
+            _model_atom(3, "O", "OE2", [4.3, 1.2, 0.0], resn="GLU", resi="51", charge=-1),
+            _model_atom(4, "C", "CG", [3.5, 2.5, 0.0], resn="GLU", resi="51"),
+        ],
+        bond=[
+            SimpleNamespace(index=[0, 1], order=2),
+            SimpleNamespace(index=[0, 2], order=1),
+            SimpleNamespace(index=[0, 3], order=1),
+        ],
+    )
+    index_sets = {
+        "(lig)": [(side1_obj, 1), (side1_obj, 2)],
+        "(site)": [(side2_obj, 1), (side2_obj, 2), (side2_obj, 3), (side2_obj, 4)],
+        "end:polymer.protein": [],
+        "end:solvent": [],
+    }
+    stub = _TwoObjectCmd({side1_obj: lys, side2_obj: glu}, index_sets=index_sets)
+    return m.read_structure(stub, "lig", "site", ["salt_bridge"], 1)
+
+
+def _rows_for_two_objects():
+    s = _read_two_objects()
+    m = load_script()
+    grid = m.Grid([a for a in s.atoms if a.side in (1, 2, 3)])
+    rows = m.detect_salt_bridge(s, grid)
+    return [m.to_dict(r, None, s) for r in rows]
+
+
+def test_labels_carry_object_names_when_sides_span_objects():
+    s = _read_two_objects(side1_obj="1ubq", side2_obj="1ubq_m01000000")
+    assert all(a.label().startswith(("1ubq:", "1ubq_m01000000:")) for a in s.atoms)
+
+
+def test_labels_unchanged_within_one_object():
+    _m, _stub, s = _read()
+    assert all(":" not in a.label() for a in s.atoms)
+
+
+def test_table_and_dicts_name_both_objects():
+    rows = _rows_for_two_objects()
+    assert rows[0]["atoms1"] == ["1ubq:A/LYS 6/NZ"]
+    assert rows[0]["atoms2"][0].startswith("1ubq_m01000000:A/GLU 51/")
+
+
 def test_read_structure_selection_text():
     _m, stub, _s = _read()
     assert stub.get_model_selections
