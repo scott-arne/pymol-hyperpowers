@@ -1294,3 +1294,4 @@ def test_interface_table_names_both_objects(tmp_path: Path) -> None:
     assert r["mate"]
     assert r["rows"]
     assert all(a.split(":")[0] in ("1ubq", r["mate"]) for row in r["rows"] for a in row["atoms1"] + row["atoms2"])
+    assert {a.split(":")[0] for row in r["rows"] for a in row["atoms1"] + row["atoms2"]} == {"1ubq", r["mate"]}
