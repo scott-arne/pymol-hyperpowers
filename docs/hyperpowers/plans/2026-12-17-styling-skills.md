@@ -1490,6 +1490,8 @@ git commit -m "Add the styling-transition-states skill with live tests"
 
 **Mirror:** `tests/unit/test_interactions_adapter.py:445-468` (read_structure tests).
 
+- Correction (2026-12-18), from the Task 18 Codex gate (the user chose it): `read_structure` sets `label_prefix` on every atom when the union of the objects holding side-1 and side-2 atoms has more than one object, not only when the two sets differ. Two selections that both take atoms from the same two objects would otherwise print identical chain and residue labels for atoms in different objects. Test: `test_labels_carry_object_names_when_both_sides_span_the_same_objects`, where both sides hold disjoint atoms from `1ubq` and `1ubq_m01000000`, so every label starts with one of the two object names.
+
 - [ ] **Step 1: Write the failing tests** (in `tests/unit/test_interactions_adapter.py`)
 
 ```python
