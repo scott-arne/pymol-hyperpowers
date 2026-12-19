@@ -11,6 +11,7 @@ CODES = ("01000000", "0200-1-1")
 IDENTITY_VIEW = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -50.0, 0.0, 0.0, 0.0, 40.0, 60.0, -20.0]
 WITHIN = re.compile(r"^(?P<what>.+?) within (?P<dist>[\d.]+) of (?P<other>.+)$")
 BYRES = re.compile(r"^byres \((?P<inner>.+)\)$")
+POLYMER = re.compile(r"^(?P<base>.+) and polymer$")
 
 
 class LatticeCmd(StubCmd):
@@ -43,6 +44,17 @@ class LatticeCmd(StubCmd):
 
     def _resolve(self, selection):
         text = str(selection).strip()
+        while text.startswith("(") and text.endswith(")") and self._balanced(text[1:-1]):
+            text = text[1:-1].strip()
+        polymer = POLYMER.match(text)
+        if polymer:
+            # An atom is polymer unless a test marks it ``polymer=False``, as it would a water.
+            keys = set(self._resolve(polymer["base"]))
+            return [
+                (a["model"], a["index"])
+                for a in self.atoms
+                if (a["model"], a["index"]) in keys and a.get("polymer", True)
+            ]
         byres = BYRES.match(text)
         if byres:
             keys = set(self._resolve(byres["inner"]))
@@ -311,6 +323,52 @@ def test_interface_picks_the_mate_with_most_contacts(monkeypatch, capsys):
         "polymer.protein reach the mates too), then run: interactions 1ubq_iface_asu, 1ubq_iface_mate"
     ) in capsys.readouterr().out
     assert not any(c[0] == "interactions" for c in stub.calls)
+
+
+def _mates_against_the_asu(monkeypatch, water_mate_polymer):
+    """The first mate lies against both ASU atoms, the second against one polymer atom."""
+    m, stub = lattice_stub(monkeypatch)
+    original = stub.symexp
+
+    def place(prefix, obj, selection, cutoff, *args, **kw):
+        original(prefix, obj, selection, cutoff, *args, **kw)
+        for a in stub.atoms:
+            if a["model"] == f"{prefix}01000000":
+                a["coord"] = (a["coord"][0] - 100.0, 1.0, 0.0)
+                a["polymer"] = water_mate_polymer
+            elif a["model"] == f"{prefix}0200-1-1":
+                a["coord"] = (1.0 if a["index"] == 1 else 100.0, 0.0, 0.0)
+
+    stub.symexp = place
+    monkeypatch.setattr(m, "style_frame", lambda *a, **k: None)
+    return m
+
+
+def test_interface_default_mate_counts_polymer_atoms_only(monkeypatch):
+    m = _mates_against_the_asu(monkeypatch, water_mate_polymer=False)
+    # The first mate has more atoms in reach, but they are waters.
+    assert m.style_lattice("1ubq", mode="interface")["mate"] == "1ubq_m0200-1-1"
+
+
+def test_interface_default_mate_counts_all_atoms_of_a_polymer_mate(monkeypatch):
+    m = _mates_against_the_asu(monkeypatch, water_mate_polymer=True)
+    assert m.style_lattice("1ubq", mode="interface")["mate"] == "1ubq_m01000000"
+
+
+def test_interface_refuses_when_no_mate_has_polymer_in_reach(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    original = stub.symexp
+
+    def place(prefix, obj, selection, cutoff, *args, **kw):
+        original(prefix, obj, selection, cutoff, *args, **kw)
+        for a in stub.atoms:
+            if a["model"].startswith(prefix):
+                a["coord"] = (1.0, 0.0, 0.0)
+                a["polymer"] = False
+
+    stub.symexp = place
+    with pytest.raises(m.CmdException, match=r"^no mate has polymer atoms within 4 A of 1ubq$"):
+        m.style_lattice("1ubq", mode="interface")
 
 
 def test_interface_colours_contact_carbons(monkeypatch):

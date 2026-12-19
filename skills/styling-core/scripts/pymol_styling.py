@@ -3485,7 +3485,8 @@ def style_lattice(  # noqa: PLR0917  # PyMOL passes command arguments positional
     :param cell: ``1`` to show the unit cell in grey, ``0`` not to. Empty means on for the cutaway
         modes and off for ``interface``, where cell edges cross the close-up. When the cell is off it
         stays shown only if it was shown before any styling command touched the object.
-    :param mate: In interface mode, the mate to show; empty for the one with most atoms near the ASU.
+    :param mate: In interface mode, the mate to show; empty for the one with most polymer
+        atoms within ``cutoff`` of the ASU's polymer atoms (waters and ligands do not count).
     :param name: A base name replacing ``obj`` in the output names.
     :returns: ``mates`` (all mate names), ``hidden`` (those disabled), ``mate`` (the interface mate,
         else empty) and ``group``.
@@ -3539,12 +3540,14 @@ def style_lattice(  # noqa: PLR0917  # PyMOL passes command arguments positional
                 pick = wanted
             else:
                 near = {
-                    final: cmd.count_atoms(f"({staged_name}) within {reach:g} of ({target})")
+                    final: cmd.count_atoms(
+                        f"(({staged_name}) and polymer) within {reach:g} of (({target}) and polymer)"
+                    )
                     for final, staged_name in sorted(by_final.items())
                 }
                 pick = max(near, key=lambda final: near[final])
                 if near[pick] == 0:
-                    raise CmdException(f"no mate has atoms within {reach:g} A of {target}")
+                    raise CmdException(f"no mate has polymer atoms within {reach:g} A of {target}")
             chosen.append(pick)
             staged_asu, staged_mate = temp("iface_asu"), temp("iface_mate")
             reach_text = f"{CONTACT_RESIDUE_RANGE:g}"
