@@ -468,7 +468,7 @@ class _TwoObjectCmd(StubCmd):
         return list(self.models)
 
     def get_model(self, sel, state):
-        obj = next(o for o in self.models if sel.endswith(f"and {o})") or f"and {o})" in sel)
+        obj = next(o for o in self.models if f"and {o})" in sel)
         self.model = self.models[obj]
         return super().get_model(sel, state)
 
