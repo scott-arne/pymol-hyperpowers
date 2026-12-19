@@ -1,0 +1,348 @@
+"""Tests for parse_mate, operator_colour, cutaway_hidden and style_lattice."""
+
+import re
+
+import pytest
+
+from support.styling import StubCmd, install_stub, load_script
+
+CODES = ("01000000", "0200-1-1")
+# The camera looks down -z with no rotation, so camera z is model z.
+IDENTITY_VIEW = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -50.0, 0.0, 0.0, 0.0, 40.0, 60.0, -20.0]
+WITHIN = re.compile(r"^(?P<what>.+?) within (?P<dist>[\d.]+) of (?P<other>.+)$")
+BYRES = re.compile(r"^byres \((?P<inner>.+)\)$")
+
+
+class LatticeCmd(StubCmd):
+    """A StubCmd that also plays ``symexp``, ``get_symmetry``, ``get_view`` and ``within``."""
+
+    def __init__(self, *, symmetry=True, **tables):
+        super().__init__(**tables)
+        self.symmetry = symmetry
+
+    def get_symmetry(self, name, *args, **kwargs):
+        value = [10.0, 10.0, 10.0, 90.0, 90.0, 90.0, "P 1"] if self.symmetry else None
+        return self._record("get_symmetry", (name, *args), kwargs, lambda: value)
+
+    def get_view(self, *args, **kwargs):
+        return self._record("get_view", args, kwargs, lambda: tuple(self.view))
+
+    def symexp(self, prefix, obj, selection, cutoff, *args, **kwargs):
+        def act():
+            for n, code in enumerate(CODES):
+                name = f"{prefix}{code}"
+                for a in [a for a in self.atoms if a["model"] == obj]:
+                    atom = {k: v for k, v in a.items() if k != "p"}
+                    atom.update(model=name, coord=(a["coord"][0] + 100.0 * (n + 1), a["coord"][1], a["coord"][2]))
+                    atom["p"] = a["p"].__class__(**vars(a["p"]))
+                    self.atoms.append(atom)
+                self.objects[name] = "object:molecule"
+                self.enabled.add(name)
+
+        self._record("symexp", (prefix, obj, selection, cutoff, *args), kwargs, act)
+
+    def _resolve(self, selection):
+        text = str(selection).strip()
+        byres = BYRES.match(text)
+        if byres:
+            keys = set(self._resolve(byres["inner"]))
+            residues = {(a["model"], a["chain"], a["resi"]) for a in self.atoms if (a["model"], a["index"]) in keys}
+            return [(a["model"], a["index"]) for a in self.atoms if (a["model"], a["chain"], a["resi"]) in residues]
+        within = WITHIN.match(text)
+        if within:
+            near = float(within["dist"])
+            other = [a["coord"] for a in self._selected_atoms(within["other"])]
+            return [
+                (a["model"], a["index"])
+                for a in self._selected_atoms(within["what"])
+                if any(sum((p - q) ** 2 for p, q in zip(a["coord"], c, strict=True)) <= near**2 for c in other)
+            ]
+        return super()._resolve(text)
+
+
+def _atom(index, model="1ubq", x=0.0, z=0.0):
+    return {
+        "model": model,
+        "index": index,
+        "ID": index,
+        "elem": "C",
+        "name": f"C{index}",
+        "resn": "ALA",
+        "resi": str(index),
+        "chain": "A",
+        "segi": "",
+        "color": 3,
+        "vdw": 1.7,
+        "ss": "L",
+        "reps": 33,
+        "coord": (x, 0.0, z),
+    }
+
+
+def lattice_stub(monkeypatch, *, symmetry=True, **tables):
+    """A molecule ``1ubq`` of two atoms whose symexp gives two mates, ``<prefix>01000000`` and ``<prefix>0200-1-1``."""
+    atoms = [_atom(1), _atom(2, x=3.0)]
+    stub = LatticeCmd(
+        symmetry=symmetry,
+        atoms=atoms,
+        objects={"1ubq": "object:molecule"},
+        enabled={"1ubq"},
+        view=list(IDENTITY_VIEW),
+        **tables,
+    )
+    install_stub(monkeypatch, stub)
+    return load_script(), stub
+
+
+def _snapshot(stub):
+    return (
+        sorted(stub.objects),
+        sorted(stub.enabled),
+        sorted(stub.cell),
+        dict(stub.groups),
+        [(a["model"], a["color"], a["reps"], a["segi"]) for a in stub.atoms],
+        dict(stub.settings),
+        {k: v for k, v in stub.object_settings.items() if v},
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("1ubq_m03000000", (3, "03000000")),
+        ("1ubq_m0300-1-1", (3, "0300-1-1")),
+        ("1ubq_m00000100", (0, "00000100")),
+    ],
+)
+def test_parse_mate(name, expected):
+    assert load_script().parse_mate(name, "1ubq_m") == expected
+
+
+@pytest.mark.parametrize("name", ["1ubq_mates", "1ubq_m0300002", "other_m01000000", "1ubq_m01000200"])
+def test_parse_mate_rejects_other_names(name):
+    with pytest.raises(ValueError, match="symexp"):
+        load_script().parse_mate(name, "1ubq_m")
+
+
+def test_operator_colours_cycle():
+    m = load_script()
+    assert [m.operator_colour(i) for i in range(6)] == [
+        "hp_st_gray80",
+        "hp_st_op_1",
+        "hp_st_op_2",
+        "hp_st_op_3",
+        "hp_st_op_1",
+        "hp_st_op_2",
+    ]
+
+
+def test_cutaway_hides_only_mates_in_front():
+    assert load_script().cutaway_hidden({"a": 10.1, "b": 4.9, "c": -20.0}, 0.0) == {"a"}
+
+
+def test_lattice_groups_names_and_segi(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    result = m.style_lattice("1ubq", mode="cutaway_cartoon")
+    assert sorted(result["mates"]) == ["1ubq_m01000000", "1ubq_m0200-1-1"]
+    assert {stub.groups[n] for n in result["mates"]} == {"1ubq_mates"}
+    assert {a["segi"] for a in stub.atoms if a["model"] == "1ubq_m0200-1-1"} == {"0200-1-1"}
+    assert {a["segi"] for a in stub.atoms if a["model"] == "1ubq"} == {""}
+    assert result["group"] == "1ubq_mates"
+    assert result["mate"] == ""
+
+
+def test_lattice_runs_symexp_with_the_cutoff_and_colours(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    m.style_lattice("1ubq", cutoff="5")
+    ((_, args, _),) = [c for c in stub.calls if c[0] == "symexp"]
+    assert args[1:] == ("1ubq", "(1ubq)", 5.0)
+    assert args[0].startswith("_hp_st_tmp_")
+    colours = {a["model"]: a["color"] for a in stub.atoms}
+    assert colours == {"1ubq": "hp_st_asu", "1ubq_m01000000": "hp_st_op_1", "1ubq_m0200-1-1": "hp_st_op_2"}
+
+
+def test_cutaway_sets_the_globals_and_hides_the_mates_in_front(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    # The first mate's centre is 20 A nearer the camera than the ASU (z is toward the camera).
+    original = stub.symexp
+
+    def near_first(prefix, obj, selection, cutoff, *args, **kwargs):
+        original(prefix, obj, selection, cutoff, *args, **kwargs)
+        for a in stub.atoms:
+            if a["model"] == f"{prefix}01000000":
+                a["coord"] = (0.0, 0.0, 20.0)
+
+    stub.symexp = near_first
+    result = m.style_lattice("1ubq")
+    assert result["hidden"] == ["1ubq_m01000000"]
+    assert "1ubq_m01000000" not in stub.enabled
+    assert {"1ubq_m0200-1-1", "1ubq_mates", "1ubq"} <= stub.enabled
+    assert stub.settings["ray_trace_disco_factor"] == 0.3
+    assert stub.settings["depth_cue"] == 1
+
+
+def test_cell_is_shown_in_grey(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    m.style_lattice("1ubq")
+    assert "1ubq" in stub.cell
+    assert stub.object_settings["1ubq"]["cell_color"] == "hp_st_gray40"
+
+
+def test_cell_off_leaves_the_cell_alone(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    m.style_lattice("1ubq", cell="0")
+    assert "1ubq" not in stub.cell
+
+
+def test_name_chooses_the_base(monkeypatch):
+    m, _stub = lattice_stub(monkeypatch)
+    result = m.style_lattice("1ubq", name="fig")
+    assert result["group"] == "fig_mates"
+    assert sorted(result["mates"]) == ["fig_m01000000", "fig_m0200-1-1"]
+
+
+def test_rerun_after_turning_replaces_mates(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    m.style_lattice("1ubq")
+    m.style_lattice("1ubq")
+    assert [n for n in stub.objects if n.startswith(("_hp_st_tmp_", "_hp_st_bak_"))] == []
+    assert sorted(n for n in stub.objects if n.startswith("1ubq_m")) == [
+        "1ubq_m01000000",
+        "1ubq_m0200-1-1",
+        "1ubq_mates",
+    ]
+
+
+def test_reset_restores_enabled_and_cell(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    asu_before = [(a["color"], a["reps"]) for a in stub.atoms if a["model"] == "1ubq"]
+    m.style_lattice("1ubq")
+    m.style_reset(quiet="1")
+    assert "1ubq" in stub.enabled
+    assert "1ubq" not in stub.cell
+    assert [(a["color"], a["reps"]) for a in stub.atoms if a["model"] == "1ubq"] == asu_before
+    assert not any(n.startswith("1ubq_m") for n in stub.objects)
+    assert "ray_trace_disco_factor" not in stub.settings
+
+
+def test_a_disabled_asu_is_enabled_and_restored(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    stub.enabled.discard("1ubq")
+    m.style_lattice("1ubq")
+    assert "1ubq" in stub.enabled
+    m.style_clear("1ubq", quiet="1")
+    assert "1ubq" not in stub.enabled
+
+
+def _interface(monkeypatch, **kwargs):
+    m, stub = lattice_stub(monkeypatch)
+    # The second mate lies against the ASU; the first is far away.
+    original = stub.symexp
+
+    def place(prefix, obj, selection, cutoff, *args, **kw):
+        original(prefix, obj, selection, cutoff, *args, **kw)
+        for a in stub.atoms:
+            if a["model"] == f"{prefix}0200-1-1":
+                a["coord"] = (3.0 + 2.0 * a["index"], 0.0, 0.0)
+
+    stub.symexp = place
+    frames = []
+    monkeypatch.setattr(m, "style_frame", lambda *a, **k: frames.append(a))
+    return m, stub, frames, m.style_lattice("1ubq", mode="interface", **kwargs)
+
+
+def test_interface_picks_the_mate_with_most_contacts(monkeypatch, capsys):
+    _m, stub, frames, result = _interface(monkeypatch)
+    assert result["mate"] == "1ubq_m0200-1-1"
+    assert result["hidden"] == ["1ubq_m01000000"]
+    assert "1ubq_m01000000" not in stub.enabled
+    assert "1ubq_m0200-1-1" in stub.enabled
+    assert stub.objects["1ubq_iface_asu"] == "selection"
+    assert stub.objects["1ubq_iface_mate"] == "selection"
+    assert frames[0][0] == "1ubq_iface_asu or 1ubq_iface_mate"
+    assert "interactions 1ubq_iface_asu, 1ubq_iface_mate" in capsys.readouterr().out
+    assert not any(c[0] == "interactions" for c in stub.calls)
+
+
+def test_interface_colours_contact_carbons(monkeypatch):
+    _m, stub, _frames, _result = _interface(monkeypatch)
+    colour_calls = [(c[1][0], c[1][1]) for c in stub.calls if c[0] == "color"]
+    assert ("hp_st_iface_asu", "(1ubq_iface_asu) and elem C") in colour_calls
+    assert ("hp_st_iface_mate", "(1ubq_iface_mate) and elem C") in colour_calls
+
+
+def test_interface_mate_can_be_named(monkeypatch):
+    _m, _stub, _frames, result = _interface(monkeypatch, mate="1ubq_m01000000")
+    assert result["mate"] == "1ubq_m01000000"
+    assert result["hidden"] == ["1ubq_m0200-1-1"]
+
+
+def test_interface_rerun_replaces_the_selections(monkeypatch):
+    m, stub, _frames, _result = _interface(monkeypatch)
+    m.style_lattice("1ubq", mode="interface")
+    assert [n for n in stub.objects if n.startswith(("_hp_st_tmp_", "_hp_st_bak_"))] == []
+    assert sorted(n for n in stub.objects if n.startswith("1ubq_iface")) == ["1ubq_iface_asu", "1ubq_iface_mate"]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"mode": "wireframe"}, "mode"),
+        ({"cutoff": "-1"}, "cutoff"),
+        ({"cell": "2"}, "cell"),
+        ({"mate": "1ubq_m01000000"}, "mate applies only"),
+        ({"mode": "interface", "mate": "1ubq_m09000000"}, "no such mate"),
+    ],
+)
+def test_refusals_change_nothing(monkeypatch, kwargs, message):
+    m, stub = lattice_stub(monkeypatch)
+    before = _snapshot(stub)
+    with pytest.raises(m.CmdException, match=message):
+        m.style_lattice("1ubq", **kwargs)
+    assert _snapshot(stub) == before
+    assert m.read_record(stub)["owned"] == {}
+
+
+def test_an_object_without_symmetry_is_refused(monkeypatch):
+    m, stub = lattice_stub(monkeypatch, symmetry=False)
+    before = _snapshot(stub)
+    with pytest.raises(m.CmdException, match="symmetry"):
+        m.style_lattice("1ubq")
+    assert _snapshot(stub) == before
+    assert not any(c[0] == "symexp" for c in stub.calls)
+
+
+def test_a_missing_object_is_refused(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    before = _snapshot(stub)
+    with pytest.raises(m.CmdException, match="not a molecule"):
+        m.style_lattice("nope")
+    assert _snapshot(stub) == before
+
+
+def test_a_foreign_group_name_is_refused(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    stub.objects["1ubq_mates"] = "object:group"
+    before = _snapshot(stub)
+    with pytest.raises(m.CmdException, match="was not created by styling"):
+        m.style_lattice("1ubq")
+    assert _snapshot(stub) == before
+
+
+def test_a_failure_after_symexp_rolls_everything_back(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    before = _snapshot(stub)
+    stub.fail = {"disable": 1}
+    stub.view = list(IDENTITY_VIEW)
+    original = stub.symexp
+
+    def far(prefix, obj, selection, cutoff, *args, **kwargs):
+        original(prefix, obj, selection, cutoff, *args, **kwargs)
+        for a in stub.atoms:
+            if a["model"] == f"{prefix}01000000":
+                a["coord"] = (0.0, 0.0, 20.0)
+
+    stub.symexp = far
+    with pytest.raises(m.CmdException, match="injected disable"):
+        m.style_lattice("1ubq")
+    assert _snapshot(stub) == before

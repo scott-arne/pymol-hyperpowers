@@ -3402,6 +3402,199 @@ def ts_relabel(obj: str) -> int:
     return count
 
 
+# A mate's name ends in the code ``symexp`` gives it: a two-digit operator and three cell offsets.
+_MATE_CODE = re.compile(r"\d{2}(?:00|01|-1){3}")
+_LATTICE_MODES = ("cutaway_surface", "cutaway_cartoon", "interface")
+# Mates this much nearer the camera than the ASU's centre would hide it.
+CUTAWAY_THRESHOLD = 5.0
+CUTAWAY_DISCO_FACTOR = 0.3
+CONTACT_RESIDUE_RANGE = 4.5
+
+
+def parse_mate(name: str, prefix: str) -> tuple[int, str]:
+    """Split a ``symexp`` object name into its operator number and its 8-character code.
+
+    :param name: The mate's object name, the prefix followed by the code.
+    :param prefix: The prefix given to ``symexp``.
+    :returns: The operator number and the code, such as ``(3, "0300-1-1")``.
+    :raises ValueError: When ``name`` is not the prefix and a code: two digits for the operator and
+        three cell offsets, each ``00``, ``01`` or ``-1``.
+    """
+    code = name[len(prefix) :] if name.startswith(prefix) else ""
+    if not _MATE_CODE.fullmatch(code):
+        raise ValueError(f"'{name}' is not a symexp mate name ({prefix} plus an operator and cell code)")
+    return int(code[:2]), code
+
+
+def operator_colour(op: int) -> str:
+    """Return the colour of a symmetry operator: the ASU's operator 0 grey, the rest cycling through three.
+
+    :param op: The operator number.
+    :returns: A colour name defined by this script.
+    """
+    return "hp_st_gray80" if op == 0 else f"hp_st_op_{(op - 1) % 3 + 1}"
+
+
+def cutaway_hidden(mate_z: Mapping[str, float], asu_z: float, threshold: float = CUTAWAY_THRESHOLD) -> set[str]:
+    """Return the mates that sit in front of the ASU and would hide it.
+
+    :param mate_z: Each mate's name to the camera-space z of its centre; larger is nearer the camera.
+    :param asu_z: The camera-space z of the ASU's centre.
+    :param threshold: How much nearer, in Angstroms, a mate must be to count.
+    :returns: The names whose z exceeds ``asu_z + threshold``.
+    """
+    return {name for name, z in mate_z.items() if z > asu_z + threshold}
+
+
+def _centre(cmd: Any, name: str) -> Vec:  # noqa: ANN401
+    low, high = cmd.get_extent(name)
+    return ((low[0] + high[0]) / 2, (low[1] + high[1]) / 2, (low[2] + high[2]) / 2)
+
+
+def style_lattice(  # noqa: PLR0917  # PyMOL passes command arguments positionally
+    obj: str,
+    mode: str = "cutaway_surface",
+    cutoff: str = "4",
+    cell: str = "1",
+    mate: str = "",
+    name: str = "",
+) -> dict[str, object]:
+    """Show an object with its crystal-symmetry mates, as a cutaway or as one packing interface.
+
+    ``symexp`` makes the mates as owned objects ``<obj>_m<code>`` in the owned group
+    ``<obj>_mates``; each mate's ``segi`` is set to its code so that selections can name an
+    operator. The ASU is coloured ``hp_st_asu`` and each mate by its operator. The cutaway modes
+    disable mates more than 5 A nearer the camera than the ASU, so they depend on the view: run the
+    command again after turning the scene. ``interface`` shows the ASU and one mate with the
+    residues of their contact as sticks, in the owned selections ``<obj>_iface_asu`` and
+    ``<obj>_iface_mate``, and frames them. A re-run replaces the previous mates.
+
+    :param obj: A molecule object with crystal symmetry.
+    :param mode: ``cutaway_surface``, ``cutaway_cartoon`` or ``interface``.
+    :param cutoff: Angstroms around the ASU within which ``symexp`` makes mates, and in interface
+        mode the reach for choosing the mate.
+    :param cell: ``1`` to show the unit cell in grey.
+    :param mate: In interface mode, the mate to show; empty for the one with most atoms near the ASU.
+    :param name: A base name replacing ``obj`` in the output names.
+    :returns: ``mates`` (all mate names), ``hidden`` (those disabled), ``mate`` (the interface mate,
+        else empty) and ``group``.
+    :raises CmdException: When an argument is invalid, ``obj`` has no symmetry, the mate does not
+        exist or an output name is taken; nothing is changed.
+    """
+    cmd = _cmd()
+    ensure_session(cmd)
+    target = str(obj).strip()
+    require_molecule(cmd, target)
+    kind = parse_choice(mode, "mode", _LATTICE_MODES)
+    reach = parse_number(cutoff, "cutoff", 0)
+    show_cell = parse_switch(cell, "cell")
+    wanted = str(mate).strip()
+    interface = kind == "interface"
+    if wanted and not interface:
+        raise CmdException("mate applies only with mode=interface")
+    symmetry = cmd.get_symmetry(target)
+    if not symmetry or not symmetry[-1]:
+        raise CmdException(f"'{target}' has no crystal symmetry")
+    group = derived_name(cmd, target, "mates", name)
+    iface_asu = derived_name(cmd, target, "iface_asu", name) if interface else ""
+    iface_mate = derived_name(cmd, target, "iface_mate", name) if interface else ""
+    ops: dict[str, int] = {}
+    chosen: list[str] = []
+
+    def build(temp: Callable[[str], str]) -> dict[str, str]:
+        prefix = temp("m")
+        cmd.symexp(prefix, target, f"({target})", reach, quiet=1)
+        staged = [n for n in cmd.get_names("objects") if n.startswith(prefix)]
+        if not staged:
+            raise CmdException(f"no symmetry mates of {target} within {reach:g} A")
+        mapping: dict[str, str] = {}
+        for staged_name in staged:
+            try:
+                op, code = parse_mate(staged_name, prefix)
+            except ValueError as error:
+                raise CmdException(str(error)) from error
+            final = derived_name(cmd, target, f"m{code}", name)
+            cmd.alter(staged_name, f"segi = '{code}'")
+            mapping[staged_name] = final
+            ops[final] = op
+        staged_group = temp("mates")
+        cmd.group(staged_group, " ".join(staged))
+        mapping[staged_group] = group
+        if interface:
+            by_final = {final: staged_name for staged_name, final in mapping.items() if final in ops}
+            if wanted and wanted not in by_final:
+                raise CmdException(f"no such mate '{wanted}'; the mates are {', '.join(sorted(by_final))}")
+            if wanted:
+                pick = wanted
+            else:
+                near = {
+                    final: cmd.count_atoms(f"({staged_name}) within {reach:g} of ({target})")
+                    for final, staged_name in sorted(by_final.items())
+                }
+                pick = max(near, key=lambda final: near[final])
+                if near[pick] == 0:
+                    raise CmdException(f"no mate has atoms within {reach:g} A of {target}")
+            chosen.append(pick)
+            staged_asu, staged_mate = temp("iface_asu"), temp("iface_mate")
+            reach_text = f"{CONTACT_RESIDUE_RANGE:g}"
+            cmd.select(staged_asu, f"byres (({target}) within {reach_text} of ({by_final[pick]}))", enable=0)
+            cmd.select(staged_mate, f"byres (({by_final[pick]}) within {reach_text} of ({target}))", enable=0)
+            mapping[staged_asu] = iface_asu
+            mapping[staged_mate] = iface_mate
+        return mapping
+
+    with Transaction(cmd) as tx:
+        # Refused before anything changes, rather than after symexp has run.
+        for owned in (group, iface_asu, iface_mate):
+            if owned:
+                claim(cmd, tx.record, owned, target, "style_lattice")
+        replace_outputs(tx, target, "style_lattice", build)
+        mates = list(ops)
+        # The rename of the staged group may not carry its members over, so say it again.
+        cmd.group(group, " ".join(mates))
+        had_cell = cell_shown(cmd, target)
+        if show_cell:
+            tx.show_cell(target)
+            tx.set_object("cell_color", "hp_st_gray40", target)
+        tx.save_atoms(target)
+        tx.set_enabled(target, True)
+        shape = "surface" if kind == "cutaway_surface" else "cartoon"
+        for shown in (target, *mates):
+            cmd.hide("everything", shown)
+            cmd.show(shape, shown)
+        cmd.color("hp_st_asu", target)
+        for final in mates:
+            cmd.color(operator_colour(ops[final]), final)
+        # ``hide everything`` takes the cell with it.
+        if show_cell or had_cell:
+            cmd.show("cell", target)
+        if interface:
+            hidden = [final for final in mates if final != chosen[0]]
+            for contact, colour in ((iface_asu, "hp_st_iface_asu"), (iface_mate, "hp_st_iface_mate")):
+                cmd.show("sticks", contact)
+                cmd.color(colour, f"({contact}) and elem C")
+        else:
+            view = list(cmd.get_view())
+            in_front = cutaway_hidden(
+                {final: to_camera(view, _centre(cmd, final))[2] for final in mates},
+                to_camera(view, _centre(cmd, target))[2],
+            )
+            hidden = [final for final in mates if final in in_front]
+            tx.set_global("ray_trace_disco_factor", CUTAWAY_DISCO_FACTOR)
+            tx.set_global("depth_cue", 1)
+        cmd.enable(group)
+        for final in mates:
+            if final in hidden:
+                cmd.disable(final)
+            else:
+                cmd.enable(final)
+        if interface:
+            style_frame(f"{iface_asu} or {iface_mate}", quiet="1")
+    if interface:
+        print(f"style_lattice: next, run: interactions {iface_asu}, {iface_mate}")
+    return {"mates": mates, "hidden": hidden, "mate": chosen[0] if chosen else "", "group": group}
+
+
 try:
     from pymol import cmd as _pymol_cmd
 except ImportError:
@@ -3426,3 +3619,4 @@ else:
     _pymol_cmd.extend("style_ts", style_ts)
     _pymol_cmd.extend("ts_bond", ts_bond)
     _pymol_cmd.extend("ts_relabel", ts_relabel)
+    _pymol_cmd.extend("style_lattice", style_lattice)

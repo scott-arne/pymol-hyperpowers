@@ -319,6 +319,7 @@ COMMANDS = {
     "style_ligand": ("m",),
     "style_complex": ("m",),
     "style_grid": ("m",),
+    "style_lattice": ("m",),
     "style_surface": ("m",),
     "style_esp": ("m",),
     "style_ts": ("m",),
