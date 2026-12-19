@@ -896,16 +896,25 @@ class Transaction:
         self.add_undo(lambda: _apply_enabled(cmd, obj, current))
         _apply_enabled(cmd, obj, enabled)
 
+    def save_cell(self, obj: str) -> bool:
+        """Record whether the object's unit cell was shown, once, for reset to restore.
+
+        :param obj: The object name.
+        :returns: Whether the cell was shown before any styling command touched the object.
+        """
+        cmd = self.cmd
+        current = cell_shown(cmd, obj)
+        original = bool(self._object(obj).setdefault("cell", current))
+        self.add_undo(lambda: _apply_cell(cmd, obj, current))
+        return original
+
     def show_cell(self, obj: str) -> None:
         """Show the object's unit cell, recording whether it was shown once.
 
         :param obj: The object name.
         """
-        cmd = self.cmd
-        current = cell_shown(cmd, obj)
-        self._object(obj).setdefault("cell", current)
-        self.add_undo(lambda: _apply_cell(cmd, obj, current))
-        cmd.show("cell", obj)
+        self.save_cell(obj)
+        self.cmd.show("cell", obj)
 
     def object_entry(self, obj: str) -> dict[str, Any]:
         """Return the record entry of ``obj``, creating it, for data a command keeps about the object.
@@ -3455,7 +3464,7 @@ def style_lattice(  # noqa: PLR0917  # PyMOL passes command arguments positional
     obj: str,
     mode: str = "cutaway_surface",
     cutoff: str = "4",
-    cell: str = "1",
+    cell: str = "",
     mate: str = "",
     name: str = "",
 ) -> dict[str, object]:
@@ -3473,7 +3482,9 @@ def style_lattice(  # noqa: PLR0917  # PyMOL passes command arguments positional
     :param mode: ``cutaway_surface``, ``cutaway_cartoon`` or ``interface``.
     :param cutoff: Angstroms around the ASU within which ``symexp`` makes mates, and in interface
         mode the reach for choosing the mate.
-    :param cell: ``1`` to show the unit cell in grey.
+    :param cell: ``1`` to show the unit cell in grey, ``0`` not to. Empty means on for the cutaway
+        modes and off for ``interface``, where cell edges cross the close-up. When the cell is off it
+        stays shown only if it was shown before any styling command touched the object.
     :param mate: In interface mode, the mate to show; empty for the one with most atoms near the ASU.
     :param name: A base name replacing ``obj`` in the output names.
     :returns: ``mates`` (all mate names), ``hidden`` (those disabled), ``mate`` (the interface mate,
@@ -3487,9 +3498,9 @@ def style_lattice(  # noqa: PLR0917  # PyMOL passes command arguments positional
     require_molecule(cmd, target)
     kind = parse_choice(mode, "mode", _LATTICE_MODES)
     reach = parse_number(cutoff, "cutoff", 0)
-    show_cell = parse_switch(cell, "cell")
-    wanted = str(mate).strip()
     interface = kind == "interface"
+    show_cell = parse_switch(cell, "cell") if str(cell).strip() else not interface
+    wanted = str(mate).strip()
     if wanted and not interface:
         raise CmdException("mate applies only with mode=interface")
     symmetry = cmd.get_symmetry(target)
@@ -3552,9 +3563,9 @@ def style_lattice(  # noqa: PLR0917  # PyMOL passes command arguments positional
         mates = list(ops)
         # The rename of the staged group may not carry its members over, so say it again.
         cmd.group(group, " ".join(mates))
-        had_cell = cell_shown(cmd, target)
+        # The original state, not the current one: an earlier run may have shown the cell.
+        had_cell = tx.save_cell(target)
         if show_cell:
-            tx.show_cell(target)
             tx.set_object("cell_color", "hp_st_gray40", target)
         tx.save_atoms(target)
         tx.set_enabled(target, True)
@@ -3566,8 +3577,7 @@ def style_lattice(  # noqa: PLR0917  # PyMOL passes command arguments positional
         for final in mates:
             cmd.color(operator_colour(ops[final]), final)
         # ``hide everything`` takes the cell with it.
-        if show_cell or had_cell:
-            cmd.show("cell", target)
+        _apply_cell(cmd, target, show_cell or had_cell)
         if interface:
             hidden = [final for final in mates if final != chosen[0]]
             for contact, colour in ((iface_asu, "hp_st_iface_asu"), (iface_mate, "hp_st_iface_mate")):
@@ -3591,7 +3601,10 @@ def style_lattice(  # noqa: PLR0917  # PyMOL passes command arguments positional
         if interface:
             style_frame(f"{iface_asu} or {iface_mate}", quiet="1")
     if interface:
-        print(f"style_lattice: next, run: interactions {iface_asu}, {iface_mate}")
+        print(
+            "style_lattice: next, set formal charges if they are not set (the using-pymol alter lines on "
+            f"polymer.protein reach the mates too), then run: interactions {iface_asu}, {iface_mate}"
+        )
     return {"mates": mates, "hidden": hidden, "mate": chosen[0] if chosen else "", "group": group}
 
 

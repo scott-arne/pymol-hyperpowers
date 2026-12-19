@@ -1289,6 +1289,27 @@ emit({{"mate": r["mate"], "rows": rows}})
 """
 
 
+BODY_IFACE_CHARGES = f"""
+cmd.load({str(UBQ)!r}, "1ubq")
+style_lattice = cmd.keyword["style_lattice"][0]
+# The default pick on 1UBQ is another mate; 03000000 holds the Lys6-Glu51 salt bridge.
+r = style_lattice("1ubq", "interface", mate="1ubq_m03000000")
+cmd.alter("polymer.protein and ((resn ASP and name OD2) or (resn GLU and name OE2))", "formal_charge=-1")
+cmd.alter("polymer.protein and ((resn LYS and name NZ) or (resn ARG and name NH2))", "formal_charge=1")
+rows = interactions("1ubq_iface_asu", "1ubq_iface_mate", quiet=1)
+emit({{"mate": r["mate"], "rows": rows}})
+"""
+
+
+def test_interface_table_with_charges_has_a_salt_bridge(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_IFACE_CHARGES, timeout=300)
+    bridges = [row for row in r["rows"] if row["class"] == "salt_bridge"]
+    assert any(
+        "1ubq:A/LYS 6/NZ" in row["atoms1"] and any(a.startswith("1ubq_m03000000:A/GLU 51/") for a in row["atoms2"])
+        for row in bridges
+    )
+
+
 def test_interface_table_names_both_objects(tmp_path: Path) -> None:
     r = probe(tmp_path, BODY_IFACE, timeout=300)
     assert r["mate"]

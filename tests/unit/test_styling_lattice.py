@@ -194,6 +194,44 @@ def test_cell_off_leaves_the_cell_alone(monkeypatch):
     assert "1ubq" not in stub.cell
 
 
+def test_interface_hides_the_cell_by_default(monkeypatch):
+    _m, stub, _frames, _result = _interface(monkeypatch)
+    assert "1ubq" not in stub.cell
+    assert "cell_color" not in stub.object_settings.get("1ubq", {})
+
+
+def test_interface_cell_one_shows_the_cell(monkeypatch):
+    _m, stub, _frames, _result = _interface(monkeypatch, cell="1")
+    assert "1ubq" in stub.cell
+    assert stub.object_settings["1ubq"]["cell_color"] == "hp_st_gray40"
+
+
+def test_cutaway_cell_zero_hides_the_cell(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    m.style_lattice("1ubq", cell="0")
+    assert "1ubq" not in stub.cell
+
+
+def test_cutaway_then_interface_ends_with_the_cell_hidden(monkeypatch):
+    m, stub, _frames, _result = _interface(monkeypatch)
+    m.style_lattice("1ubq")
+    assert "1ubq" in stub.cell
+    m.style_lattice("1ubq", mode="interface")
+    assert "1ubq" not in stub.cell
+    m.style_reset(quiet="1")
+    assert "1ubq" not in stub.cell
+
+
+def test_a_cell_shown_before_styling_survives_an_interface_run(monkeypatch):
+    m, stub, _frames, _result = _interface_with_cell(monkeypatch)
+    assert "1ubq" in stub.cell
+    m.style_lattice("1ubq")
+    m.style_lattice("1ubq", mode="interface")
+    assert "1ubq" in stub.cell
+    m.style_reset(quiet="1")
+    assert "1ubq" in stub.cell
+
+
 def test_name_chooses_the_base(monkeypatch):
     m, _stub = lattice_stub(monkeypatch)
     result = m.style_lattice("1ubq", name="fig")
@@ -251,6 +289,14 @@ def _interface(monkeypatch, **kwargs):
     return m, stub, frames, m.style_lattice("1ubq", mode="interface", **kwargs)
 
 
+def _interface_with_cell(monkeypatch):
+    m, stub, frames, result = _interface(monkeypatch)
+    # ``_interface`` has already run; start over with the cell shown before any styling.
+    m.style_reset(quiet="1")
+    stub.cell.add("1ubq")
+    return m, stub, frames, result
+
+
 def test_interface_picks_the_mate_with_most_contacts(monkeypatch, capsys):
     _m, stub, frames, result = _interface(monkeypatch)
     assert result["mate"] == "1ubq_m0200-1-1"
@@ -260,7 +306,10 @@ def test_interface_picks_the_mate_with_most_contacts(monkeypatch, capsys):
     assert stub.objects["1ubq_iface_asu"] == "selection"
     assert stub.objects["1ubq_iface_mate"] == "selection"
     assert frames[0][0] == "1ubq_iface_asu or 1ubq_iface_mate"
-    assert "interactions 1ubq_iface_asu, 1ubq_iface_mate" in capsys.readouterr().out
+    assert (
+        "style_lattice: next, set formal charges if they are not set (the using-pymol alter lines on "
+        "polymer.protein reach the mates too), then run: interactions 1ubq_iface_asu, 1ubq_iface_mate"
+    ) in capsys.readouterr().out
     assert not any(c[0] == "interactions" for c in stub.calls)
 
 

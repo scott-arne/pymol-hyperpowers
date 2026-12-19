@@ -23,14 +23,14 @@ A request from the user overrides any default here.
 Commands go through `do`, one per line.
 
 1. `style_scene` for the publication look (see `styling-core`). The camera is not restored by `style_clear`; `view 1, store` first when the user may want the old view back.
-2. `style_lattice <obj>` makes the mates `<obj>_m<code>` in the group `<obj>_mates`, where `<code>` is the two-digit operator and three cell offsets that `symexp` gives (for example `0300-1-1`). It colours the ASU `hp_st_asu` and each mate by its operator, shows the unit cell in grey, and returns `mates`, `hidden`, `mate` and `group`.
+2. `style_lattice <obj>` makes the mates `<obj>_m<code>` in the group `<obj>_mates`, where `<code>` is the two-digit operator and three cell offsets that `symexp` gives (for example `0300-1-1`). It colours the ASU `hp_st_asu` and each mate by its operator, shows the unit cell in grey (cutaway modes), and returns `mates`, `hidden`, `mate` and `group`.
    - `mode=cutaway_surface` (default) draws the ASU and mates as surfaces; `mode=cutaway_cartoon` draws cartoons. Both disable the mates more than 5 Å nearer the camera than the ASU, so the ASU is not hidden behind its neighbours. They set `ray_trace_disco_factor 0.3` and `depth_cue 1`.
-   - `mode=interface` shows the ASU and one mate with the residues of their contact (`byres` within 4.5 Å) as sticks, and frames them. `mate=<name>` picks the mate; without it, the mate with most atoms within `cutoff` of the ASU. It creates the selections `<obj>_iface_asu` and `<obj>_iface_mate` and prints the command to run next.
+   - `mode=interface` shows the ASU and one mate with the residues of their contact (`byres` within 4.5 Å) as sticks, and frames them. `mate=<name>` picks the mate; without it, the mate with most atoms within `cutoff` of the ASU. It creates the selections `<obj>_iface_asu` and `<obj>_iface_mate` and prints the steps to run next (charges, then `interactions`).
    - `cutoff=4` is the reach in Å within which `symexp` makes mates. `symexp` reaches only one cell either way, so there is no larger supercell.
-   - `cell=1` (default) shows the unit cell; `cell=0` does not.
+   - `cell` defaults to empty: the unit cell is shown for the cutaway modes and hidden for `interface`, where its edges cross the close-up. `cell=1` or `cell=0` overrides either way. When the cell is off it stays shown only if it was shown before any styling command touched the object.
    - `name=` replaces `<obj>` in the output names.
 3. Turn the scene to the final view, then run `style_lattice` again. The cutaway depends on the view: mates are disabled by their position relative to the camera, so after turning, the wrong ones are hidden. A re-run replaces the previous mates.
-4. For a packing interface, run the command the interface mode printed, `interactions <obj>_iface_asu, <obj>_iface_mate` (see `highlighting-interactions`). With selections in two objects, each label in the table starts with the object name (`<obj>:` or `<obj>_m<code>:`).
+4. For a packing interface, first set formal charges if they are not set: the two `alter` lines of `using-pymol` (Adding polar hydrogens) on `polymer.protein` reach the mates too. Then run the command the interface mode printed, `interactions <obj>_iface_asu, <obj>_iface_mate` (see `highlighting-interactions`). With selections in two objects, each label in the table starts with the object name (`<obj>:` or `<obj>_m<code>:`).
 5. Preview with a ray-traced `screenshot` of about 600 px, then `style_render <out>`.
 6. Undo with `style_clear <obj>` (the mates, group, selections and settings) or `style_reset` (everything).
 
@@ -53,11 +53,12 @@ A name it would create that already belongs to something else is refused with no
 | Wider reach, no cell | `style_lattice 1ubq, cutoff=8, cell=0` |
 | Closest packing interface | `style_lattice 1ubq, mode=interface` |
 | A chosen mate | `style_lattice 1ubq, mode=interface, mate=1ubq_m0300-1-1` |
+| Formal charges before the interface table | the two `alter ... formal_charge` lines on `polymer.protein` in `using-pymol`, Adding polar hydrogens |
 | Interface interactions | `interactions 1ubq_iface_asu, 1ubq_iface_mate` |
 | After turning the scene | `style_lattice 1ubq` |
 | Undo | `style_clear 1ubq` or `style_reset` |
 
-`style_lattice` arguments and defaults: `obj`, `mode=cutaway_surface`, `cutoff=4`, `cell=1`, `mate=`, `name=`.
+`style_lattice` arguments and defaults: `obj`, `mode=cutaway_surface`, `cutoff=4`, `cell=` (on for cutaways, off for interface), `mate=`, `name=`.
 
 ## Common mistakes
 
@@ -68,5 +69,6 @@ A name it would create that already belongs to something else is refused with no
 | Keeping the cutaway after turning the scene | Mates now in front of the ASU hide it, and mates that were hidden are not needed | Run `style_lattice` again |
 | A transparent grey overview of the whole lattice | The mates are hidden behind it and the figure is hard to read | Show the cutaway, or the interface |
 | Renaming the chains of the copies (`alter ..., chain=...`) to tell them apart | The copies already carry the ASU's chain IDs; renaming them breaks the `chain A` selections written against those IDs, and the interactions table already tells the copies apart by object name | Select by `segi`, or by the mate's object name |
+| Running `interactions` on the interface before setting formal charges | The table lacks salt bridges and cation-pi, with no warning; on 1UBQ it shows two H-bonds instead of two salt bridges plus a cation-pi | Set the charges first (the `using-pymol` `alter` lines on `polymer.protein`), then run `interactions` |
 | Presenting a crystal contact as the biological assembly | A reader takes a packing artefact as a complex | Name it a crystal contact in the caption, unless the user says otherwise |
 | Expecting `style_clear` to restore the camera | The view stays where `style_lattice` left it | `view 1, store` before the command, `view 1, recall` after |
