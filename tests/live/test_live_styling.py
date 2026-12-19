@@ -1234,3 +1234,63 @@ def test_style_ts_keep_shows_the_named_hydrogens(tmp_path: Path) -> None:
     assert r["n_hydrogens"] == 10, r
     assert not any(r["hidden_all"].values()), r
     assert [i for i, on in r["kept"].items() if on] == ["18"], r
+
+
+# --- Crystal lattices ---------------------------------------------------------------------------
+
+UBQ = DATA / "1ubq.cif.gz"
+
+BODY_LATTICE = f"""
+cmd.load({str(UBQ)!r}, "1ubq")
+style_lattice = cmd.keyword["style_lattice"][0]
+r = style_lattice("1ubq")
+to_camera, centre = G["to_camera"], G["_centre"]
+view = list(cmd.get_view())
+
+
+def camera_z(name):
+    return to_camera(view, centre(cmd, name))[2]
+
+
+# Members of the group per PyMOL itself, and the enabled flag of the mates as PyMOL reports it.
+members = cmd.get_object_list("(" + r["group"] + ")")
+enabled = set(cmd.get_names("objects", enabled_only=1))
+segi = []
+cmd.iterate(r["mates"][0], "segi_list.append(segi)", space={{"segi_list": segi}})
+emit({{
+    "all_in_group": sorted(members) == sorted(r["mates"]),
+    "segi": segi[0],
+    "mates": r["mates"],
+    "asu_z": camera_z("1ubq"),
+    "disabled_z": [camera_z(m) for m in r["mates"] if m not in enabled],
+    "enabled_z": [camera_z(m) for m in r["mates"] if m in enabled],
+    "hidden": r["hidden"],
+}})
+"""
+
+
+def test_lattice_on_1ubq(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_LATTICE)
+    assert r["all_in_group"]
+    assert len(r["segi"]) == 8
+    assert r["disabled_z"]
+    assert r["enabled_z"]
+    assert len(r["disabled_z"]) == len(r["hidden"])
+    assert all(z - r["asu_z"] > 5 for z in r["disabled_z"])
+    assert all(z - r["asu_z"] <= 5 for z in r["enabled_z"])
+
+
+BODY_IFACE = f"""
+cmd.load({str(UBQ)!r}, "1ubq")
+style_lattice = cmd.keyword["style_lattice"][0]
+r = style_lattice("1ubq", "interface")
+rows = interactions("1ubq_iface_asu", "1ubq_iface_mate", quiet=1)
+emit({{"mate": r["mate"], "rows": rows}})
+"""
+
+
+def test_interface_table_names_both_objects(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_IFACE, timeout=300)
+    assert r["mate"]
+    assert r["rows"]
+    assert all(a.split(":")[0] in ("1ubq", r["mate"]) for row in r["rows"] for a in row["atoms1"] + row["atoms2"])
