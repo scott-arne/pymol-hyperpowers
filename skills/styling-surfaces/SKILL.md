@@ -94,3 +94,4 @@ His gets no charge colour, as in the paper. Backbone CA and C are bonded to N or
 | A different `range` per figure, or none in the caption | Colours cannot be compared, and readers cannot read the scale | One `range` for the series; in the caption, the printed line for APBS, the map's own units for `source=map` |
 | Expecting `style_clear` to turn ambient occlusion off | Occlusion is global; `style_clear` restores only that object's changes | `style_reset`, or `style_surface ... ao=0` |
 | Deleting the surface or map with `delete` | Settings and records stay behind | `style_clear <obj>` or `style_reset` |
+| Rerunning `style_esp` after deleting the map its ramp was built from | The surface lost its colours with the map, and the rerun is refused (`the previous map ... is no longer loaded`) with nothing changed | `style_clear <obj>`, then `style_esp` again |

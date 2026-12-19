@@ -2724,6 +2724,20 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     units = "kT/e" if origin == "apbs" else "au"
 
     with Transaction(cmd) as tx:
+        # An existing ramp is updated in place (see below), and only its previous map can rebuild it
+        # if a later step fails. Without that map a failure could not be undone, so the call is
+        # refused here, before APBS runs or anything changes.
+        prior = tx.record["owned"].get(ramp_name, {}).get("ramp")
+        if (
+            prior is not None
+            and is_owned(cmd, tx.record, ramp_name)
+            and owned_by(tx.record, ramp_name, target, _ESP_RAMP)
+            and (prior["map"] not in cmd.get_names("all") or cmd.get_type(prior["map"]) != "object:map")
+        ):
+            raise CmdException(
+                f"style_esp: the previous map '{prior['map']}' of {ramp_name} is no longer loaded, so a failed"
+                f" rerun could not be undone; run style_clear {target} first"
+            )
         if not density_map:
             if surf in cmd.get_names("all") or surf in tx.record["owned"]:
                 claim(cmd, tx.record, surf, target, "style_surface")

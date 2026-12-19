@@ -1,5 +1,6 @@
 """Tests for yrb_class, style_surface and style_esp."""
 
+import copy
 import os
 import shutil
 import subprocess
@@ -317,6 +318,78 @@ def test_a_failed_esp_rerun_puts_the_previous_ramp_back(monkeypatch):
     assert "m_esp_ramp" not in stub.enabled
     assert m.read_record(stub)["owned"] == owned
     assert _esp_settings(stub, "m_surf") == {"surface_color": "m_esp_ramp", "surface_ramp_above_mode": 1}
+
+
+def _fail_last_step(monkeypatch, m, stub):
+    """Make the next ``surface_ramp_above_mode`` set fail once: the last step of a ``style_esp`` run."""
+    real_set = stub.set
+
+    def failing_set(name, *args, **kwargs):
+        if name == "surface_ramp_above_mode":
+            monkeypatch.setattr(stub, "set", real_set)
+            raise m.CmdException("boom")
+        return real_set(name, *args, **kwargs)
+
+    monkeypatch.setattr(stub, "set", failing_set)
+
+
+def _snapshot(m, stub):
+    return (
+        copy.deepcopy(m.read_record(stub)),
+        dict(stub.objects),
+        set(stub.enabled),
+        copy.deepcopy(stub.object_settings),
+        len(_ramp_calls(stub)),
+    )
+
+
+def test_an_esp_rerun_is_refused_when_the_previous_map_is_gone(monkeypatch):
+    # The ramp is updated in place, so only the previous map can rebuild it if the rerun fails later.
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map", "pot2": "object:map"})
+    m.style_esp("m", source="map", map="pot")
+    stub.delete("pot")
+    before = _snapshot(m, stub)
+    with monkeypatch.context() as patch:
+        # Before the fix the rerun reached this failure and then failed to undo it.
+        _fail_last_step(patch, m, stub)
+        with pytest.raises(m.CmdException) as info:
+            m.style_esp("m", source="map", map="pot2")
+    assert str(info.value) == (
+        "style_esp: the previous map 'pot' of m_esp_ramp is no longer loaded, so a failed rerun"
+        " could not be undone; run style_clear m first"
+    )
+    assert _snapshot(m, stub) == before
+    # The suggested remedy works.
+    m.style_clear("m", quiet="1")
+    m.style_esp("m", source="map", map="pot2")
+    assert _ramp_calls(stub)[-1][:2] == ("m_esp_ramp", "pot2")
+
+
+def test_an_esp_rerun_is_refused_when_the_previous_apbs_map_is_gone(monkeypatch, tmp_path):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    tool = _fake_tools(tmp_path, "touch esp.dx\n")
+    monkeypatch.setattr(m, "find_tool", lambda n: tool)
+    m.style_esp("m")
+    stub.delete("m_esp_map")
+    before = _snapshot(m, stub)
+    with pytest.raises(m.CmdException, match="the previous map 'm_esp_map' of m_esp_ramp is no longer loaded"):
+        m.style_esp("m", source="map", map="pot")
+    assert _snapshot(m, stub) == before
+
+
+def test_an_esp_rerun_with_another_map_works_while_the_previous_map_is_loaded(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map", "pot2": "object:map"})
+    m.style_esp("m", source="map", map="pot")
+    m.style_esp("m", source="map", map="pot2")
+    assert [a[:2] for a in _ramp_calls(stub)] == [("m_esp_ramp", "pot"), ("m_esp_ramp", "pot2")]
+    assert m.read_record(stub)["owned"]["m_esp_ramp"]["ramp"]["map"] == "pot2"
+    assert _esp_settings(stub, "m_surf") == {"surface_color": "m_esp_ramp", "surface_ramp_above_mode": 1}
+    # A failed rerun rebuilds the ramp from the previous map, which is still loaded.
+    _fail_last_step(monkeypatch, m, stub)
+    with pytest.raises(m.CmdException, match=r"^boom$"):
+        m.style_esp("m", source="map", map="pot")
+    assert _ramp_calls(stub)[-1][:2] == ("m_esp_ramp", "pot2")
+    assert m.read_record(stub)["owned"]["m_esp_ramp"]["ramp"]["map"] == "pot2"
 
 
 def test_a_failed_first_esp_run_deletes_the_new_ramp(monkeypatch):

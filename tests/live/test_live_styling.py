@@ -1083,3 +1083,49 @@ def test_esp_failed_rerun_keeps_the_previous_colouring(tmp_path: Path) -> None:
     assert "m17_esp_ramp" not in failed["enabled"], r
     assert r["next"]["surface_color"] == "m17_esp_ramp", r
     assert r["next"]["coloured"] > 1000, r
+
+
+BODY_ESP_RERUN_WITHOUT_PREVIOUS_MAP = (
+    ESP_RERUN_SETUP
+    + """
+import copy
+
+cmd.map_new("pot2", "gaussian", 1.0, "m17")
+style_esp("m17", "map", "pot", "0.05")
+cmd.delete("pot")
+before_img, before_coloured = shot("before")
+before_record = copy.deepcopy(G["read_record"](cmd))
+before_names = sorted(cmd.get_names("all"))
+try:
+    style_esp("m17", "map", "pot2", "0.08")
+    error = None
+except Exception as exc:
+    error = str(exc)
+after_img, after_coloured = shot("after")
+emit({
+    "error": error,
+    "before_coloured": before_coloured,
+    "coloured": after_coloured,
+    "same_image": bool(np.array_equal(before_img, after_img)),
+    "same_record": G["read_record"](cmd) == before_record,
+    "before_names": before_names,
+    "names": sorted(cmd.get_names("all")),
+    "surface_color": cmd.get("surface_color", "m17_surf"),
+})
+"""
+)
+
+
+def test_esp_rerun_is_refused_once_the_previous_map_is_deleted(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_ESP_RERUN_WITHOUT_PREVIOUS_MAP, timeout=300)
+    # The ramp is updated in place, and without the previous map a failed rerun could not rebuild it.
+    # PyMOL's CmdException prints with an " Error: " prefix.
+    assert (r["error"] or "").endswith(
+        "style_esp: the previous map 'pot' of m17_esp_ramp is no longer loaded, so a failed rerun"
+        " could not be undone; run style_clear m17 first"
+    ), r
+    assert r["same_image"], r
+    assert r["coloured"] == r["before_coloured"], r
+    assert r["same_record"], r
+    assert r["names"] == r["before_names"] == ["m17", "m17_esp_ramp", "m17_surf", "pot2"], r
+    assert r["surface_color"] == "m17_esp_ramp", r
