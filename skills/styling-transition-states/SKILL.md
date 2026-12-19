@@ -73,4 +73,4 @@ Commands go through `do`, one per line.
 | Setting `vdw` by hand with `alter` | The originals are lost, so `style_reset` cannot restore them | `style_ts`, which records them |
 | Perspective projection | Bond lengths on screen are not comparable | `style_scene ortho=1` |
 | `keep=` without `hydrogens=key` | Refused: `keep applies only with hydrogens=key` | Add `hydrogens=key` |
-| Deleting a `ts_bond` distance with `delete` | `ts_relabel` raises for the pair whose atom or object is gone | `style_clear <obj>` or `style_reset` |
+| Deleting a `ts_bond` distance with `delete` | `ts_relabel` silently drops that pair, and leaves the record of the bond it removed until `style_clear` | `style_clear <obj>` or `style_reset` |
