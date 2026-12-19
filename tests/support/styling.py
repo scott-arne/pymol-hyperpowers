@@ -2,6 +2,7 @@
 
 import copy
 import importlib.util
+import math
 import re
 import sys
 import types
@@ -124,6 +125,8 @@ class StubCmd:
       ``AtomProperties``, added when missing).
     - ``bonds``: a set of ``(model, ID1, ID2, order)`` with ``ID1 < ID2``. ``unbond`` also drops the
       bond's own settings, so ``set_bond`` on it does nothing until ``bond`` recreates it, as in PyMOL.
+      ``get_model`` reports the selected atoms and the bonds between them, with their order.
+      ``distance`` between two single atoms adds a measurement object whose extent is their box.
     - ``selections``: selection text, without outer parentheses, to a list of ``(model, index)``.
       Besides these, an object name selects its atoms, ``all`` selects every atom, ``A or B`` joins two
       selections, and ``A and index i+j`` or ``A and id i+j`` narrows one, the forms the script builds;
@@ -601,6 +604,39 @@ class StubCmd:
             self.bond_settings.pop((a["model"], low, high), None)
 
         self._record("unbond", (atom1, atom2, *args), kwargs, act)
+
+    def get_model(self, selection="all", *args, **kwargs):
+        def read():
+            # PyMOL's shape, reduced to what the script reads: ``atom`` entries with ``id`` and
+            # ``index``, and ``bond`` entries with ``index`` (positions in ``atom``) and ``order``,
+            # for the bonds whose two atoms are both selected.
+            atoms = self._selected_atoms(selection)
+            position = {(a["model"], a["ID"]): i for i, a in enumerate(atoms)}
+            bonds = [
+                SimpleNamespace(index=[position[(model, low)], position[(model, high)]], order=order)
+                for model, low, high, order in sorted(self.bonds)
+                if (model, low) in position and (model, high) in position
+            ]
+            return SimpleNamespace(
+                atom=[SimpleNamespace(id=a["ID"], index=a["index"], coord=list(a["coord"])) for a in atoms],
+                bond=bonds,
+            )
+
+        return self._record("get_model", (selection, *args), kwargs, read)
+
+    def distance(self, name, selection1, selection2, *args, **kwargs):
+        def act():
+            # A measurement object between two single atoms; its extent is their bounding box.
+            a, b = self._one_atom(selection1), self._one_atom(selection2)
+            self.objects[name] = "object:measurement"
+            self.enabled.add(name)
+            self.extents[name] = [
+                [min(a["coord"][i], b["coord"][i]) for i in range(3)],
+                [max(a["coord"][i], b["coord"][i]) for i in range(3)],
+            ]
+            return math.dist(a["coord"], b["coord"])
+
+        return self._record("distance", (name, selection1, selection2, *args), kwargs, act)
 
     def get_chains(self, selection="all", *args, **kwargs):
         return self._record(

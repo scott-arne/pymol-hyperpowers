@@ -1,4 +1,4 @@
-"""Tests for the Bondi radii, the element colours and style_ts."""
+"""Tests for the Bondi radii, the element colours, style_ts, ts_bond and ts_relabel."""
 
 import pytest
 
@@ -10,9 +10,15 @@ CARBON_HYDROGENS = "(ts) and hydro and (neighbor ((ts) and elem C))"
 KEEP = "ts and name H7"
 
 
-def _atom(index, elem, name):
+# The camera looks down -z with no rotation, so camera x and y are model x and y.
+IDENTITY_VIEW = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -50.0, 0.0, 0.0, 0.0, 40.0, 60.0, -20.0]
+# Turned 180 degrees about y: camera x is model -x.
+TURNED_VIEW = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, *IDENTITY_VIEW[9:]]
+
+
+def _atom(index, elem, name, model="ts", coord=None):
     return {
-        "model": "ts",
+        "model": model,
         "index": index,
         "ID": index,
         "elem": elem,
@@ -25,13 +31,28 @@ def _atom(index, elem, name):
         "vdw": 1.0,
         "ss": "",
         "reps": 1,
-        "coord": (float(index), 0.0, 0.0),
+        "coord": coord or (float(index), 0.0, 0.0),
     }
 
 
-def ts_stub(monkeypatch, *, settings=None):
-    """A molecule ``ts`` of a carbon, two hydrogens on it (H6 and H7) and an oxygen, every vdw 1.0."""
-    atoms = [_atom(1, "C", "C1"), _atom(2, "H", "H6"), _atom(3, "H", "H7"), _atom(4, "O", "O1")]
+def ts_stub(monkeypatch, *, settings=None, bonded=None, second_object=False):
+    """A molecule ``ts`` of a carbon, two hydrogens on it (H6 and H7), an oxygen and a second carbon.
+
+    Every vdw is 1.0. Atoms 1 to 4 lie on the x axis at x = index, atom 5 (C5) at (1, 2.2, 0), so
+    the centroid is (2.2, 0.44, 0). ``bonded`` replaces the bonds C1-H6, C1-H7 and C1-O1;
+    ``second_object`` adds a molecule ``other`` of one carbon. The view is ``IDENTITY_VIEW``.
+    """
+    atoms = [
+        _atom(1, "C", "C1"),
+        _atom(2, "H", "H6"),
+        _atom(3, "H", "H7"),
+        _atom(4, "O", "O1"),
+        _atom(5, "C", "C5", coord=(1.0, 2.2, 0.0)),
+    ]
+    objects = {"ts": "object:molecule"}
+    if second_object:
+        atoms.append(_atom(1, "C", "C1", model="other"))
+        objects["other"] = "object:molecule"
     selections = {
         HYDROGENS: [("ts", 2), ("ts", 3)],
         CARBON_HYDROGENS: [("ts", 2), ("ts", 3)],
@@ -39,10 +60,12 @@ def ts_stub(monkeypatch, *, settings=None):
         f"(ts) and ({KEEP})": [("ts", 3)],
         "(ts) and (ts and name Q9)": [],
     }
-    bonds = {("ts", 1, 2, 1), ("ts", 1, 3, 1), ("ts", 1, 4, 1)}
-    stub = StubCmd(
-        atoms=atoms, objects={"ts": "object:molecule"}, selections=selections, bonds=bonds, settings=settings
-    )
+    bonds = {("ts", 1, 2, 1), ("ts", 1, 3, 1), ("ts", 1, 4, 1)} if bonded is None else set(bonded)
+    stub = StubCmd(atoms=atoms, objects=objects, selections=selections, bonds=bonds, settings=settings)
+    stub.view = list(IDENTITY_VIEW)
+    stub.get_view = lambda *args, **kwargs: tuple(stub.view)
+    stub.get_state = lambda *args, **kwargs: 1
+    stub.get_coords = lambda selection, *args, **kwargs: [a["coord"] for a in stub._selected_atoms(selection)] or None
     install_stub(monkeypatch, stub)
     return load_script(), stub
 
@@ -105,6 +128,7 @@ def test_style_ts_look(monkeypatch):
         "H6": "hp_st_white",
         "H7": "hp_st_white",
         "O1": "hp_st_el_O",
+        "C5": "hp_st_gray70",
     }
     assert {r for n, (r, *_), _ in stub.calls if n == "show"} == {"sticks", "spheres"}
     assert stub.atom_settings[("ts", 1)]["sphere_scale"] == 0.17
@@ -152,7 +176,7 @@ def test_vdw_shell_is_owned(monkeypatch):
     m.style_ts("ts", vdw_shell="1")
     assert m.is_owned(stub, m.read_record(stub), "ts_vdw")
     shell = [a for a in stub.atoms if a["model"] == "ts_vdw"]
-    assert sorted(a["vdw"] for a in shell) == [1.2, 1.2, 1.52, 1.7]
+    assert sorted(a["vdw"] for a in shell) == [1.2, 1.2, 1.52, 1.7, 1.7]
     # The copy's atoms would keep the source's atom-level sphere_scale, which beats the object's.
     assert not any(k[0] == "ts_vdw" and "sphere_scale" in v for k, v in stub.atom_settings.items())
     assert stub.object_settings["ts_vdw"] == {"sphere_scale": 1.0, "sphere_transparency": 0.7}
@@ -207,3 +231,292 @@ def test_bad_arguments_change_nothing(monkeypatch, kwargs, message):
         m.style_ts(**args)
     assert {a["vdw"] for a in stub.atoms} == {1.0}
     assert not [c for c in stub.calls if c[0] in ("alter", "color", "set", "show", "hide")]
+
+
+# ts_bond and ts_relabel
+
+PAIR_1_5 = "ts_bond:1-5"
+
+
+def test_label_offset_is_perpendicular_and_away():
+    m = load_script()
+    dx, dy = m.label_offset((0.0, 0.0), (2.0, 0.0), (1.0, -3.0))
+    assert (dx, dy) == pytest.approx((0.0, 1.5))
+    dx, dy = m.label_offset((0.0, 0.0), (0.0, 2.0), (5.0, 1.0))
+    assert (dx, dy) == pytest.approx((-1.5, 0.0))
+
+
+def test_label_offset_on_the_centre_takes_the_left_perpendicular():
+    m = load_script()
+    assert m.label_offset((0.0, 0.0), (2.0, 0.0), (1.0, 0.0)) == pytest.approx((0.0, 1.5))
+
+
+def test_label_offset_of_a_bond_seen_end_on_points_away_from_the_centre():
+    m = load_script()
+    assert m.label_offset((1.0, 1.0), (1.0, 1.0), (1.0, 4.0), distance=2.0) == pytest.approx((0.0, -2.0))
+    assert m.label_offset((1.0, 1.0), (1.0, 1.0), (1.0, 1.0)) == pytest.approx((0.0, 1.5))
+
+
+def test_ts_bond_removes_a_bond_and_reset_restores_it(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 1)])
+    assert m.ts_bond("ts and index 1", "ts and index 2", kind="breaking") == "ts_ts_1"
+    assert ("ts", 1, 2, 1) not in stub.bonds
+    m.style_reset(quiet="1")
+    assert ("ts", 1, 2, 1) in stub.bonds
+    assert "ts_ts_1" not in stub.objects
+
+
+def test_style_clear_restores_the_bond_with_its_order_and_deletes_the_outputs(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2), ("ts", 1, 4, 1)])
+    m.ts_bond("ts and index 1", "ts and index 2")
+    m.ts_bond("ts and index 4", "ts and index 1")
+    assert stub.bonds == set()
+    m.style_clear("ts", quiet="1")
+    assert stub.bonds == {("ts", 1, 2, 2), ("ts", 1, 4, 1)}
+    assert set(stub.objects) == {"ts"}
+    record = m.read_record(stub)
+    assert (record["objects"], record["owned"], record["accents"]["on_screen"]) == ({}, {}, {})
+
+
+def test_ts_bond_records_the_removed_bond_and_the_pair(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2)])
+    m.ts_bond("ts and index 2", "ts and index 1")
+    record = m.read_record(stub)
+    assert record["objects"]["ts"]["bonds"] == [[1, 2, 2]]
+    assert record["objects"]["ts"]["ts_pairs"] == {"ts_ts_1": [1, 2]}
+    assert record["owned"]["ts_ts_1"]["command"] == "ts_bond:1-2"
+    assert record["owned"]["ts_ts"]["command"] == "ts_group"
+    assert stub.groups["ts_ts_1"] == "ts_ts"
+
+
+def test_ts_bond_on_an_unbonded_pair_records_no_bond(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    m.ts_bond("ts and index 1", "ts and index 5")
+    assert not [c for c in stub.calls if c[0] in ("unbond", "bond")]
+    assert "bonds" not in m.read_record(stub)["objects"]["ts"]
+
+
+def test_ts_bond_settings_and_colours(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    m.ts_bond("ts and index 1", "ts and index 5", colour="1")
+    s = stub.object_settings["ts_ts_1"]
+    assert (s["dash_radius"], s["dash_length"], s["dash_gap"], s["dash_color"]) == (
+        0.06,
+        0.18,
+        0.16,
+        "hp_st_ts_forming",
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "colour", "expected"),
+    [("forming", "0", "hp_st_gray25"), ("breaking", "0", "hp_st_gray25"), ("breaking", "1", "hp_st_ts_breaking")],
+)
+def test_ts_bond_dash_colour(monkeypatch, kind, colour, expected):
+    m, stub = ts_stub(monkeypatch)
+    m.ts_bond("ts and index 1", "ts and index 5", kind=kind, colour=colour)
+    assert stub.object_settings["ts_ts_1"]["dash_color"] == expected
+
+
+def test_ts_bond_label_settings_and_position(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    m.ts_bond("ts and index 1", "ts and index 5")
+    s = stub.object_settings["ts_ts_1"]
+    assert {k: s[k] for k in ("label_distance_digits", "label_font_id", "label_size")} == {
+        "label_distance_digits": 2,
+        "label_font_id": 7,
+        "label_size": 22,
+    }
+    assert (s["label_color"], s["label_outline_color"]) == ("hp_st_black", "hp_st_white")
+    # C1 (1, 0) to C5 (1, 2.2): perpendicular along x, away from the centroid (2.2, 0.44).
+    assert s["label_position"] == pytest.approx((-1.5, 0.0, 0.0))
+    assert not [c for c in stub.calls if c[0] == "hide"]
+    assert m.read_record(stub)["accents"]["on_screen"] == {"ts_ts_1": ["hp_st_gray25"]}
+
+
+def test_ts_bond_without_a_label_hides_it(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    m.ts_bond("ts and index 1", "ts and index 5", label="0")
+    # Hidden on the staged object, before it takes its final name.
+    assert [a[0] for n, a, _ in stub.calls if n == "hide"] == ["labels"]
+    assert not any(k.startswith("label_") for k in stub.object_settings["ts_ts_1"])
+
+
+def test_ts_bond_argument_errors(monkeypatch):
+    m, _stub = ts_stub(monkeypatch, second_object=True)
+    with pytest.raises(m.CmdException, match="a1"):
+        m.ts_bond("ts and elem C", "ts and index 5")
+    with pytest.raises(m.CmdException, match="one object"):
+        m.ts_bond("ts and index 1", "other and index 1")
+    with pytest.raises(m.CmdException, match="kind"):
+        m.ts_bond("ts and index 1", "ts and index 5", kind="partial")
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs", "message"),
+    [
+        (("ts and index 1", "ts and elem C"), {}, "a2 must select one atom, not 2"),
+        (("ts and index 9", "ts and index 5"), {}, "a1 matches no atoms"),
+        (("ts and index 1", "ts and index 9"), {}, "a2 matches no atoms"),
+        (("ts and index 1", "ts and index 1"), {}, "a1 and a2 select the same atom"),
+        (("ts and index 1", "ts and index 5"), {"colour": "2"}, "colour must be 0 or 1"),
+        (("ts and index 1", "ts and index 5"), {"label": "yes"}, "label must be 0 or 1"),
+    ],
+)
+def test_bad_ts_bond_arguments_change_nothing(monkeypatch, args, kwargs, message):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 5, 1)])
+    with pytest.raises(m.CmdException, match=message):
+        m.ts_bond(*args, **kwargs)
+    assert stub.bonds == {("ts", 1, 5, 1)}
+    assert set(stub.objects) == {"ts"}
+    assert m.read_record(stub)["objects"] == {}
+
+
+def test_an_atom_id_shared_by_two_atoms_is_refused(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 5, 1)])
+    stub.atoms[2]["ID"] = 5  # H7 now shares C5's ID, so "id 5" would select both.
+    with pytest.raises(m.CmdException, match="a2: atom ID 5 is not unique in ts"):
+        m.ts_bond("ts and index 1", "ts and index 5")
+    assert stub.bonds == {("ts", 1, 5, 1)}
+    assert set(stub.objects) == {"ts"}
+
+
+def test_illegal_target_name_changes_nothing(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 1)])
+    stub.get_legal_name = lambda n: n + "_x"
+    with pytest.raises(m.CmdException, match="not a legal PyMOL name"):
+        m.ts_bond("ts and index 1", "ts and index 2")
+    assert ("ts", 1, 2, 1) in stub.bonds
+    assert m.read_record(stub)["objects"] == {}
+
+
+@pytest.mark.parametrize("taken", ["ts_ts", "ts_ts_1"])
+def test_a_foreign_output_name_is_refused_and_nothing_changes(monkeypatch, taken):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 1)])
+    stub.objects[taken] = "object:molecule"
+    if taken == "ts_ts_1":
+        # A foreign object under the next free name is skipped, not refused.
+        assert m.ts_bond("ts and index 1", "ts and index 2") == "ts_ts_2"
+        return
+    with pytest.raises(m.CmdException, match="'ts_ts' exists and was not created by styling"):
+        m.ts_bond("ts and index 1", "ts and index 2")
+    assert stub.bonds == {("ts", 1, 2, 1)}
+    assert set(stub.objects) == {"ts", "ts_ts"}
+    assert m.read_record(stub)["objects"] == {}
+
+
+def test_rerun_on_the_same_pair_replaces(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    m.ts_bond("ts and index 1", "ts and index 5")
+    m.ts_bond("ts and index 1", "ts and index 5", colour="1")
+    assert [n for n in stub.objects if n.startswith("ts_ts_")] == ["ts_ts_1"]
+
+
+def test_rerun_keeps_the_group_and_the_first_bond_record(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 5, 2)])
+    m.ts_bond("ts and index 1", "ts and index 5")
+    m.ts_bond("ts and index 5", "ts and index 1", colour="1")
+    assert set(stub.objects) == {"ts", "ts_ts", "ts_ts_1"}
+    assert stub.groups == {"ts_ts_1": "ts_ts"}
+    assert stub.object_settings["ts_ts_1"]["dash_color"] == "hp_st_ts_forming"
+    record = m.read_record(stub)
+    assert record["objects"]["ts"]["bonds"] == [[1, 5, 2]]
+    assert record["objects"]["ts"]["ts_pairs"] == {"ts_ts_1": [1, 5]}
+    # The group was staged once, on the first run.
+    assert len([a for n, a, _ in stub.calls if n == "group" and a[0].startswith("_hp_st_tmp_")]) == 1
+
+
+def test_a_second_pair_gets_the_next_number_in_the_same_group(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 1)])
+    assert m.ts_bond("ts and index 1", "ts and index 5") == "ts_ts_1"
+    assert m.ts_bond("ts and index 1", "ts and index 2", kind="breaking") == "ts_ts_2"
+    assert stub.groups == {"ts_ts_1": "ts_ts", "ts_ts_2": "ts_ts"}
+    assert m.read_record(stub)["objects"]["ts"]["ts_pairs"] == {"ts_ts_1": [1, 5], "ts_ts_2": [1, 2]}
+    m.style_reset(quiet="1")
+    assert set(stub.objects) == {"ts"}
+    assert stub.bonds == {("ts", 1, 2, 1)}
+
+
+@pytest.mark.parametrize(
+    "fail",
+    [
+        {"fail": {"distance": 1}},
+        {"fail": {"group": 2}},
+        {"fail": {"set_name": 2}},
+        {"fail_after": {"unbond": 1}},
+        {"fail": {"unbond": 1}},
+    ],
+)
+def test_a_failure_partway_rolls_everything_back(monkeypatch, fail):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2)])
+    for table, entries in fail.items():
+        getattr(stub, table).update(entries)
+    with pytest.raises(m.CmdException, match="injected"):
+        m.ts_bond("ts and index 1", "ts and index 2")
+    assert stub.bonds == {("ts", 1, 2, 2)}
+    assert set(stub.objects) == {"ts"}
+    assert stub.groups == {}
+    assert m.read_record(stub) == m._empty_record()
+
+
+def test_a_failed_rerun_keeps_the_previous_object_and_record(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2)])
+    m.ts_bond("ts and index 1", "ts and index 2")
+    before = m.read_record(stub)
+    settings = dict(stub.object_settings["ts_ts_1"])
+    stub.fail["distance"] = 2
+    with pytest.raises(m.CmdException, match="injected distance failure"):
+        m.ts_bond("ts and index 1", "ts and index 2", colour="1")
+    assert set(stub.objects) == {"ts", "ts_ts", "ts_ts_1"}
+    assert stub.groups == {"ts_ts_1": "ts_ts"}
+    assert stub.object_settings["ts_ts_1"] == settings
+    assert stub.bonds == set()
+    assert m.read_record(stub) == before
+    m.style_reset(quiet="1")
+    assert stub.bonds == {("ts", 1, 2, 2)}
+
+
+def test_a_rollback_does_not_bond_a_pair_that_is_still_bonded(monkeypatch):
+    # PyMOL 3.2 adds a second bond when ``bond`` joins atoms already bonded.
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2)])
+    stub.fail["unbond"] = 1
+    with pytest.raises(m.CmdException, match="injected unbond failure"):
+        m.ts_bond("ts and index 1", "ts and index 2")
+    assert not [c for c in stub.calls if c[0] == "bond"]
+
+
+def test_reset_does_not_bond_a_pair_the_user_bonded_again(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2)])
+    m.ts_bond("ts and index 1", "ts and index 2")
+    stub.bonds.add(("ts", 1, 2, 1))
+    m.style_reset(quiet="1")
+    assert not [c for c in stub.calls if c[0] == "bond"]
+    assert stub.bonds == {("ts", 1, 2, 1)}
+
+
+def test_ts_relabel_follows_the_view(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 1)])
+    m.ts_bond("ts and index 1", "ts and index 5")
+    m.ts_bond("ts and index 1", "ts and index 2")
+    # C1 (1, 0) to H6 (2, 0): perpendicular along y, away from the centroid's y of 0.44.
+    assert stub.object_settings["ts_ts_2"]["label_position"] == pytest.approx((0.0, -1.5, 0.0))
+    stub.view = list(TURNED_VIEW)
+    assert m.ts_relabel("ts") == 2
+    assert stub.object_settings["ts_ts_1"]["label_position"] == pytest.approx((1.5, 0.0, 0.0))
+    assert stub.object_settings["ts_ts_2"]["label_position"] == pytest.approx((0.0, -1.5, 0.0))
+    assert m.is_owned(stub, m.read_record(stub), "ts_ts_1")
+
+
+def test_ts_relabel_skips_a_pair_object_the_user_replaced(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    m.ts_bond("ts and index 1", "ts and index 5")
+    stub.delete("ts_ts_1")
+    stub.objects["ts_ts_1"] = "object:molecule"
+    assert m.ts_relabel("ts") == 0
+    assert "ts_ts_1" not in m.read_record(stub)["objects"]["ts"]["ts_pairs"]
+
+
+def test_ts_relabel_without_pairs(monkeypatch, capsys):
+    m, _stub = ts_stub(monkeypatch)
+    assert m.ts_relabel("ts") == 0
+    assert "no ts_bond pairs" in capsys.readouterr().out

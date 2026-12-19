@@ -322,6 +322,8 @@ COMMANDS = {
     "style_surface": ("m",),
     "style_esp": ("m",),
     "style_ts": ("m",),
+    "ts_bond": ("m", "m"),
+    "ts_relabel": ("m",),
 }
 
 

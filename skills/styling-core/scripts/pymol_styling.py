@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import copy
+import functools
 import math
 import os
 import secrets
@@ -525,6 +526,10 @@ def _apply_enabled(cmd: Any, obj: str, enabled: bool) -> None:  # noqa: ANN401
 
 
 def _restore_bond(cmd: Any, obj: str, id1: int, id2: int, order: int) -> None:  # noqa: ANN401
+    # Measured in PyMOL 3.2: ``bond`` on atoms already bonded adds a second bond. A rollback after an
+    # ``unbond`` that never acted, or a reset after the user bonded the pair again, must leave it.
+    if cmd.get_model(f"({obj}) and id {id1}+{id2}").bond:
+        return
     cmd.bond(f"({obj}) and id {id1}", f"({obj}) and id {id2}", order)
 
 
@@ -887,6 +892,14 @@ class Transaction:
         self._object(obj).setdefault("cell", current)
         self.add_undo(lambda: _apply_cell(cmd, obj, current))
         cmd.show("cell", obj)
+
+    def object_entry(self, obj: str) -> dict[str, Any]:
+        """Return the record entry of ``obj``, creating it, for data a command keeps about the object.
+
+        :param obj: The object name.
+        :returns: The entry, changed in place.
+        """
+        return self._object(obj)
 
     def record_bond(self, obj: str, id1: int, id2: int, order: int) -> None:
         """Record a bond the caller is about to remove, so that reset and rollback put it back.
@@ -3092,6 +3105,227 @@ def style_ts(  # noqa: PLR0917  # PyMOL passes command arguments positionally
         print("style_ts: run style_scene ortho=1 for an orthographic view")
 
 
+TS_LABEL_OFFSET = 1.5
+# Below this on-screen length, in angstroms, a bond is seen end on and has no perpendicular.
+_END_ON = 1e-6
+_TS_KINDS = ("forming", "breaking")
+_TS_KIND_COLOURS = {"forming": "hp_st_ts_forming", "breaking": "hp_st_ts_breaking"}
+# ``pretty.py``'s ``dash_gap 0.01`` drew forming bonds as solid lines.
+_TS_DASH: dict[str, float] = {"dash_radius": 0.06, "dash_length": 0.18, "dash_gap": 0.16}
+_TS_LABEL: dict[str, object] = {
+    "label_distance_digits": 2,
+    "label_font_id": 7,
+    "label_size": 22,
+    "label_color": "hp_st_black",
+    "label_outline_color": "hp_st_white",
+}
+# The owned-output key of the group holding a target's pair objects; each pair has its own key.
+_TS_GROUP = "ts_group"
+
+
+def label_offset(
+    a: tuple[float, float], b: tuple[float, float], centre: tuple[float, float], distance: float = TS_LABEL_OFFSET
+) -> tuple[float, float]:
+    """Return the screen-space offset that moves a bond's label off the bond, away from the molecule.
+
+    The offset is perpendicular to ``b - a`` and points away from ``centre``; when ``centre`` lies
+    on the line through the bond (the midpoint included), the +90 degree perpendicular is taken.
+    A bond seen end on has every direction perpendicular, so the offset then points from
+    ``centre`` to the bond, or straight up when they coincide.
+
+    :param a: The first atom's camera x and y.
+    :param b: The second atom's camera x and y.
+    :param centre: The molecule centroid's camera x and y.
+    :param distance: The offset's length, in angstroms.
+    :returns: The offset's x and y.
+    """
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    mx, my = (a[0] + b[0]) / 2 - centre[0], (a[1] + b[1]) / 2 - centre[1]
+    length = math.hypot(dx, dy)
+    if length < _END_ON:
+        away = math.hypot(mx, my)
+        if away < _END_ON:
+            return (0.0, distance)
+        return (mx / away * distance, my / away * distance)
+    px, py = -dy / length, dx / length
+    if px * mx + py * my < 0:
+        px, py = -px, -py
+    return (px * distance, py * distance)
+
+
+def _atom_coord(cmd: Any, obj: str, atom_id: int) -> Vec:  # noqa: ANN401
+    rows = _coords(cmd, f"({obj}) and id {atom_id}")
+    if len(rows) != 1:
+        raise CmdException(f"atom ID {atom_id} of {obj} matches {len(rows)} atoms, not one")
+    return rows[0]
+
+
+def ts_label_position(cmd: Any, obj: str, id1: int, id2: int) -> tuple[float, float, float]:  # noqa: ANN401
+    """Return the ``label_position`` that sets a pair's label off the bond in the current view.
+
+    :param cmd: The PyMOL command module.
+    :param obj: The molecule holding both atoms.
+    :param id1: The first atom's ``ID``.
+    :param id2: The second atom's ``ID``.
+    :returns: The screen-space offset from :func:`label_offset`, with z 0.
+    :raises CmdException: When an ID does not select exactly one atom of ``obj``.
+    """
+    view = cmd.get_view()
+    a = to_camera(view, _atom_coord(cmd, obj, id1))
+    b = to_camera(view, _atom_coord(cmd, obj, id2))
+    points = _coords(cmd, f"({obj})")
+    centroid = (
+        sum(p[0] for p in points) / len(points),
+        sum(p[1] for p in points) / len(points),
+        sum(p[2] for p in points) / len(points),
+    )
+    c = to_camera(view, centroid)
+    dx, dy = label_offset((a[0], a[1]), (b[0], b[1]), (c[0], c[1]))
+    return (dx, dy, 0.0)
+
+
+def _ts_atom(cmd: Any, selection: str, argument: str) -> tuple[str, int]:  # noqa: ANN401
+    """Return the object and ``ID`` of the one atom a ``ts_bond`` argument selects.
+
+    :raises CmdException: Naming ``argument``, when the selection is empty, spans objects, holds
+        more than one atom, or its atom's ID is shared within the object, so that the bond record
+        could not find it again.
+    """
+    obj = single_object(cmd, selection, argument)
+    ids: list[int] = []
+    cmd.iterate(f"({selection})", "ids.append(ID)", space={"ids": ids})
+    if len(ids) != 1:
+        raise CmdException(f"{argument} must select one atom, not {len(ids)}: {selection}")
+    atom_id = int(ids[0])
+    if cmd.count_atoms(f"({obj}) and id {atom_id}") != 1:
+        raise CmdException(f"{argument}: atom ID {atom_id} is not unique in {obj}; give its atoms unique IDs")
+    return obj, atom_id
+
+
+def _ts_pair_name(cmd: Any, record: dict[str, Any], obj: str, command: str) -> str:  # noqa: ANN401
+    """Return the pair's existing object name, or ``<obj>_ts_<n>`` with the lowest free ``n``."""
+    owned: dict[str, dict[str, Any]] = record["owned"]
+    for name, entry in owned.items():
+        if entry["target"] == obj and entry["command"] == command and is_owned(cmd, record, name):
+            return name
+    taken = set(cmd.get_names("all"))
+    n = 1
+    while f"{obj}_ts_{n}" in taken:
+        n += 1
+    return derived_name(cmd, obj, f"ts_{n}")
+
+
+def ts_bond(a1: str, a2: str, kind: str = "forming", colour: str = "0", label: str = "1") -> str:
+    """Draw a forming or breaking bond as a dashed, labelled distance, removing the bond PyMOL guessed.
+
+    The distance object ``<obj>_ts_<n>`` goes into the owned group ``<obj>_ts``. A bond between the
+    two atoms is removed and recorded, so ``style_clear <obj>`` and ``style_reset`` put it back with
+    its order. Running it again on the same pair replaces that pair's object.
+
+    :param a1: One atom.
+    :param a2: Another atom of the same object.
+    :param kind: ``forming`` or ``breaking``.
+    :param colour: ``1`` to colour the dashes by ``kind``; ``0`` for grey.
+    :param label: ``1`` to label the distance, set off the bond on the side away from the molecule;
+        ``0`` to hide the label.
+    :returns: The distance object's name.
+    :raises CmdException: When an argument is invalid, a selection is not one atom, the atoms lie in
+        different objects, or an output name is not legal or is taken; nothing is changed.
+    """
+    cmd = _cmd()
+    ensure_session(cmd)
+    bond_kind = parse_choice(kind, "kind", _TS_KINDS)
+    coloured = parse_flag(colour, "colour")
+    labelled = parse_flag(label, "label")
+    sel1, sel2 = str(a1).strip(), str(a2).strip()
+    obj, first = _ts_atom(cmd, sel1, "a1")
+    other, second = _ts_atom(cmd, sel2, "a2")
+    if other != obj:
+        raise CmdException(f"a1 and a2 must select atoms of one object, not {obj} and {other}")
+    if first == second:
+        raise CmdException("a1 and a2 select the same atom")
+    low, high = sorted((first, second))
+    command = f"ts_bond:{low}-{high}"
+    group = derived_name(cmd, obj, "ts")
+    atom1, atom2 = f"({obj}) and id {low}", f"({obj}) and id {high}"
+    position = ts_label_position(cmd, obj, low, high) if labelled else None
+    dash_colour = _TS_KIND_COLOURS[bond_kind] if coloured else "hp_st_gray25"
+
+    def build_group(temp: Callable[[str], str]) -> dict[str, str]:
+        staged = temp("ts")
+        cmd.group(staged)
+        return {staged: group}
+
+    with Transaction(cmd) as tx:
+        record = tx.record
+        name = _ts_pair_name(cmd, record, obj, command)
+        # Both names are refused before anything changes.
+        claim(cmd, record, group, obj, _TS_GROUP)
+        claim(cmd, record, name, obj, command)
+
+        def build(temp: Callable[[str], str]) -> dict[str, str]:
+            staged = temp("ts_bond")
+            cmd.distance(staged, atom1, atom2, mode=0, zoom=0)
+            for setting, size in _TS_DASH.items():
+                cmd.set(setting, size, staged, quiet=1)
+            cmd.set("dash_color", dash_colour, staged, quiet=1)
+            if position is None:
+                cmd.hide("labels", staged)
+            else:
+                for setting, value in _TS_LABEL.items():
+                    cmd.set(setting, value, staged, quiet=1)
+                cmd.set("label_position", position, staged, quiet=1)
+            return {staged: name}
+
+        bonds = cmd.get_model(f"({obj}) and id {low}+{high}").bond
+        if bonds:
+            tx.record_bond(obj, low, high, int(bonds[0].order))
+            cmd.unbond(atom1, atom2)
+        # The group is made once and kept, so a rerun on one pair leaves the other pairs in it.
+        if not (is_owned(cmd, record, group) and owned_by(record, group, obj, _TS_GROUP)):
+            replace_outputs(tx, obj, _TS_GROUP, build_group)
+        replace_outputs(tx, obj, command, build)
+        cmd.group(group, name)
+        note_on_screen(record, [dash_colour], name)
+        pairs: dict[str, list[int]] = tx.object_entry(obj).setdefault("ts_pairs", {})
+        for stale in [n for n, ids in pairs.items() if ids == [low, high]]:
+            del pairs[stale]
+        pairs[name] = [low, high]
+    return name
+
+
+def ts_relabel(obj: str) -> int:
+    """Set the labels of an object's ``ts_bond`` distances off their bonds again, for the current view.
+
+    The side away from the molecule depends on the view, so run it after turning the molecule.
+    A recorded pair whose object is gone or was replaced is skipped and forgotten.
+
+    :param obj: The molecule ``ts_bond`` was run on.
+    :returns: The number of distance objects relabelled.
+    :raises CmdException: When ``obj`` is not a molecule object, or a pair's atom is gone.
+    """
+    cmd = _cmd()
+    ensure_session(cmd)
+    target = str(obj).strip()
+    require_molecule(cmd, target)
+    count = 0
+    with Transaction(cmd) as tx:
+        record = tx.record
+        pairs = record["objects"].get(target, {}).get("ts_pairs", {})
+        for name, (id1, id2) in list(pairs.items()):
+            if not (is_owned(cmd, record, name) and owned_by(record, name, target, f"ts_bond:{id1}-{id2}")):
+                del pairs[name]
+                continue
+            position = ts_label_position(cmd, target, id1, id2)
+            before = object_own_setting(cmd, "label_position", name)
+            tx.add_undo(functools.partial(_apply_object_setting, cmd, "label_position", name, before))
+            cmd.set("label_position", position, name, quiet=1)
+            count += 1
+    if not pairs:
+        print(f"ts_relabel: no ts_bond pairs recorded for {target}")
+    return count
+
+
 try:
     from pymol import cmd as _pymol_cmd
 except ImportError:
@@ -3114,3 +3348,5 @@ else:
     _pymol_cmd.extend("style_surface", style_surface)
     _pymol_cmd.extend("style_esp", style_esp)
     _pymol_cmd.extend("style_ts", style_ts)
+    _pymol_cmd.extend("ts_bond", ts_bond)
+    _pymol_cmd.extend("ts_relabel", ts_relabel)
