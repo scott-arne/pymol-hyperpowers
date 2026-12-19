@@ -125,6 +125,14 @@ def test_style_chains_and_ligand_accent(monkeypatch, capsys):
         m.style_ligand("lig", accent="hp_st_light_1")
 
 
+def test_style_chains_prints_the_colour_of_each_chain(monkeypatch, capsys):
+    m, _stub = protein_with_chains(monkeypatch, "AB")
+    m.style_chains("m")
+    assert capsys.readouterr().out.splitlines() == [
+        "style_chains: coloured 2 chains of m: A hp_st_light_1, B hp_st_light_2"
+    ]
+
+
 def test_style_ligand_twice_keeps_its_accent(monkeypatch):
     m, _stub = protein_with_chains(monkeypatch, "ABCDEFGHI")
     m.style_chains("m")

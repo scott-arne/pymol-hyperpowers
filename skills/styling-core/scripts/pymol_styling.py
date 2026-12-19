@@ -2319,7 +2319,10 @@ def style_chains(obj: str, palette: str = "Light", quiet: str = "0") -> dict[str
     if repeated:
         print(f"style_chains: palette repeats for chains {', '.join(repeated)}")
     if not silent:
-        print(f"style_chains: coloured {len(colours)} chains of {target}")
+        # The MCP ``do`` tool returns printed output only, so the colours go in the summary.
+        empty = '""'
+        listing = ", ".join(f"{chain or empty} {name}" for chain, name in colours.items())
+        print(f"style_chains: coloured {len(colours)} chains of {target}: {listing}")
     return colours
 
 
