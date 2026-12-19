@@ -13,6 +13,7 @@ import copy
 import functools
 import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -3132,8 +3133,11 @@ _TS_LABEL: dict[str, object] = {
     "label_color": "hp_st_black",
     "label_outline_color": "hp_st_white",
 }
-# The owned-output key of the group holding a target's pair objects; each pair has its own key.
+# The owned-output key prefix of a group holding a target's pair objects, completed with the
+# group's name so that groups under different ``name=`` bases do not replace one another.
 _TS_GROUP = "ts_group"
+# PyMOL's default ``label_position`` depth, which draws a label in front of the atom under it.
+_TS_LABEL_DEPTH = 1.75
 
 
 def label_offset(
@@ -3180,7 +3184,7 @@ def ts_label_position(cmd: Any, obj: str, id1: int, id2: int) -> tuple[float, fl
     :param obj: The molecule holding both atoms.
     :param id1: The first atom's ``ID``.
     :param id2: The second atom's ``ID``.
-    :returns: The screen-space offset from :func:`label_offset`, with z 0.
+    :returns: The screen-space offset from :func:`label_offset`, at PyMOL's default label depth.
     :raises CmdException: When an ID does not select exactly one atom of ``obj``.
     """
     view = cmd.get_view()
@@ -3194,7 +3198,7 @@ def ts_label_position(cmd: Any, obj: str, id1: int, id2: int) -> tuple[float, fl
     )
     c = to_camera(view, centroid)
     dx, dy = label_offset((a[0], a[1]), (b[0], b[1]), (c[0], c[1]))
-    return (dx, dy, 0.0)
+    return (dx, dy, _TS_LABEL_DEPTH)
 
 
 def _ts_atom(cmd: Any, selection: str, argument: str) -> tuple[str, int]:  # noqa: ANN401
@@ -3215,32 +3219,62 @@ def _ts_atom(cmd: Any, selection: str, argument: str) -> tuple[str, int]:  # noq
     return obj, atom_id
 
 
-def _ts_pair_name(cmd: Any, record: dict[str, Any], obj: str, command: str) -> str:  # noqa: ANN401
-    """Return the pair's existing object name, or ``<obj>_ts_<n>`` with the lowest free ``n``."""
+def _ts_pair_name(cmd: Any, record: dict[str, Any], obj: str, command: str, base: str) -> str:  # noqa: ANN401
+    """Return the pair's existing object name under ``base``, or ``<base>_ts_<n>`` with the lowest free ``n``.
+
+    A pair last drawn under another base gets a new name, so the rerun moves it to the new group.
+    """
     owned: dict[str, dict[str, Any]] = record["owned"]
     for name, entry in owned.items():
-        if entry["target"] == obj and entry["command"] == command and is_owned(cmd, record, name):
+        if (
+            entry["target"] == obj
+            and entry["command"] == command
+            and re.fullmatch(rf"{re.escape(base)}_ts_\d+", name)
+            and is_owned(cmd, record, name)
+        ):
             return name
     taken = set(cmd.get_names("all"))
     n = 1
-    while f"{obj}_ts_{n}" in taken:
+    while f"{base}_ts_{n}" in taken:
         n += 1
-    return derived_name(cmd, obj, f"ts_{n}")
+    return derived_name(cmd, base, f"ts_{n}")
 
 
-def ts_bond(a1: str, a2: str, kind: str = "forming", colour: str = "0", label: str = "1") -> str:
+def _drop_empty_ts_groups(cmd: Any, record: dict[str, Any], obj: str, keep: str) -> None:  # noqa: ANN401
+    """Delete the owned pair groups of ``obj`` other than ``keep`` that hold no pair any more.
+
+    A backup of a replaced pair object does not count as a member: it is deleted on commit.
+    """
+    for name, entry in list(record["owned"].items()):
+        if name == keep or entry["target"] != obj or not entry["command"].startswith(f"{_TS_GROUP}:"):
+            continue
+        if not is_owned(cmd, record, name):
+            continue
+        if any(not m.startswith(_BACKUP_PREFIX) for m in _group_members(cmd, name)):
+            continue
+        _delete_outputs(cmd, [name])
+        del record["owned"][name]
+
+
+def ts_bond(  # noqa: PLR0917  # PyMOL passes command arguments positionally
+    a1: str, a2: str, kind: str = "forming", colour: str = "0", label: str = "1", name: str = ""
+) -> str:
     """Draw a forming or breaking bond as a dashed, labelled distance, removing the bond PyMOL guessed.
 
     The distance object ``<obj>_ts_<n>`` goes into the owned group ``<obj>_ts``. A bond between the
     two atoms is removed and recorded, so ``style_clear <obj>`` and ``style_reset`` put it back with
-    its order. Running it again on the same pair replaces that pair's object.
+    its order. Running it again on the same pair replaces that pair's object. ``name=`` replaces
+    ``<obj>`` in both names; the pair is still recorded under ``<obj>``, so ``ts_relabel``,
+    ``style_clear <obj>`` and ``style_reset`` cover it. Rerunning a pair under another base moves it
+    to that base's group and deletes the old group when it is left empty.
 
     :param a1: One atom.
     :param a2: Another atom of the same object.
     :param kind: ``forming`` or ``breaking``.
     :param colour: ``1`` to colour the dashes by ``kind``; ``0`` for grey.
     :param label: ``1`` to label the distance, set off the bond on the side away from the molecule;
-        ``0`` to hide the label.
+        ``0`` to hide the label; the label is drawn in front of the atoms.
+    :param name: The base of the output names, in place of ``<obj>``.
     :returns: The distance object's name.
     :raises CmdException: When an argument is invalid, a selection is not one atom, the atoms lie in
         different objects, or an output name is not legal or is taken; nothing is changed.
@@ -3259,7 +3293,9 @@ def ts_bond(a1: str, a2: str, kind: str = "forming", colour: str = "0", label: s
         raise CmdException("a1 and a2 select the same atom")
     low, high = sorted((first, second))
     command = f"ts_bond:{low}-{high}"
-    group = derived_name(cmd, obj, "ts")
+    base = str(name).strip() or obj
+    group = derived_name(cmd, base, "ts")
+    group_command = f"{_TS_GROUP}:{group}"
     atom1, atom2 = f"({obj}) and id {low}", f"({obj}) and id {high}"
     position = ts_label_position(cmd, obj, low, high) if labelled else None
     dash_colour = _TS_KIND_COLOURS[bond_kind] if coloured else "hp_st_gray25"
@@ -3271,10 +3307,10 @@ def ts_bond(a1: str, a2: str, kind: str = "forming", colour: str = "0", label: s
 
     with Transaction(cmd) as tx:
         record = tx.record
-        name = _ts_pair_name(cmd, record, obj, command)
+        pair = _ts_pair_name(cmd, record, obj, command, base)
         # Both names are refused before anything changes.
-        claim(cmd, record, group, obj, _TS_GROUP)
-        claim(cmd, record, name, obj, command)
+        claim(cmd, record, group, obj, group_command)
+        claim(cmd, record, pair, obj, command)
 
         def build(temp: Callable[[str], str]) -> dict[str, str]:
             staged = temp("ts_bond")
@@ -3288,23 +3324,25 @@ def ts_bond(a1: str, a2: str, kind: str = "forming", colour: str = "0", label: s
                 for setting, value in _TS_LABEL.items():
                     cmd.set(setting, value, staged, quiet=1)
                 cmd.set("label_position", position, staged, quiet=1)
-            return {staged: name}
+            return {staged: pair}
 
         bonds = cmd.get_model(f"({obj}) and id {low}+{high}").bond
         if bonds:
             tx.record_bond(obj, low, high, int(bonds[0].order))
             cmd.unbond(atom1, atom2)
         # The group is made once and kept, so a rerun on one pair leaves the other pairs in it.
-        if not (is_owned(cmd, record, group) and owned_by(record, group, obj, _TS_GROUP)):
-            replace_outputs(tx, obj, _TS_GROUP, build_group)
+        if not (is_owned(cmd, record, group) and owned_by(record, group, obj, group_command)):
+            replace_outputs(tx, obj, group_command, build_group)
         replace_outputs(tx, obj, command, build)
-        cmd.group(group, name)
-        note_on_screen(record, [dash_colour], name)
+        cmd.group(group, pair)
+        note_on_screen(record, [dash_colour], pair)
         pairs: dict[str, list[int]] = tx.object_entry(obj).setdefault("ts_pairs", {})
         for stale in [n for n, ids in pairs.items() if ids == [low, high]]:
             del pairs[stale]
-        pairs[name] = [low, high]
-    return name
+        pairs[pair] = [low, high]
+        # Last, so that nothing after a deletion can fail and leave the old group half-removed.
+        _drop_empty_ts_groups(cmd, record, obj, group)
+    return pair
 
 
 def ts_relabel(obj: str) -> int:

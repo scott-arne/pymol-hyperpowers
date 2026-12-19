@@ -1186,7 +1186,7 @@ emit({"length": (x * x + y * y) ** 0.5, "z": z})
 def test_label_position_is_a_screen_offset(tmp_path: Path) -> None:
     r = probe(tmp_path, BODY_LABEL)
     assert r["length"] == pytest.approx(1.5, abs=0.01), r
-    assert r["z"] == 0.0, r
+    assert r["z"] == 1.75, r
 
 
 BODY_ELEMENTS = """

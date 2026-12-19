@@ -319,7 +319,7 @@ def test_ts_bond_records_the_removed_bond_and_the_pair(monkeypatch):
     assert record["objects"]["ts"]["bonds"] == [[1, 2, 2]]
     assert record["objects"]["ts"]["ts_pairs"] == {"ts_ts_1": [1, 2]}
     assert record["owned"]["ts_ts_1"]["command"] == "ts_bond:1-2"
-    assert record["owned"]["ts_ts"]["command"] == "ts_group"
+    assert record["owned"]["ts_ts"]["command"] == "ts_group:ts_ts"
     assert stub.groups["ts_ts_1"] == "ts_ts"
 
 
@@ -363,7 +363,7 @@ def test_ts_bond_label_settings_and_position(monkeypatch):
     }
     assert (s["label_color"], s["label_outline_color"]) == ("hp_st_black", "hp_st_white")
     # C1 (1, 0) to C5 (1, 2.2): perpendicular along x, away from the centroid (2.2, 0.44).
-    assert s["label_position"] == pytest.approx((-1.5, 0.0, 0.0))
+    assert s["label_position"] == pytest.approx((-1.5, 0.0, 1.75))
     assert not [c for c in stub.calls if c[0] == "hide"]
     assert m.read_record(stub)["accents"]["on_screen"] == {"ts_ts_1": ["hp_st_gray25"]}
 
@@ -424,19 +424,77 @@ def test_illegal_target_name_changes_nothing(monkeypatch):
     assert m.read_record(stub)["objects"] == {}
 
 
-@pytest.mark.parametrize("taken", ["ts_ts", "ts_ts_1"])
-def test_a_foreign_output_name_is_refused_and_nothing_changes(monkeypatch, taken):
+def test_a_foreign_group_name_is_refused_and_nothing_changes(monkeypatch):
     m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 1)])
-    stub.objects[taken] = "object:molecule"
-    if taken == "ts_ts_1":
-        # A foreign object under the next free name is skipped, not refused.
-        assert m.ts_bond("ts and index 1", "ts and index 2") == "ts_ts_2"
-        return
+    stub.objects["ts_ts"] = "object:molecule"
     with pytest.raises(m.CmdException, match="'ts_ts' exists and was not created by styling"):
         m.ts_bond("ts and index 1", "ts and index 2")
     assert stub.bonds == {("ts", 1, 2, 1)}
     assert set(stub.objects) == {"ts", "ts_ts"}
     assert m.read_record(stub)["objects"] == {}
+    # The refusal names a real option: another base succeeds where the default name is taken.
+    assert m.ts_bond("ts and index 1", "ts and index 2", name="alt") == "alt_ts_1"
+    assert stub.groups == {"alt_ts_1": "alt_ts"}
+    assert "ts_ts" in stub.objects
+
+
+def test_a_foreign_pair_name_is_skipped_not_refused(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 1)])
+    stub.objects["ts_ts_1"] = "object:molecule"
+    assert m.ts_bond("ts and index 1", "ts and index 2") == "ts_ts_2"
+
+
+def test_name_replaces_the_object_in_both_derived_names(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    assert m.ts_bond("ts and index 1", "ts and index 5", "forming", "0", "1", "fig") == "fig_ts_1"
+    assert m.ts_bond("ts and index 1", "ts and index 2", name="fig") == "fig_ts_2"
+    assert set(stub.objects) == {"ts", "fig_ts", "fig_ts_1", "fig_ts_2"}
+    assert stub.groups == {"fig_ts_1": "fig_ts", "fig_ts_2": "fig_ts"}
+    record = m.read_record(stub)
+    # The pairs stay under the target, so ts_relabel and style_clear find them whatever the base.
+    assert record["objects"]["ts"]["ts_pairs"] == {"fig_ts_1": [1, 5], "fig_ts_2": [1, 2]}
+    assert m.ts_relabel("ts") == 2
+
+
+def test_a_bad_name_changes_nothing(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 1)])
+    stub.get_legal_name = lambda n: n + "_x" if n.startswith("bad") else n
+    with pytest.raises(m.CmdException, match="not a legal PyMOL name"):
+        m.ts_bond("ts and index 1", "ts and index 2", name="bad")
+    assert stub.bonds == {("ts", 1, 2, 1)}
+    assert set(stub.objects) == {"ts"}
+
+
+def test_a_pair_rerun_under_another_base_moves_and_leaves_no_empty_group(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2)])
+    m.ts_bond("ts and index 1", "ts and index 2")
+    assert m.ts_bond("ts and index 1", "ts and index 2", name="fig") == "fig_ts_1"
+    assert set(stub.objects) == {"ts", "fig_ts", "fig_ts_1"}
+    assert stub.groups == {"fig_ts_1": "fig_ts"}
+    record = m.read_record(stub)
+    assert record["objects"]["ts"]["ts_pairs"] == {"fig_ts_1": [1, 2]}
+    assert set(record["owned"]) == {"fig_ts", "fig_ts_1"}
+    assert record["objects"]["ts"]["bonds"] == [[1, 2, 2]]
+
+
+def test_a_move_keeps_the_old_group_while_it_still_has_pairs(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    m.ts_bond("ts and index 1", "ts and index 5")
+    m.ts_bond("ts and index 1", "ts and index 2")
+    m.ts_bond("ts and index 1", "ts and index 2", name="fig")
+    assert set(stub.objects) == {"ts", "ts_ts", "ts_ts_1", "fig_ts", "fig_ts_1"}
+    assert stub.groups == {"ts_ts_1": "ts_ts", "fig_ts_1": "fig_ts"}
+
+
+def test_style_clear_removes_outputs_under_both_bases_and_restores_the_bond(monkeypatch):
+    m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2), ("ts", 1, 4, 1)])
+    m.ts_bond("ts and index 1", "ts and index 2")
+    m.ts_bond("ts and index 1", "ts and index 4", name="fig")
+    assert set(stub.objects) == {"ts", "ts_ts", "ts_ts_1", "fig_ts", "fig_ts_1"}
+    m.style_clear("ts", quiet="1")
+    assert set(stub.objects) == {"ts"}
+    assert stub.bonds == {("ts", 1, 2, 2), ("ts", 1, 4, 1)}
+    assert m.read_record(stub)["owned"] == {}
 
 
 def test_rerun_on_the_same_pair_replaces(monkeypatch):
@@ -563,11 +621,11 @@ def test_ts_relabel_follows_the_view(monkeypatch):
     m.ts_bond("ts and index 1", "ts and index 5")
     m.ts_bond("ts and index 1", "ts and index 2")
     # C1 (1, 0) to H6 (2, 0): perpendicular along y, away from the centroid's y of 0.44.
-    assert stub.object_settings["ts_ts_2"]["label_position"] == pytest.approx((0.0, -1.5, 0.0))
+    assert stub.object_settings["ts_ts_2"]["label_position"] == pytest.approx((0.0, -1.5, 1.75))
     stub.view = list(TURNED_VIEW)
     assert m.ts_relabel("ts") == 2
-    assert stub.object_settings["ts_ts_1"]["label_position"] == pytest.approx((1.5, 0.0, 0.0))
-    assert stub.object_settings["ts_ts_2"]["label_position"] == pytest.approx((0.0, -1.5, 0.0))
+    assert stub.object_settings["ts_ts_1"]["label_position"] == pytest.approx((1.5, 0.0, 1.75))
+    assert stub.object_settings["ts_ts_2"]["label_position"] == pytest.approx((0.0, -1.5, 1.75))
     assert m.is_owned(stub, m.read_record(stub), "ts_ts_1")
 
 
