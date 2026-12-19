@@ -67,6 +67,6 @@ A name it would create that already belongs to something else is refused with no
 | `enable <mate>` while `<obj>_mates` is disabled | The mate is not drawn in the GUI though it is enabled; headless checks of `get_names` still list it, so a test passes while the picture is empty | `enable <obj>_mates` first, then the mate; `style_lattice` does both |
 | Keeping the cutaway after turning the scene | Mates now in front of the ASU hide it, and mates that were hidden are not needed | Run `style_lattice` again |
 | A transparent grey overview of the whole lattice | The mates are hidden behind it and the figure is hard to read | Show the cutaway, or the interface |
-| Renaming the chains of the copies (`alter ..., chain=...`) to tell them apart | Chains then collide with the ASU's, and interaction labels and selections become ambiguous | Select by `segi`, or by the mate's object name |
+| Renaming the chains of the copies (`alter ..., chain=...`) to tell them apart | The copies already carry the ASU's chain IDs; renaming them breaks the `chain A` selections written against those IDs, and the interactions table already tells the copies apart by object name | Select by `segi`, or by the mate's object name |
 | Presenting a crystal contact as the biological assembly | A reader takes a packing artefact as a complex | Name it a crystal contact in the caption, unless the user says otherwise |
 | Expecting `style_clear` to restore the camera | The view stays where `style_lattice` left it | `view 1, store` before the command, `view 1, recall` after |
