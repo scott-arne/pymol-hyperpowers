@@ -473,7 +473,7 @@ class _TwoObjectCmd(StubCmd):
         return super().get_model(sel, state)
 
 
-def _read_two_objects(side1_obj="1ubq", side2_obj="1ubq_m01000000"):
+def _read_two_objects(side1_obj="1ubq", side2_obj="1ubq_m01000000", sides=None):
     """Read a Lys NZ in ``side1_obj`` against a Glu carboxylate in ``side2_obj``, same chain A."""
     m = load_script()
     lys = SimpleNamespace(
@@ -502,6 +502,8 @@ def _read_two_objects(side1_obj="1ubq", side2_obj="1ubq_m01000000"):
         "end:polymer.protein": [],
         "end:solvent": [],
     }
+    if sides is not None:
+        index_sets["(lig)"], index_sets["(site)"] = sides
     stub = _TwoObjectCmd({side1_obj: lys, side2_obj: glu}, index_sets=index_sets)
     return m.read_structure(stub, "lig", "site", ["salt_bridge"], 1)
 
@@ -516,6 +518,14 @@ def _rows_for_two_objects():
 
 def test_labels_carry_object_names_when_sides_span_objects():
     s = _read_two_objects(side1_obj="1ubq", side2_obj="1ubq_m01000000")
+    assert all(a.label().startswith(("1ubq:", "1ubq_m01000000:")) for a in s.atoms)
+
+
+def test_labels_carry_object_names_when_both_sides_span_the_same_objects():
+    side1 = [("1ubq", 1), ("1ubq_m01000000", 1)]
+    side2 = [("1ubq", 2), ("1ubq_m01000000", 2), ("1ubq_m01000000", 3), ("1ubq_m01000000", 4)]
+    s = _read_two_objects(sides=(side1, side2))
+    assert {a.key[0] for a in s.atoms if a.side == 1} == {a.key[0] for a in s.atoms if a.side == 2}
     assert all(a.label().startswith(("1ubq:", "1ubq_m01000000:")) for a in s.atoms)
 
 

@@ -2973,9 +2973,11 @@ def read_structure(  # noqa: PLR0917  # the adapter passes its arguments in this
     for a in atoms:
         a.side = _assign_side(a, set1, set2, external_set)
     # Symmetry mates are separate objects with the same chain, residue and atom names, so the
-    # labels must say which object an atom is in once the two sides come from different objects.
-    objects_by_side = {side: {a.key[0] for a in atoms if a.side == side} for side in (1, 2)}
-    if objects_by_side[1] != objects_by_side[2]:
+    # labels must say which object an atom is in whenever the selections cover more than one
+    # object. Comparing the two sides' object sets is not enough: sides that each span the same
+    # two objects can still report cross-object interactions with identical labels.
+    side_objects = {a.key[0] for a in atoms if a.side in (1, 2)}
+    if len(side_objects) > 1:
         for a in atoms:
             a.label_prefix = a.key[0]
     return Structure(atoms, hydrogens)
