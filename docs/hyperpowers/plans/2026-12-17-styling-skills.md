@@ -1687,6 +1687,8 @@ git commit -m "Add the styling-lattices skill with live tests"
 
 - [ ] **Step 3: Write `skills/styling-illustrative/SKILL.md`** (hyperpowers:writing-skills). Description triggers: graphical abstracts, TOC graphics, Goodsell style, cartoon or toon look, illustrative figures of large assemblies. Sections: when to use the presets; combining them with chain palettes on spheres or surfaces; `toon` quantizes colours (pale blue turns cyan); Quick reference; Common mistakes (`ray_trace_mode 3` expecting exact palette colours; leaving `depth_cue` on with flat lighting; using an illustrative preset for a binding-site figure).
 
+  - Correction (2026-12-19), from the stage 5 gallery. The user kept all four illustrative presets, so Step 2 is skipped. `style_chains` colours only carbons (plus cartoon and surface), which leaves sphere figures with red O and blue N. The user chose skill text over a new option: the skill's section on chain palettes tells the agent, for spheres, to colour every polymer atom of each chain with the colour `style_chains` returned (`color <colour>, <obj> and chain <X> and polymer`, one line per chain from the returned map), leaving hemes, ions and ligands in element colours; `style_reset` still restores the original colours. A Common mistakes row covers chain-coloured spheres that keep element-coloured N and O. Verified on 4HHB under all five presets (`.hyperpowers/gallery5`).
+
 - [ ] **Step 4: Run the tests; commit**
 
 Run: `uv run pytest tests/unit/test_styling_scene.py -v && uv run ruff check src tests skills`
