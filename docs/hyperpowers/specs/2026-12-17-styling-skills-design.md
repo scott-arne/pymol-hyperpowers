@@ -304,15 +304,15 @@ Recomputes the label offsets for the current view. The offset direction depends 
 
 ## Lattices (`styling-lattices`)
 
-### `style_lattice <obj>, mode=cutaway_surface, cutoff=4, cell=1, mate=`
+### `style_lattice <obj>, mode=cutaway_surface, cutoff=4, cell=, mate=`
 
 1. Runs `symexp` with prefix `<obj>_m` and the cutoff, and groups the mates in `<obj>_mates`, an owned group. Each mate gets `segi` set to the operator and cell code from its object name (`symexp` names a mate prefix + two-digit operator + three cell offsets, for example `03000000` or `0300-1-1`), so selections can name an operator. Checked in PyMOL 3.2: `segi` stores `0300-1-1` and a 20-character value unchanged.
 2. Colours the ASU `hp_st_asu` and each mate by its operator: operator 00 `hp_st_gray80`, then `hp_st_op_1`, `_2`, `_3`, cycling for space groups with more operators.
 3. Modes:
    - `cutaway_surface`: ASU and mates as surfaces; mates whose centre lies more than 5 Å nearer the camera than the ASU's centre are disabled; `ray_trace_disco_factor 0.3` (removed speckle on the surfaces in testing); fog on.
    - `cutaway_cartoon`: the same cutaway with cartoons.
-   - `interface`: only the ASU and one mate (`mate=<object>`, or the mate with the most atoms within `cutoff` of the ASU); contact residues (`byres` within 4.5 Å) as sticks, ASU contact carbons `hp_st_iface_asu`, mate contact carbons `hp_st_iface_mate`; framed with `style_frame` on the contact residues. The skill suggests running `interactions` between the two contact selections next.
-4. `cell=1` shows the unit cell with `cell_color` `hp_st_gray40`.
+   - `interface`: only the ASU and one mate (`mate=<object>`, or the mate with the most atoms within `cutoff` of the ASU); contact residues (`byres` within 4.5 Å) as sticks, ASU contact carbons `hp_st_iface_asu`, mate contact carbons `hp_st_iface_mate`; framed with `style_frame` on the contact residues. The command prints the next step: set formal charges if they are not set (the `using-pymol` `alter` lines on `polymer.protein` reach the mates too), then run `interactions` between the two contact selections. Without charges the 1UBQ interface table has two H-bonds and misses both salt bridges and a cation-pi, with no warning (stage 4 gallery, 2026-12-18).
+4. `cell=1` shows the unit cell with `cell_color` `hp_st_gray40`. The default, empty, means on for the cutaway modes and off for `interface`, where cell edges cross the close-up as stray lines (stage 4 gallery, 2026-12-18). With the cell off, it stays shown only if it was shown before any styling command touched the object.
 5. Visibility goes through the group: the command enables `<obj>_mates`, then enables or disables each member by name. A member of a disabled group is not drawn even when enabled, and `disable` takes object names, not selection expressions; both traps came up in testing.
 
 The cutaway depends on the view, so the skill tells the agent to re-run `style_lattice` after turning the scene.
