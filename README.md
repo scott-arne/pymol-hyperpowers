@@ -154,6 +154,8 @@ uv run ruff format src tests skills && uv run ruff check src tests skills && uv 
 
 `pytest -m live` fails when no live test passed, so a run that found no PyMOL does not look like a pass.
 
+The live APBS test runs the `pdb2pqr30` and `apbs` that PyMOL 3 bundles next to its Python, or the ones found on `PATH`, and fails with `style_esp: pdb2pqr30 not found` when neither has them.
+
 Bump versions with `vrzn bump patch` (or `minor`, `major`); it keeps `pyproject.toml` and the plugin's `PLUGIN_VERSION` in step. Bump whenever the plugin's behaviour changes: the server compares its `PLUGIN_VERSION` with each session's to tell users which side to restart, and an unbumped change goes unnoticed. Change `PROTOCOL_VERSION` (in both `protocol.py` and `plugin.py`) only when the wire format changes.
 
 ### Manual GUI checklist

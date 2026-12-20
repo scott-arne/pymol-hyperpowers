@@ -1,0 +1,27 @@
+read
+    mol pqr esp.pqr
+end
+elec 
+    mg-auto
+    dime 65 65 65
+    cglen 33.5920 29.0992 31.5418
+    fglen 33.5920 29.0992 31.5418
+    cgcent mol 1
+    fgcent mol 1
+    mol 1
+    lpbe
+    bcfl sdh
+    pdie 2.0000
+    sdie 78.5400
+    srfm smol
+    chgm spl2
+    sdens 10.00
+    srad 1.40
+    swin 0.30
+    temp 298.15
+    calcenergy total
+    calcforce no
+    write pot dx esp.pqr
+end
+print elecEnergy 1 end
+quit

@@ -13,6 +13,7 @@ import pytest
 from support.styling import StubCmd, install_stub, load_script
 
 POLYMER = "(m) and polymer and not hydro"
+APBS_DATA = Path(__file__).resolve().parents[1] / "data" / "apbs"
 POLAR_CARBONS = "(m_surf) and elem C and neighbor ((m_surf) and elem N+O)"
 
 
@@ -903,6 +904,12 @@ def test_apbs_map_path_reads_the_write_line(monkeypatch, tmp_path):
     (tmp_path / "aaa.dx").write_text("")
     (tmp_path / "esp_pot.dx").write_text("")
     assert m.apbs_map_path(tmp_path / "esp.in") == tmp_path / "esp_pot.dx"
+
+
+def test_apbs_map_path_reads_a_real_pdb2pqr_input(monkeypatch):
+    m, _stub = surface_stub(monkeypatch)
+    # pdb2pqr30 3.8.0 names the map after the PQR file; APBS appends .dx to that stem.
+    assert m.apbs_map_path(APBS_DATA / "esp.in") == APBS_DATA / "esp.pqr.dx"
 
 
 def test_apbs_map_path_without_a_write_line(monkeypatch, tmp_path):

@@ -1,9 +1,3 @@
-# 2026-12-20: Real APBS map path is untested
-
-`style_esp source=apbs` reads the map name from the `write pot dx` line of the APBS input that `pdb2pqr30` writes. pdb2pqr30 and apbs were not installed where 0.6.0 was built, so this path has run only against stubs. Install both in a project-local environment and run the live APBS test.
-
-Source: [docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md](docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md), Task 10 of plan 2026-12-19-styling-backlog
-
 # 2026-12-20: ENXIO wording for device nodes
 
 The interactions writer translates ENXIO into "destination changed before writing". A device node with no backing device also raises ENXIO, so that rare case gets a misleading message (`skills/highlighting-interactions/scripts/pymol_interactions.py`, the `errno.ENXIO` branch).
