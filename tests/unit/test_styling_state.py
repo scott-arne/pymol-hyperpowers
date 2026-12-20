@@ -330,6 +330,55 @@ def test_uniform_bond_restore_with_a_missing_bond_restores_the_rest(monkeypatch)
     assert len(calls_named(stub, "unset_bond", start)) == 4
 
 
+def styled_chain_with_own_bonds(monkeypatch, own_bonds):
+    """A chain styled from a uniform 0.2, whose atoms then gained the user's ``own_bonds``, ``(ID1, ID2)`` to value.
+
+    :returns: The module, the stub, and every bond's value of ``stick_radius`` a reset must give back.
+    """
+    atoms, bonds = bonded_chain("m", 4)
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=atoms, bonds=bonds)
+    stub.bond_settings = {(obj, id1, id2): {"stick_radius": 0.2} for obj, id1, id2, _ in bonds}
+    expected = copy.deepcopy(stub.bond_settings)
+    with m.Transaction(stub) as tx:
+        tx.set_bonds("stick_radius", 0.15, "m")
+    for (id1, id2), value in own_bonds.items():
+        stub.bonds.add(("m", id1, id2, 1))
+        if value is not None:
+            stub.bond_settings[("m", id1, id2)] = {"stick_radius": value}
+            expected[("m", id1, id2)] = {"stick_radius": value}
+    return m, stub, expected
+
+
+@pytest.mark.parametrize("own", [None, 0.4])
+def test_bulk_restore_failing_after_mutation_keeps_unrecorded_bonds(monkeypatch, capsys, own):
+    m, stub, expected = styled_chain_with_own_bonds(monkeypatch, {(1, 5): own})
+    # The reset's single set_bond reaches bond 1-5 too, and raises after acting.
+    stub.fail_after = {"set_bond": stub.call_numbers["set_bond"] + 1}
+    m.style_reset(quiet="1")
+    assert stub.bond_settings == expected
+    assert "not restored" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("own", [None, 0.4])
+def test_failed_unrecorded_bond_repair_still_restores_the_rest(monkeypatch, capsys, own):
+    # Bonds come back in ID order, so 1-3 is repaired before 1-5.
+    m, stub, expected = styled_chain_with_own_bonds(monkeypatch, {(1, 3): 0.5, (1, 5): own})
+    set_bond = stub.set_bond
+
+    def refuse_bond_1_3(name, value, selection1, selection2=None, *args, **kwargs):
+        # PyMOL refusing one bond every time: its repair and any later attempt raise alike.
+        if (selection1, selection2) == ("(m) and id 1", "(m) and id 3"):
+            raise m.CmdException("injected refusal")
+        set_bond(name, value, selection1, selection2, *args, **kwargs)
+
+    monkeypatch.setattr(stub, "set_bond", refuse_bond_1_3)
+    m.style_reset(quiet="1")
+    # 1-3 keeps the value the single call gave it, and the reset says so.
+    expected[("m", 1, 3)] = {"stick_radius": 0.2}
+    assert stub.bond_settings == expected
+    assert "m: stick_radius on bond 1-3 not restored (injected refusal)" in capsys.readouterr().out
+
+
 def test_copy_scan_skips_unstyled_objects(monkeypatch):
     plain = [f"p{i}" for i in range(10)]
     m, stub = setup(

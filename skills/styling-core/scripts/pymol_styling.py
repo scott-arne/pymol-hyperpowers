@@ -677,13 +677,39 @@ def _apply_bond_value(cmd: Any, name: str, obj: str, bond: Sequence[Any]) -> Non
         cmd.set_bond(name, value, a, b)
 
 
-def _apply_bond_value_at_once(cmd: Any, name: str, obj: str, pairs: Collection[tuple[int, int]], value: object) -> bool:  # noqa: ANN401
+def _apply_each_bond_value(cmd: Any, name: str, obj: str, bonds: Iterable[Sequence[Any]]) -> list[str]:  # noqa: ANN401
+    """Give each bond, ``[ID1, ID2, value]``, its value of a setting with one call per bond.
+
+    :returns: Note lines for the bonds PyMOL refused; a refused bond does not stop the others.
+    """
+    notes = []
+    for bond in bonds:
+        try:
+            _apply_bond_value(cmd, name, obj, bond)
+        except CmdException as error:  # noqa: PERF203  # one bond must not stop the others
+            notes.append(f"{obj}: {name} on bond {bond[0]}-{bond[1]} not restored ({error})")
+    return notes
+
+
+def _apply_bond_value_at_once(
+    cmd: Any,  # noqa: ANN401
+    name: str,
+    obj: str,
+    pairs: Collection[tuple[int, int]],
+    value: object,
+    *,
+    notes: list[str],
+) -> bool:
     """Give every bond in ``pairs``, ``(ID1, ID2)`` IDs ascending, one value of a setting with a single call.
 
     Each ``set_bond`` with atom selections costs a pass over every atom in the session, so one call
     per bond is slow on a large selection. The call reaches every bond between the pairs' atoms; a
     bond among them that is not in ``pairs`` gets its own value back afterwards.
 
+    If the call or one of those repairs raises, every such bond is given its own value back before
+    the error propagates, since the caller's fallback restores only the bonds in ``pairs``.
+
+    :param notes: Gets a line for each bond outside ``pairs`` that could not be given its value back.
     :returns: ``False``, having changed nothing, when a bond in ``pairs`` no longer exists.
     """
     ids = sorted({atom_id for pair in pairs for atom_id in pair})
@@ -701,13 +727,18 @@ def _apply_bond_value_at_once(cmd: Any, name: str, obj: str, pairs: Collection[t
                 reached[(low, high)] = current
         if not set(pairs) <= reached.keys():
             return False
-        if value is None:
-            cmd.unset_bond(name, sel, sel)
-        else:
-            cmd.set_bond(name, value, sel, sel)
-        for (id1, id2), current in reached.items():
-            if (id1, id2) not in pairs:
-                _apply_bond_value(cmd, name, obj, (id1, id2, current))
+        others = [(id1, id2, current) for (id1, id2), current in reached.items() if (id1, id2) not in pairs]
+        try:
+            if value is None:
+                cmd.unset_bond(name, sel, sel)
+            else:
+                cmd.set_bond(name, value, sel, sel)
+            for bond in others:
+                _apply_bond_value(cmd, name, obj, bond)
+        except Exception:
+            # The call may have acted before raising, and the error may have cut the repairs short.
+            notes += _apply_each_bond_value(cmd, name, obj, others)
+            raise
     finally:
         cmd.delete(sel)
     return True
@@ -719,20 +750,15 @@ def _apply_bond_values(cmd: Any, name: str, obj: str, bonds: Sequence[Sequence[A
     :returns: Note lines for the bonds not restored.
     """
     pairs = {(int(id1), int(id2)) for id1, id2, _ in bonds}
+    notes: list[str] = []
     # repr, so that values differing only in type (1 and 1.0, as JSON may give them) go bond by bond.
     if len(bonds) > 1 and len({repr(value) for _, _, value in bonds}) == 1:
         try:
-            if _apply_bond_value_at_once(cmd, name, obj, pairs, bonds[0][2]):
-                return []
+            if _apply_bond_value_at_once(cmd, name, obj, pairs, bonds[0][2], notes=notes):
+                return notes
         except CmdException:
             pass  # bond by bond below, which reports each bond PyMOL refuses
-    notes = []
-    for bond in bonds:
-        try:
-            _apply_bond_value(cmd, name, obj, bond)
-        except CmdException as error:  # noqa: PERF203  # one bond must not stop the others
-            notes.append(f"{obj}: {name} on bond {bond[0]}-{bond[1]} not restored ({error})")
-    return notes
+    return notes + _apply_each_bond_value(cmd, name, obj, bonds)
 
 
 def _clear_atom_property(cmd: Any, prop: str, keys: Collection[tuple[str, int]]) -> None:  # noqa: ANN401
