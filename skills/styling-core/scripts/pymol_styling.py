@@ -3100,8 +3100,9 @@ def style_ts(  # noqa: PLR0917  # PyMOL passes command arguments positionally
 
     The atoms of ``obj`` get Bondi van der Waals radii, which ``sphere_scale`` then shrinks to
     balls; the original radii are recorded and come back with ``style_clear`` or ``style_reset``.
-    With ``vdw_shell=1`` the owned copy ``<obj>_vdw`` shows full Bondi spheres; each call replaces
-    it, and a call without ``vdw_shell=1`` removes it.
+    With ``vdw_shell=1`` the owned copy ``<obj>_vdw`` shows full Bondi spheres; each call under the
+    same ``name=`` replaces it, and one without ``vdw_shell=1`` removes it. Shells under other
+    names stay.
 
     :param obj: A molecule object.
     :param hydrogens: ``all`` to show every hydrogen, or ``key`` to hide those on carbon.
@@ -3125,6 +3126,7 @@ def style_ts(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     if keep_sel and cmd.count_atoms(f"({target}) and ({keep_sel})") == 0:
         raise CmdException(f"keep matches no atoms of {target}: {keep_sel}")
     vdw = derived_name(cmd, target, "vdw", name) if shell else ""
+    key = output_key("style_ts", target, name)
     sel = f"({target})"
     hydro = f"{sel} and hydro"
 
@@ -3140,7 +3142,7 @@ def style_ts(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     with Transaction(cmd) as tx:
         if shell:
             # Refused before anything changes, rather than after the styling is rolled back.
-            claim(cmd, tx.record, vdw, target, "style_ts")
+            claim(cmd, tx.record, vdw, target, key)
         tx.save_atoms(sel)
         cmd.alter(sel, "vdw = radius(elem)", space={"radius": bondi_radius})
         cmd.rebuild(sel)
@@ -3175,7 +3177,7 @@ def style_ts(  # noqa: PLR0917  # PyMOL passes command arguments positionally
             tx.unset_object("stick_color", target)
         tx.set_object("valence", 0, target)
         note_on_screen(tx.record, by_colour, target)
-        replace_outputs(tx, target, "style_ts", build)
+        replace_outputs(tx, target, key, build)
         if shell:
             # A copy keeps its source's atom-level sphere_scale, which would override the object's.
             cmd.unset("sphere_scale", f"({vdw})")
@@ -3288,18 +3290,14 @@ def _ts_atom(cmd: Any, selection: str, argument: str) -> tuple[str, int]:  # noq
 
 
 def _ts_pair_name(cmd: Any, record: dict[str, Any], obj: str, command: str, base: str) -> str:  # noqa: ANN401
-    """Return the pair's existing object name under ``base``, or ``<base>_ts_<n>`` with the lowest free ``n``.
+    """Return the pair's existing object name under ``command``, or ``<base>_ts_<n>`` with the lowest free ``n``.
 
-    A pair last drawn under another base gets a new name, so the rerun moves it to the new group.
+    ``command`` is the pair's key, which already carries ``base``, so a pair drawn under another
+    base is another key's output and is left alone.
     """
     owned: dict[str, dict[str, Any]] = record["owned"]
     for name, entry in owned.items():
-        if (
-            entry["target"] == obj
-            and entry["command"] == command
-            and re.fullmatch(rf"{re.escape(base)}_ts_\d+", name)
-            and is_owned(cmd, record, name)
-        ):
+        if entry["target"] == obj and entry["command"] == command and is_owned(cmd, record, name):
             return name
     taken = set(cmd.get_names("all"))
     n = 1
@@ -3347,10 +3345,11 @@ def ts_bond(  # noqa: PLR0917  # PyMOL passes command arguments positionally
 
     The distance object ``<obj>_ts_<n>`` goes into the owned group ``<obj>_ts``. A bond between the
     two atoms is removed and recorded, so ``style_clear <obj>`` and ``style_reset`` put it back with
-    its order. Running it again on the same pair replaces that pair's object. ``name=`` replaces
-    ``<obj>`` in both names; the pair is still recorded under ``<obj>``, so ``ts_relabel``,
-    ``style_clear <obj>`` and ``style_reset`` cover it. Rerunning a pair under another base moves it
-    to that base's group and deletes the old group when it is left empty.
+    its order. Running it again on the same pair under the same ``name=`` replaces that pair's
+    object. ``name=`` replaces ``<obj>`` in both names, so the same pair drawn under another name
+    gets a second object in that name's group and the first one stays. The pair is still recorded
+    under ``<obj>``, so ``ts_relabel``, ``style_clear <obj>`` and ``style_reset`` cover it. A group
+    of ``<obj>`` left without pairs is deleted by the next run.
 
     :param a1: One atom.
     :param a2: Another atom of the same object.
@@ -3376,10 +3375,10 @@ def ts_bond(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     if first == second:
         raise CmdException("a1 and a2 select the same atom")
     low, high = sorted((first, second))
-    command = f"ts_bond:{low}-{high}"
+    command = output_key(f"ts_bond:{low}-{high}", obj, name)
     base = str(name).strip() or obj
     group = derived_name(cmd, base, "ts")
-    group_command = f"{_TS_GROUP}:{group}"
+    group_command = output_key(f"{_TS_GROUP}:{group}", obj, name)
     atom1, atom2 = f"({obj}) and id {low}", f"({obj}) and id {high}"
     position = ts_label_position(cmd, obj, low, high) if labelled else None
     dash_colour = _TS_KIND_COLOURS[bond_kind] if coloured else "hp_st_gray25"
@@ -3417,12 +3416,15 @@ def ts_bond(  # noqa: PLR0917  # PyMOL passes command arguments positionally
         # The group is made once and kept, so a rerun on one pair leaves the other pairs in it.
         if not (is_owned(cmd, record, group) and owned_by(record, group, obj, group_command)):
             replace_outputs(tx, obj, group_command, build_group)
+        # The same pair drawn under another name is another output, so only the entries of the
+        # outputs this call replaces leave ``ts_pairs``.
+        replaced = [n for n, entry in record["owned"].items() if entry["target"] == obj and entry["command"] == command]
         replace_outputs(tx, obj, command, build)
         cmd.group(group, pair)
         note_on_screen(record, [dash_colour], pair)
         pairs: dict[str, list[int]] = tx.object_entry(obj).setdefault("ts_pairs", {})
-        for stale in [n for n, ids in pairs.items() if ids == [low, high]]:
-            del pairs[stale]
+        for stale in replaced:
+            pairs.pop(stale, None)
         pairs[pair] = [low, high]
         # The record entry goes now, where a failure discards it with the rest of the record. The
         # PyMOL group is deleted only once the outermost transaction has written the record, so an
@@ -3451,7 +3453,13 @@ def ts_relabel(obj: str) -> int:
         record = tx.record
         pairs = record["objects"].get(target, {}).get("ts_pairs", {})
         for name, (id1, id2) in list(pairs.items()):
-            if not (is_owned(cmd, record, name) and owned_by(record, name, target, f"ts_bond:{id1}-{id2}")):
+            entry = record["owned"].get(name)
+            # A pair drawn under ``name=`` is keyed ``ts_bond:<id1>-<id2>@<base>``.
+            if not (
+                is_owned(cmd, record, name)
+                and entry["target"] == target
+                and entry["command"].partition("@")[0] == f"ts_bond:{id1}-{id2}"
+            ):
                 del pairs[name]
                 continue
             position = ts_label_position(cmd, target, id1, id2)

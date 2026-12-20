@@ -228,6 +228,26 @@ def test_rerun_without_the_shell_removes_it_and_reset_deletes_it(monkeypatch):
     assert set(stub.objects) == {"ts"}
 
 
+def _shell_token(m, stub, name):
+    return m.read_record(stub)["owned"][name]["marker"]["token"]
+
+
+def test_style_ts_shells_under_two_names(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    m.style_ts("ts", vdw_shell="1")
+    m.style_ts("ts", vdw_shell="1", name="alt")
+    assert {"ts_vdw", "alt_vdw"} <= set(stub.objects)
+    assert m.read_record(stub)["owned"]["alt_vdw"]["command"] == "style_ts@alt"
+    first, alt = _shell_token(m, stub, "ts_vdw"), _shell_token(m, stub, "alt_vdw")
+    m.style_ts("ts", vdw_shell="1", name="alt")
+    assert _shell_token(m, stub, "ts_vdw") == first
+    assert _shell_token(m, stub, "alt_vdw") != alt
+    m.style_ts("ts", vdw_shell="0", name="alt")
+    assert "ts_vdw" in stub.objects
+    assert "alt_vdw" not in stub.objects
+    assert _shell_token(m, stub, "ts_vdw") == first
+
+
 def test_a_foreign_shell_name_is_refused_and_nothing_changes(monkeypatch):
     m, stub = ts_stub(monkeypatch)
     stub.objects["ts_vdw"] = "object:molecule"
@@ -465,16 +485,103 @@ def test_a_bad_name_changes_nothing(monkeypatch):
     assert set(stub.objects) == {"ts"}
 
 
-def test_a_pair_rerun_under_another_base_moves_and_leaves_no_empty_group(monkeypatch):
+A1, A2 = "ts and index 1", "ts and index 2"
+
+
+def _one_pair_under_two_names(monkeypatch):
     m, stub = ts_stub(monkeypatch, bonded=[("ts", 1, 2, 2)])
-    m.ts_bond("ts and index 1", "ts and index 2")
-    assert m.ts_bond("ts and index 1", "ts and index 2", name="fig") == "fig_ts_1"
-    assert set(stub.objects) == {"ts", "fig_ts", "fig_ts_1"}
-    assert stub.groups == {"fig_ts_1": "fig_ts"}
+    first = m.ts_bond(A1, A2)
+    second = m.ts_bond(A1, A2, name="alt")
+    return m, stub, first, second
+
+
+def test_one_pair_under_two_names_keeps_two_objects(monkeypatch):
+    m, stub, first, second = _one_pair_under_two_names(monkeypatch)
+    assert (first, second) == ("ts_ts_1", "alt_ts_1")
+    assert set(stub.objects) == {"ts", "ts_ts", "ts_ts_1", "alt_ts", "alt_ts_1"}
+    assert stub.groups == {"ts_ts_1": "ts_ts", "alt_ts_1": "alt_ts"}
     record = m.read_record(stub)
-    assert record["objects"]["ts"]["ts_pairs"] == {"fig_ts_1": [1, 2]}
-    assert set(record["owned"]) == {"fig_ts", "fig_ts_1"}
+    assert record["objects"]["ts"]["ts_pairs"] == {"ts_ts_1": [1, 2], "alt_ts_1": [1, 2]}
+    assert {n: e["command"] for n, e in record["owned"].items()} == {
+        "ts_ts": "ts_group:ts_ts",
+        "ts_ts_1": "ts_bond:1-2",
+        "alt_ts": "ts_group:alt_ts@alt",
+        "alt_ts_1": "ts_bond:1-2@alt",
+    }
     assert record["objects"]["ts"]["bonds"] == [[1, 2, 2]]
+
+
+def test_name_equal_to_the_object_draws_the_unnamed_pair(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    m.ts_bond(A1, A2)
+    assert m.ts_bond(A1, A2, name=" ts ") == "ts_ts_1"
+    assert set(stub.objects) == {"ts", "ts_ts", "ts_ts_1"}
+
+
+def test_rerun_under_one_name_replaces_only_its_pair(monkeypatch):
+    m, stub, _first, _second = _one_pair_under_two_names(monkeypatch)
+    alt_settings = dict(stub.object_settings["alt_ts_1"])
+    assert m.ts_bond(A1, A2, kind="breaking", colour="1") == "ts_ts_1"
+    assert stub.object_settings["ts_ts_1"]["dash_color"] == "hp_st_ts_breaking"
+    assert stub.object_settings["alt_ts_1"] == alt_settings
+    assert set(stub.objects) == {"ts", "ts_ts", "ts_ts_1", "alt_ts", "alt_ts_1"}
+    assert m.read_record(stub)["objects"]["ts"]["ts_pairs"] == {"ts_ts_1": [1, 2], "alt_ts_1": [1, 2]}
+    assert m.ts_bond(A1, A2, colour="1", name="alt") == "alt_ts_1"
+    assert stub.object_settings["alt_ts_1"]["dash_color"] == "hp_st_ts_forming"
+    assert stub.object_settings["ts_ts_1"]["dash_color"] == "hp_st_ts_breaking"
+    assert m.read_record(stub)["objects"]["ts"]["ts_pairs"] == {"ts_ts_1": [1, 2], "alt_ts_1": [1, 2]}
+
+
+def test_a_rerun_drops_only_the_pair_entry_of_the_object_it_replaced(monkeypatch):
+    m, stub, _first, _second = _one_pair_under_two_names(monkeypatch)
+    # The user replaces the named pair's object, so the rerun under that name draws a new one.
+    stub.delete("alt_ts_1")
+    stub.objects["alt_ts_1"] = "object:molecule"
+    assert m.ts_bond(A1, A2, name="alt") == "alt_ts_2"
+    assert m.read_record(stub)["objects"]["ts"]["ts_pairs"] == {"ts_ts_1": [1, 2], "alt_ts_2": [1, 2]}
+
+
+def test_relabel_relabels_named_pairs(monkeypatch):
+    m, stub, _first, _second = _one_pair_under_two_names(monkeypatch)
+    stub.view = list(TURNED_VIEW)
+    assert m.ts_relabel("ts") == 2
+    assert m.read_record(stub)["objects"]["ts"]["ts_pairs"] == {"ts_ts_1": [1, 2], "alt_ts_1": [1, 2]}
+    # C1 (1, 0) to H6 (2, 0) is unchanged by the turn, so both labels stay below the bond.
+    assert stub.object_settings["alt_ts_1"]["label_position"] == pytest.approx((0.0, -1.5, 1.75))
+
+
+def _version_1(stub):
+    """Store the record as 0.5.0 filed it: version 1, every output under its plain command."""
+    stored = stub._pymol.session.hp_styling
+    stored["version"] = 1
+    for entry in stored["owned"].values():
+        entry["command"] = entry["command"].partition("@")[0]
+
+
+def test_a_version_1_named_pair_is_rerun_under_its_name_and_relabelled(monkeypatch):
+    m, stub, _first, _second = _one_pair_under_two_names(monkeypatch)
+    _version_1(stub)
+    assert stub._pymol.session.hp_styling["owned"]["alt_ts_1"]["command"] == "ts_bond:1-2"
+    assert m.ts_bond(A1, A2, kind="breaking", colour="1", name="alt") == "alt_ts_1"
+    assert stub.object_settings["alt_ts_1"]["dash_color"] == "hp_st_ts_breaking"
+    assert stub.object_settings["ts_ts_1"]["dash_color"] == "hp_st_gray25"
+    assert set(stub.objects) == {"ts", "ts_ts", "ts_ts_1", "alt_ts", "alt_ts_1"}
+    record = m.read_record(stub)
+    assert record["owned"]["alt_ts_1"]["command"] == "ts_bond:1-2@alt"
+    assert record["owned"]["alt_ts"]["command"] == "ts_group:alt_ts@alt"
+    assert record["objects"]["ts"]["ts_pairs"] == {"ts_ts_1": [1, 2], "alt_ts_1": [1, 2]}
+    assert m.ts_relabel("ts") == 2
+
+
+def test_a_version_1_named_shell_is_rerun_under_its_name(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    m.style_ts("ts", vdw_shell="1")
+    m.style_ts("ts", vdw_shell="1", name="alt")
+    _version_1(stub)
+    first = stub._pymol.session.hp_styling["owned"]["ts_vdw"]["marker"]["token"]
+    m.style_ts("ts", vdw_shell="0", name="alt")
+    assert "alt_vdw" not in stub.objects
+    assert m.read_record(stub)["owned"]["ts_vdw"]["marker"]["token"] == first
 
 
 def _drawn_under_the_default_base(monkeypatch):
@@ -490,7 +597,7 @@ def _fail_the_record_write(monkeypatch, m):
     monkeypatch.setattr(m, "write_record", write)
 
 
-def test_a_failed_cross_base_move_keeps_the_old_group_and_pair(monkeypatch):
+def test_a_failed_run_under_another_name_changes_nothing(monkeypatch):
     m, stub, before, objects, groups = _drawn_under_the_default_base(monkeypatch)
     _fail_the_record_write(monkeypatch, m)
     with pytest.raises(m.CmdException, match="injected record failure"):
@@ -503,7 +610,7 @@ def test_a_failed_cross_base_move_keeps_the_old_group_and_pair(monkeypatch):
     assert m.read_record(stub) == before
 
 
-def test_a_cross_base_move_in_a_failed_outer_transaction_is_undone(monkeypatch):
+def test_a_run_under_another_name_in_a_failed_outer_transaction_is_undone(monkeypatch):
     m, stub, before, objects, groups = _drawn_under_the_default_base(monkeypatch)
 
     def outer():
@@ -518,13 +625,13 @@ def test_a_cross_base_move_in_a_failed_outer_transaction_is_undone(monkeypatch):
     assert m.read_record(stub) == before
 
 
-def test_a_move_keeps_the_old_group_while_it_still_has_pairs(monkeypatch):
+def test_a_group_left_without_pairs_goes_with_the_next_run(monkeypatch):
     m, stub = ts_stub(monkeypatch)
-    m.ts_bond("ts and index 1", "ts and index 5")
+    m.ts_bond("ts and index 1", "ts and index 5", name="fig")
+    stub.delete("fig_ts_1")
     m.ts_bond("ts and index 1", "ts and index 2")
-    m.ts_bond("ts and index 1", "ts and index 2", name="fig")
-    assert set(stub.objects) == {"ts", "ts_ts", "ts_ts_1", "fig_ts", "fig_ts_1"}
-    assert stub.groups == {"ts_ts_1": "ts_ts", "fig_ts_1": "fig_ts"}
+    assert set(stub.objects) == {"ts", "ts_ts", "ts_ts_1"}
+    assert "fig_ts" not in m.read_record(stub)["owned"]
 
 
 def test_style_clear_removes_outputs_under_both_bases_and_restores_the_bond(monkeypatch):
