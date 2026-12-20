@@ -348,6 +348,16 @@ def test_map_source_prints_map_units(monkeypatch, capsys):
     assert " au" not in out
 
 
+def test_apbs_source_prints_kt_per_e(monkeypatch, capsys, tmp_path):
+    m, _stub = surface_stub(monkeypatch)
+    tool = _fake_tools(tmp_path, _WRITES_ESP_MAP)
+    monkeypatch.setattr(m, "find_tool", lambda n: tool)
+    m.style_esp("m", range="2")
+    out = capsys.readouterr().out
+    assert "style_esp: range \u00b12 kT/e" in out
+    assert "(map units)" not in out
+
+
 def test_esp_creates_the_surface_when_missing_and_refuses_a_foreign_one(monkeypatch):
     m, _stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
     assert m.style_esp("m", source="map", map="pot")["surface"] == "m_surf"

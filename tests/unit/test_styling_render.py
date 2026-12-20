@@ -119,6 +119,11 @@ def test_blur_offsets():
     assert math.hypot(*offsets[-1]) == pytest.approx(1.25)
 
 
+def test_average_rgba_refuses_no_frames():
+    with pytest.raises(ValueError, match="average_rgba needs at least one frame"):
+        load_script().average_rgba(None, iter(()))
+
+
 def test_render_restores_settings_and_never_loads(monkeypatch, tmp_path):
     m, stub = render_stub(monkeypatch, settings=dict(DEFAULT_SETTINGS))
     result = m.style_render(str(tmp_path / "f.png"), width="600", height="400")
