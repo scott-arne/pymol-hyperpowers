@@ -322,11 +322,31 @@ def test_ramps_are_float_lists_and_symmetric():
 
 def test_borrowed_maps_are_untouched_through_rerun_and_reset(monkeypatch):
     m, stub = surface_stub(monkeypatch, maps={"pot": "object:map", "dens": "object:map"})
+
+    def assert_borrowed_intact():
+        for borrowed in ("pot", "dens"):
+            assert stub.objects[borrowed] == "object:map"
+            assert stub.get_extent(borrowed) == extents[borrowed]
+            assert borrowed not in m.read_record(stub)["owned"]
+
+    stub.extents.update({"pot": [[0.0, 0.0, 0.0], [4.0, 4.0, 4.0]], "dens": [[1.0, 1.0, 1.0], [3.0, 3.0, 3.0]]})
+    extents = {n: stub.get_extent(n) for n in ("pot", "dens")}
     m.style_esp("m", source="map", map="pot", density="dens", range="0.05")
+    assert_borrowed_intact()
     m.style_esp("m", source="map", map="pot", density="dens", range="0.05")
+    assert_borrowed_intact()
     m.style_reset(quiet="1")
     assert {"pot", "dens"} <= set(stub.objects)
+    assert_borrowed_intact()
     assert not any(n in ("delete", "set_name") and a and a[0] in ("pot", "dens") for n, a, _ in stub.calls)
+
+
+def test_map_source_prints_map_units(monkeypatch, capsys):
+    m, _stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    m.style_esp("m", source="map", map="pot", range="2")
+    out = capsys.readouterr().out
+    assert "style_esp: range \u00b12 (map units)" in out
+    assert " au" not in out
 
 
 def test_esp_creates_the_surface_when_missing_and_refuses_a_foreign_one(monkeypatch):
@@ -405,6 +425,40 @@ def test_a_failed_esp_rerun_puts_the_previous_ramp_back(monkeypatch):
     assert "m_esp_ramp" not in stub.enabled
     assert m.read_record(stub)["owned"] == owned
     assert _esp_settings(stub, "m_surf") == {"surface_color": "m_esp_ramp", "surface_ramp_above_mode": 1}
+
+
+def test_restore_keeps_an_enabled_ramp_enabled(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    m.style_esp("m", source="map", map="pot", range="0.5")
+    stub.enabled.add("m_esp_ramp")
+    _fail_last_step(monkeypatch, m, stub)
+    with pytest.raises(m.CmdException, match="boom"):
+        m.style_esp("m", source="map", map="pot", range="0.3")
+    assert "m_esp_ramp" in stub.enabled
+
+
+def test_failed_old_ramp_delete_is_a_note(monkeypatch, capsys):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    m.style_esp("m", source="map", map="pot")
+    # A ramp left under the same key by an earlier version, now under another name.
+    record = m.read_record(stub)
+    record["owned"]["old_ramp"] = record["owned"].pop("m_esp_ramp")
+    m.write_record(stub, record)
+    del stub.objects["m_esp_ramp"]
+    stub.objects["old_ramp"] = "object:ramp"
+    real_delete = stub.delete
+
+    def failing_delete(name, *args, **kwargs):
+        if name == "old_ramp":
+            raise m.CmdException("locked")
+        return real_delete(name, *args, **kwargs)
+
+    monkeypatch.setattr(stub, "delete", failing_delete)
+    capsys.readouterr()
+    result = m.style_esp("m", source="map", map="pot")
+    assert result["ramp"] == "m_esp_ramp"
+    assert "old_ramp: old ramp not deleted (locked)" in capsys.readouterr().out
+    assert "old_ramp" not in m.read_record(stub)["owned"]
 
 
 def _fail_last_step(monkeypatch, m, stub):

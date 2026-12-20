@@ -2963,7 +2963,7 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
     ramp_name = derived_name(cmd, target, "esp_ramp", name)
     iso_name = derived_name(cmd, target, "esp_iso", name)
     surf = derived_name(cmd, target, "surf", name)
-    units = "kT/e" if origin == "apbs" else "au"
+    units = "kT/e" if origin == "apbs" else "(map units)"
     # Runs under different names keep their own outputs and ramp side by side.
     outputs_key = output_key("style_esp", target, name)
     ramp_key = output_key(_ESP_RAMP, target, name)
@@ -3050,6 +3050,9 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
         ]
         previous_ramp = owned[ramp_name].get("ramp") if ramp_name in owned else None
         made_ramp = ramp_name not in cmd.get_names("all")
+        # Read before the update: ``ramp_new`` enables the ramp and the run disables it again, so only
+        # this tells whether the user had it enabled.
+        was_enabled = ramp_name in cmd.get_names("all", enabled_only=1)
         changed = [False]
 
         def restore_ramp() -> None:
@@ -3059,7 +3062,10 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
                 cmd.delete(ramp_name)
             elif previous_ramp is not None:
                 cmd.ramp_new(ramp_name, previous_ramp["map"], previous_ramp["levels"], previous_ramp["colours"])
-                cmd.disable(ramp_name)
+                if was_enabled:
+                    cmd.enable(ramp_name)
+                else:
+                    cmd.disable(ramp_name)
 
         # Registered first so it runs after replace_outputs has put the previous map back.
         tx.add_undo(restore_ramp)
@@ -3084,7 +3090,16 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
         for old in old_ramps:
             del owned[old]
         if doomed:
-            tx.on_commit(lambda: _delete_outputs(cmd, doomed))
+
+            def delete_old_ramps() -> None:
+                # The run has succeeded by now, so a failed delete is a note, not an error.
+                for old in doomed:
+                    try:
+                        _delete_outputs(cmd, [old])
+                    except Exception as error:  # noqa: BLE001, PERF203  # a PyMOL failure must not undo a finished run
+                        _print_lines([f"{old}: old ramp not deleted ({error})"])
+
+            tx.on_commit(delete_old_ramps)
         # Destinations outside this command's outputs (a ``style_surface`` surface), which
         # replace_outputs does not drop baselines for. The record is only written when the
         # outermost transaction commits, so a failure discards this like the rest of the record.

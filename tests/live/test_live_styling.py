@@ -860,6 +860,7 @@ emit({
 """
 
 
+@pytest.mark.timeout(660)
 def test_apbs_on_1m17_renders_and_session_answers(tmp_path: Path) -> None:
     r = probe(tmp_path, BODY_APBS, timeout=600)
     assert r["map_type"] == "object:map", r
@@ -932,6 +933,7 @@ emit({
 """
 
 
+@pytest.mark.timeout(660)
 def test_esp_then_reset_leaves_surface_color_default(tmp_path: Path) -> None:
     r = probe(tmp_path, BODY_ESP_RESET, timeout=600)
     assert r["default"] == "default"

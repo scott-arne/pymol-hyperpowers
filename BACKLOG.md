@@ -76,36 +76,6 @@ No fixture checks the chain palette order when one chain holds only a ligand.
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 10 of plan 2026-12-17-styling-skills
 
-# 2026-12-19: Borrowed-map assertion is narrow
-
-The `style_esp source=map` test that the map is borrowed, not consumed, checks only one property of the map.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 11 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: style_esp prints au for source=map
-
-`style_esp source=map` always labels the range in `au`; the skill tells the agent to use the map's own units.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 12 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Live APBS test timeout above pytest's default
-
-Two live tests pass `timeout=600` to PyMOL while pytest's own timeout is 120 s (`tests/live/test_live_styling.py`).
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 12 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: restore_ramp always disables the ramp
-
-`restore_ramp` disables the ESP ramp even when the user had enabled it before the restore.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 13 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Unguarded on_commit ramp delete
-
-The ESP ramp deletion runs in an `on_commit` callback without a guard, so a failure there is not reported like other commit work.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 13 of plan 2026-12-17-styling-skills
-
 # 2026-12-19: style_clear test for the vdw restore
 
 No unit test checks that `style_clear` restores atom `vdw` values changed by `style_ts`.
