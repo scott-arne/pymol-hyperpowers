@@ -30,7 +30,7 @@ Commands go through `do`, one per line.
    - `ao=10` (default) turns on ambient occlusion (`ambient_occlusion_mode 1`, `ambient_occlusion_scale 10`); `ao=0` turns it off. Both are global settings, so they apply to the whole scene and only `style_reset` restores them.
    - `transparency=` 0 to 1 (default 0); 0.2 to 0.4 suits a surface over a ligand. Like a transparent cartoon, it costs the outlines of sticks in front of it; say so when you use it.
    - `cavities=1` shows only pockets and tunnels (`surface_cavity_mode 1`).
-   - `name=` replaces `<obj>` in the output names. It does not give a second surface: a re-run of `style_surface` or `style_esp` on the same object replaces its earlier surface, whatever either is named. For two surfaces of one structure, `create` a second object and style that.
+   - `name=` replaces `<obj>` in the output names and keys the run: a re-run replaces only the outputs made under the same `name=`, and runs under different names coexist. `style_surface 1m17` then `style_surface 1m17, name=pocket` leaves both `1m17_surf` and `pocket_surf`. A `style_esp` re-run under the same name replaces that name's map, ramp and isosurface.
 3. `style_esp <obj>` for an electrostatic figure. It colours `<obj>_surf`, first creating it as `style_surface <obj>, scheme=plain` would when it does not exist, and prints `style_esp: range ±5 kT/e`.
    - `source=apbs` (default) saves the polymer heavy atoms of `<obj>`, runs `pdb2pqr30 --ff=AMBER --apbs-input --keep-chain` and `apbs` (found next to PyMOL's Python, then on `PATH`) and loads the map as `<obj>_esp_map`. Ligands and waters are not in the calculation. EGFR (1M17) took about 10 s and gave a map of about 7 million points. A missing tool raises `style_esp: <tool> not found`; a failure or a run longer than 300 s raises an error ending with the tool's last 20 lines. Either way nothing is left behind.
    - `source=map, map=<name>` colours by a map you loaded, for example a QM potential cube. With `density=<map>` it draws the `iso` (default 0.002) isosurface of the density map as `<obj>_esp_iso` and colours that instead of the surface: the usual small-molecule ESP figure. Maps named by `map=` and `density=` are only read; styling never changes or deletes them.
@@ -41,7 +41,7 @@ Commands go through `do`, one per line.
 5. Preview with a ray-traced `screenshot` of about 600 px, then `style_render <out>`.
 6. Undo with `style_clear <obj>` (that object's surface, carve, map, ramp and settings) or `style_reset` (everything, the global occlusion settings included).
 
-Running either command again on the same object replaces its previous output. A name it would create that already belongs to something else is refused with `'<name>' exists and was not created by styling; rename it or pass name=`.
+Running either command again under the same name replaces its previous output; an empty `name=`, or one equal to the object, counts as no name. A name it would create that already belongs to something else is refused with `'<name>' exists and was not created by styling; rename it or pass name=`.
 
 ## Rules
 
@@ -95,4 +95,4 @@ His gets no charge colour, as in the paper. Backbone CA and C are bonded to N or
 | Expecting `style_clear` to turn ambient occlusion off | Occlusion is global; `style_clear` restores only that object's changes | `style_reset`, or `style_surface ... ao=0` |
 | Deleting the surface or map with `delete` | Settings and records stay behind | `style_clear <obj>` or `style_reset` |
 | Rerunning `style_esp` after deleting the map its ramp was built from | The surface lost its colours with the map, and the rerun is refused (`the previous map ... is no longer loaded`) with nothing changed | `style_clear <obj>`, then `style_esp` again |
-| Passing `name=` to keep a second surface of the same object | The earlier surface is deleted; `style_surface` and `style_esp` keep one surface per object | `create <obj>_b, <obj>` and run `style_surface <obj>_b` |
+| Re-running `style_surface` with the same `name=` to keep the earlier surface | The rerun replaces everything made under that name | Give each surface its own `name=` |

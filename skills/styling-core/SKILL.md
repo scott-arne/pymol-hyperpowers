@@ -38,6 +38,8 @@ Commands go through `do`, one per line.
    All of these return to their earlier values after the render, also when it fails. The preview screenshot does not get them, so in an overview the preview's loops can look darker than the render's.
 7. **Undo:** `style_clear <obj>` undoes the styling of one object and deletes the objects styling made from it. `style_reset` undoes every styling change in the session, global settings included. Neither touches the objects and backbone overrides of `interactions`; `interactions_clear` removes those.
 
+A rerun of a styling command replaces only the outputs made under the same `name=`; runs under different names coexist. Between named runs the atom colours and radii, the object settings, the unit cell and the enabled flag stay shared, and the last run wins.
+
 Store the view first (`view 1, store`) when the user may want the old camera back: framing commands move the camera and nothing restores it.
 
 ## What reset restores and what it does not

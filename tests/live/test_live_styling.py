@@ -1319,3 +1319,21 @@ def test_interface_table_names_both_objects(tmp_path: Path) -> None:
     assert r["rows"]
     assert all(a.split(":")[0] in ("1ubq", r["mate"]) for row in r["rows"] for a in row["atoms1"] + row["atoms2"])
     assert {a.split(":")[0] for row in r["rows"] for a in row["atoms1"] + row["atoms2"]} == {"1ubq", r["mate"]}
+
+
+BODY_TWO_SURFACES = """
+cmd.load(M17, "1m17")
+style_surface("1m17")
+style_surface("1m17", carve="resn AQ4", name="pocket")
+before = sorted(cmd.get_names("all"))
+style_reset(quiet="1")
+emit({"before": before, "after": sorted(cmd.get_names("all"))})
+"""
+
+
+def test_two_named_surfaces_coexist_and_reset(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_TWO_SURFACES, timeout=300)
+    assert "1m17_surf" in r["before"], r
+    assert "pocket_surf" in r["before"], r
+    for name in ("1m17_surf", "pocket_surf", "pocket_carve"):
+        assert name not in r["after"], r

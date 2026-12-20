@@ -28,13 +28,13 @@ Commands go through `do`, one per line.
    - `hydrogens=all` (default) shows every hydrogen. `hydrogens=key` hides those on carbon.
    - `keep=<sel>` works only with `hydrogens=key` and shows the hydrogens in `<sel>` all the same: the transferring H, a stereocentre H, an H in a key steric contact. A `keep` that matches no atom of the object raises an error.
    - `bonds=uniform` (default) draws grey bonds; `bonds=element` draws half-bonds coloured by element.
-   - `vdw_shell=1` adds `<obj>_vdw`, a copy shown as transparent full Bondi spheres. Each call replaces it; a call without `vdw_shell=1` removes it. `name=` replaces `<obj>` in its name. The shell shows every hydrogen, even with `hydrogens=key`.
+   - `vdw_shell=1` adds `<obj>_vdw`, a copy shown as transparent full Bondi spheres. A call under the same `name=` replaces it, and a call without `vdw_shell=1` removes the shell made under that name. `name=` replaces `<obj>` in its name; to draw a second set, pass another `name=`. The shell shows every hydrogen, even with `hydrogens=key`.
 3. `ts_bond <a1>, <a2>` once per forming or breaking pair, for example `ts_bond ts and index 1, ts and index 5`. It returns the distance object's name, `<obj>_ts_<n>`, in the group `<obj>_ts`.
    - `kind=forming` (default) or `breaking`.
    - `colour=0` (default) draws grey dashes; `colour=1` colours them by `kind` (blue for forming, vermillion for breaking).
    - `label=1` (default) writes the distance to two decimals, set off the bond on the side away from the molecule; `label=0` hides the label. Labels are drawn in front of the atoms (label depth 1.75, PyMOL's default), so none hides behind an atom.
-   - `name=<base>` (last argument) replaces `<obj>` in both names (`<base>_ts`, `<base>_ts_<n>`); use it when the default name is taken by another object. The pairs stay recorded under `<obj>`, so `ts_relabel <obj>`, `style_clear <obj>` and `style_reset` cover them whatever the base. Running a pair again under another base moves it to that base's group and deletes the old group if it is left empty.
-   - Running it again on the same pair replaces that pair's object.
+   - `name=<base>` (last argument) replaces `<obj>` in both names (`<base>_ts`, `<base>_ts_<n>`); use it when the default name is taken by another object. The pairs stay recorded under `<obj>`, so `ts_relabel <obj>`, `style_clear <obj>` and `style_reset` cover them whatever the base. Running a pair again under another base draws a second pair object in that base's group and leaves the first one where it is.
+   - Running it again on the same pair under the same base replaces that pair's object.
 4. Turn the molecule to the final view, then `ts_relabel <obj>`. The side away from the molecule depends on the view, so labels set before turning can sit on the bonds or on atoms. It prints a note when no pairs are recorded.
 5. Preview with a ray-traced `screenshot` of about 600 px, then `style_render <out>`.
 6. Undo with `style_clear <obj>` (the object's radii, bonds, shell and distances) or `style_reset` (everything). Bonds `ts_bond` removed come back with their order.
