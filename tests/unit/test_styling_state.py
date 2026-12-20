@@ -379,6 +379,14 @@ def test_failed_unrecorded_bond_repair_still_restores_the_rest(monkeypatch, caps
     assert "m: stick_radius on bond 1-3 not restored (injected refusal)" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("extra", [None, 0.4])
+def test_uniform_restore_gives_an_extra_bond_its_own_value_back(monkeypatch, extra):
+    # Uniform recorded originals (0.2) restore with one call, which reaches bond 1-5 too.
+    m, stub, expected = styled_chain_with_own_bonds(monkeypatch, {(1, 5): extra})
+    m.style_reset(quiet="1")
+    assert stub.bond_settings == expected
+
+
 def test_copy_scan_skips_unstyled_objects(monkeypatch):
     plain = [f"p{i}" for i in range(10)]
     m, stub = setup(
@@ -617,16 +625,51 @@ def test_quiet_reset_and_clear_print_no_lists(monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
 
-def test_first_touch_drop_prints_its_note(monkeypatch, capsys):
-    m, stub = surface_output_stub(monkeypatch)
+REPLACED_NOTE = "m_surf: changed since styling created it, left in place"
+
+
+def _replace_surface_with_user_object(stub):
     # The user replaces the output with an object of their own, which carries no token.
     for atom in stub.atoms:
         if atom["model"] == "m_surf":
             atom["p"] = AtomProperties()
+
+
+def test_first_touch_drop_prints_its_note(monkeypatch, capsys):
+    m, stub = surface_output_stub(monkeypatch)
+    _replace_surface_with_user_object(stub)
     with m.Transaction(stub) as tx:
         tx.set_object("stick_radius", 0.3, "m_surf")
-    assert "m_surf: changed since styling created it, left in place" in capsys.readouterr().out
+    assert REPLACED_NOTE in capsys.readouterr().out
     assert "m_surf" not in m.read_record(stub)["owned"]
+
+
+@pytest.mark.parametrize(
+    "run",
+    [lambda m: m.style_reset(quiet="1"), lambda m: m.style_clear("m", quiet="1")],
+    ids=["reset", "clear"],
+)
+def test_quiet_reset_and_clear_still_print_notes(monkeypatch, capsys, run):
+    m, stub = surface_output_stub(monkeypatch)
+    _replace_surface_with_user_object(stub)
+    run(m)
+    assert capsys.readouterr().out.splitlines() == [REPLACED_NOTE]
+
+
+def test_quiet_reset_still_reports_a_missing_output(monkeypatch, capsys):
+    m, stub = surface_output_stub(monkeypatch)
+    stub.delete("m_surf")
+    m.style_reset(quiet="1")
+    assert capsys.readouterr().out.splitlines() == ["m_surf: no longer exists, dropped"]
+
+
+def test_first_touch_drop_stays_silent_when_rolled_back(monkeypatch, capsys):
+    m, stub = surface_output_stub(monkeypatch)
+    _replace_surface_with_user_object(stub)
+    with pytest.raises(RuntimeError, match="boom"):
+        fail_inside_transaction(m, stub, lambda tx: tx.set_object("stick_radius", 0.3, "m_surf"))
+    assert capsys.readouterr().out == ""
+    assert "m_surf" in m.read_record(stub)["owned"]
 
 
 def _remove_bond(tx, stub):

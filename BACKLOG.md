@@ -1,9 +1,3 @@
-# 2026-12-20: Tests for notes under quiet and first-touch rollback
-
-No test checks that `style_reset`/`style_clear` notes still print under `quiet=1`, and none checks that the first-touch drop note stays silent when the transaction rolls back.
-
-Source: [docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md](docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md), Task 7 of plan 2026-12-19-styling-backlog
-
 # 2026-12-20: 1HSG live test may skip the transparent path
 
 The 1HSG reframe live test now follows the coverage rule instead of a fixed outcome, so a framing change can leave the transparent path unexercised. A fixture clearly above the 0.30 limit would pin it.
@@ -21,12 +15,6 @@ Source: [docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md](docs/hyper
 `test_map_source_prints_map_units` checks `(map units)` for `source=map`, but no unit test asserts that `source=apbs` still prints `kT/e`; only the live APBS test covers it.
 
 Source: [docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md](docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md), Task 11 of plan 2026-12-19-styling-backlog
-
-# 2026-12-20: Unit case for an unset extra bond under uniform originals
-
-The single-call bond restore is tested with unset recorded originals and an extra bond holding a value, but not with explicit uniform originals and an unset extra bond, where the repair must unset it again. A real-PyMOL check passed; a parametrized unit case would pin it.
-
-Source: [docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md](docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md), Task 16 of plan 2026-12-19-styling-backlog
 
 # 2026-12-20: Other sibling test-module imports
 
