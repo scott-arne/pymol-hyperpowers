@@ -869,7 +869,7 @@ git commit -m "Benchmark bond settings and the copy scan"   # body: the two outp
 
 **Risk tier:** high — `set_bonds` recording is part of rollback
 
-**Depends on:** Task 15
+**Depends on:** Task 15, Task 9
 
 **Files:**
 - Modify: `skills/styling-core/scripts/pymol_styling.py` (`Transaction.set_bonds` ~843 and the bond helpers ~607-640; `copied_atom_records` ~977)
