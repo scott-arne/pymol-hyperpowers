@@ -205,3 +205,13 @@ def test_chains_repeat_warning_respects_quiet(monkeypatch, capsys):
     assert capsys.readouterr().out == ""
     m.style_chains("m")
     assert "style_chains: palette repeats for chains" in capsys.readouterr().out
+
+
+def test_stub_combines_two_filters(monkeypatch):
+    _m, stub = protein_with_chains(monkeypatch, "AB")
+    carbon_b = _atom("m", 3, "A", "GLY", 3, "H", (3.0, 0.0, 0.0))
+    nitrogen = {**_atom("m", 4, "A", "GLY", 3, "H", (4.0, 0.0, 0.0)), "elem": "N"}
+    stub.atoms += [carbon_b, nitrogen]
+    assert stub.count_atoms("m and chain A and elem C") == 2
+    assert stub.count_atoms("m and chain A and elem N") == 1
+    assert stub.count_atoms("m and elem C and chain B") == 1

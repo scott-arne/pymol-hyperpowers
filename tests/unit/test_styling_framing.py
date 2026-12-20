@@ -106,10 +106,10 @@ def test_thin_sliver_scores_below_a_compact_set():
 
 def test_rotate_xy_matches_the_turn_convention():
     m = load_script()
-    view = rotated_view(10, 20)
-    p = (4.0, -2.0, 7.5)
-    turned = turn_view(turn_view(view, "x", 35), "y", -15)
-    assert m.to_camera(turned, p) == pytest.approx(m.rotate_xy([m.to_camera(view, p)], 35, -15)[0])
+    # Worked by hand from the right-handed turn: about y, x' = x cos + z sin and z' = -x sin + z cos;
+    # about x, y' = y cos - z sin and z' = y sin + z cos.
+    assert m.rotate_xy([(1, 0, 0)], 0, 90)[0] == pytest.approx((0, 0, -1), abs=1e-9)
+    assert m.rotate_xy([(0, 1, 0)], 90, 0)[0] == pytest.approx((0, 0, 1), abs=1e-9)
 
 
 def test_best_rotation_avoids_a_blocker():

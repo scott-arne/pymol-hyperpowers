@@ -7,6 +7,7 @@ import types
 import pytest
 
 from support.interactions import SCRIPT_PATH as INTERACTIONS_PATH
+from support.interactions import load_script as load_interactions
 from support.styling import SCRIPT_PATH as STYLING_PATH
 from support.styling import StubCmd, install_stub, load_script
 
@@ -104,6 +105,9 @@ def test_scripts_share_no_top_level_name_but_identical_ones():
     # script run last; these two hold identical values in both scripts.
     shared = top_level_names(STYLING_PATH) & top_level_names(INTERACTIONS_PATH)
     assert shared <= {"Vec", "_PROBE_VALUES"}
+    styling, interactions = load_script(), load_interactions()
+    assert styling.Vec == interactions.Vec
+    assert styling._PROBE_VALUES == interactions._PROBE_VALUES
 
 
 @pytest.mark.parametrize("paths", [(STYLING_PATH, INTERACTIONS_PATH), (INTERACTIONS_PATH, STYLING_PATH)])
