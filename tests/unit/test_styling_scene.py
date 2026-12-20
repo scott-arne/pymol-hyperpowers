@@ -197,3 +197,11 @@ def test_style_chains_bad_palette_changes_nothing(monkeypatch):
     with pytest.raises(m.CmdException, match="palette"):
         m.style_chains("m", palette="Neon")
     assert not [c for c in stub.calls if c[0] == "color"]
+
+
+def test_chains_repeat_warning_respects_quiet(monkeypatch, capsys):
+    m, _stub = protein_with_chains(monkeypatch, "ABCDEFGHIJKL")
+    m.style_chains("m", quiet="1")
+    assert capsys.readouterr().out == ""
+    m.style_chains("m")
+    assert "style_chains: palette repeats for chains" in capsys.readouterr().out

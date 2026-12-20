@@ -34,24 +34,6 @@ Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperp
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 2 of plan 2026-12-17-styling-skills
 
-# 2026-12-19: style_clear reports restored with nothing to restore
-
-`style_clear <obj>` prints "restored" for an object that has no record entry, which misleads the reader.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 3 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: First-touch drop skips its note
-
-When a transaction's first touch drops a replaced output's stale entries, the "changed since styling created it" note is not printed.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 3 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: style_chains repeat warning ignores quiet
-
-The repeated-palette warning from `style_chains` prints even with `quiet=1`.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 4 of plan 2026-12-17-styling-skills
-
 # 2026-12-19: StubCmd atom filter handles one filter
 
 The unit-test `StubCmd` `_ATOM_FILTER` supports only one filter expression, which limits what selection tests can model.
@@ -183,9 +165,3 @@ Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperp
 No unit test pins that ties in the default interface mate go to the first mate in sorted name order.
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 21 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Reset and clear do not name deleted outputs
-
-The spec says `style_reset` and `style_clear` print what they restored and deleted; they print one summary counting restored objects only.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), final review of plan 2026-12-17-styling-skills

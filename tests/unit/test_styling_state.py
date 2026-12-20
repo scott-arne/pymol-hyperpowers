@@ -276,7 +276,10 @@ def test_reset_restores_a_copy_after_its_source_was_cleared(monkeypatch, capsys)
     assert m.read_record(stub)["objects"] == {}
     m.style_reset()
     assert [a["color"] for a in stub.atoms] == [3, 3, 3, 3]
-    assert capsys.readouterr().out.strip() == "style_reset: restored 0 global settings and 1 objects"
+    assert capsys.readouterr().out.splitlines() == [
+        "style_reset: restored 0 global settings and 1 objects",
+        "restored: copy",
+    ]
 
 
 def test_set_atoms_refuses_bond_settings(monkeypatch):
@@ -405,3 +408,71 @@ def test_every_command_checks_the_session_first(monkeypatch, command):
     monkeypatch.setattr(m, "ensure_session", check)
     with pytest.raises(CheckedError):
         getattr(m, command)(*COMMANDS[command])
+
+
+def surface_output_stub(monkeypatch):
+    """A molecule ``m`` with a recorded setting, and an owned output ``m_surf`` made from it."""
+    m, stub = setup(
+        monkeypatch,
+        objects={"m": "object:molecule", "m_surf": "object:molecule"},
+        atoms=two_atoms("m") + two_atoms("m_surf"),
+    )
+    with m.Transaction(stub) as tx:
+        tx.set_object("stick_radius", 0.15, "m")
+    record = m.read_record(stub)
+    record["owned"]["m_surf"] = {"target": "m", "command": "style_surface", "marker": m.owned_marker(stub, "m_surf")}
+    m.write_record(stub, record)
+    return m, stub
+
+
+def test_clear_with_only_outputs_names_them_and_restores_nothing(monkeypatch, capsys):
+    m, stub = surface_output_stub(monkeypatch)
+    record = m.read_record(stub)
+    record["objects"].pop("m")
+    m.write_record(stub, record)
+    m.style_clear("m")
+    out = capsys.readouterr().out
+    assert "style_clear: restored m" not in out
+    assert "deleted: m_surf" in out.splitlines()
+
+
+def test_clear_with_nothing_names_the_object(monkeypatch, capsys):
+    m, _ = setup(monkeypatch)
+    m.style_clear("zzz")
+    assert capsys.readouterr().out == "style_clear: nothing recorded for zzz\n"
+
+
+def test_clear_lists_restored_and_deleted(monkeypatch, capsys):
+    m, _ = surface_output_stub(monkeypatch)
+    m.style_clear("m")
+    assert capsys.readouterr().out.splitlines() == ["style_clear: restored m", "deleted: m_surf"]
+
+
+def test_reset_lists_restored_and_deleted(monkeypatch, capsys):
+    m, _ = surface_output_stub(monkeypatch)
+    m.style_reset()
+    lines = capsys.readouterr().out.splitlines()
+    assert "restored: m" in lines
+    assert "deleted: m_surf" in lines
+    assert lines.index("restored: m") < lines.index("deleted: m_surf")
+
+
+def test_quiet_reset_and_clear_print_no_lists(monkeypatch, capsys):
+    m, _ = surface_output_stub(monkeypatch)
+    m.style_clear("m", quiet="1")
+    assert capsys.readouterr().out == ""
+    m, _ = surface_output_stub(monkeypatch)
+    m.style_reset(quiet="1")
+    assert capsys.readouterr().out == ""
+
+
+def test_first_touch_drop_prints_its_note(monkeypatch, capsys):
+    m, stub = surface_output_stub(monkeypatch)
+    # The user replaces the output with an object of their own, which carries no token.
+    for atom in stub.atoms:
+        if atom["model"] == "m_surf":
+            atom["p"] = AtomProperties()
+    with m.Transaction(stub) as tx:
+        tx.set_object("stick_radius", 0.3, "m_surf")
+    assert "m_surf: changed since styling created it, left in place" in capsys.readouterr().out
+    assert "m_surf" not in m.read_record(stub)["owned"]

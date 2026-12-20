@@ -766,7 +766,10 @@ class Transaction:
             checked.add(obj)
             # A user's replacement under an owned output's name must have its own originals
             # recorded, not the stale output's, and reset must not drop them with the output's.
-            _drop_replaced(self.cmd, self.record, [obj])
+            notes = _drop_replaced(self.cmd, self.record, [obj])
+            if notes:
+                # Printed only when the command commits, so a refused command stays silent.
+                self.on_commit(functools.partial(_print_lines, notes))
         entry: dict[str, Any] = self.record["objects"].setdefault(obj, {})
         entry.setdefault("settings", {})
         return entry
@@ -1420,7 +1423,7 @@ def _drop_replaced(cmd: Any, record: dict[str, Any], names: Iterable[str]) -> li
     return notes
 
 
-def delete_owned(cmd: Any, record: dict[str, Any], target: str | None) -> list[str]:  # noqa: ANN401
+def delete_owned(cmd: Any, record: dict[str, Any], target: str | None) -> tuple[list[str], list[str]]:  # noqa: ANN401
     """Delete the owned outputs of ``target``, or of every target, that pass their ownership check.
 
     Members of an owned group that are not owned outputs move to the top level first. Entries that
@@ -1430,7 +1433,7 @@ def delete_owned(cmd: Any, record: dict[str, Any], target: str | None) -> list[s
     :param cmd: The PyMOL command module.
     :param record: The styling record, changed in place.
     :param target: The target object name, or ``None`` for all.
-    :returns: Note lines for the dropped entries.
+    :returns: Note lines for the dropped entries, and the names deleted, in the order deleted.
     """
     owned = record["owned"]
     notes: list[str] = []
@@ -1448,7 +1451,7 @@ def delete_owned(cmd: Any, record: dict[str, Any], target: str | None) -> list[s
     for name in doomed:
         del owned[name]
         record["objects"].pop(name, None)
-    return notes
+    return notes, doomed
 
 
 def _print_lines(lines: Iterable[str]) -> None:
@@ -1465,7 +1468,7 @@ def style_reset(quiet: str = "0") -> None:
     carry, so a later styling command does not take those inherited records as its own originals.
     Notes about objects that could not be restored or deleted are always printed.
 
-    :param quiet: ``1`` to skip the summary line.
+    :param quiet: ``1`` to skip the summary line and the lists of restored and deleted objects.
     :raises CmdException: When ``quiet`` is not 0 or 1, or the record is from a newer script.
     """
     cmd = _cmd()
@@ -1487,19 +1490,26 @@ def style_reset(quiet: str = "0") -> None:
         notes += _restore_atoms(cmd, obj, atom_settings)
     # After the restores, so that an output a later command styled is restored before it goes,
     # rather than reported as missing.
-    notes += delete_owned(cmd, record, None)
+    delete_notes, deleted = delete_owned(cmd, record, None)
+    notes += delete_notes
     write_record(cmd, _empty_record())
     _print_lines(notes)
     if not silent:
-        restored = sum(obj in present for obj in record["objects"]) + len(copies)
-        print(f"style_reset: restored {len(record['baseline'])} global settings and {restored} objects")
+        # The deleted outputs have left ``record["objects"]``, so this lists only what was restored.
+        restored = [obj for obj in record["objects"] if obj in present]
+        restored += [obj for obj in copies if obj not in restored]
+        print(f"style_reset: restored {len(record['baseline'])} global settings and {len(restored)} objects")
+        if restored:
+            print(f"restored: {', '.join(restored)}")
+        if deleted:
+            print(f"deleted: {', '.join(deleted)}")
 
 
 def style_clear(obj: str, quiet: str = "0") -> None:
     """Undo the styling changes recorded for one object, delete the outputs made from it, and drop both from the record.
 
     :param obj: The object name.
-    :param quiet: ``1`` to skip the summary line.
+    :param quiet: ``1`` to skip the summary line and the list of deleted outputs.
     :raises CmdException: When ``quiet`` is not 0 or 1, or the record is from a newer script.
     """
     cmd = _cmd()
@@ -1510,7 +1520,7 @@ def style_clear(obj: str, quiet: str = "0") -> None:
     has_outputs = any(entry["target"] == name for entry in record["owned"].values())
     if name not in record["objects"] and not has_outputs:
         if not silent:
-            print("style_clear: nothing recorded")
+            print(f"style_clear: nothing recorded for {name}")
         return
     present = name in cmd.get_names("all")
     was_owned = name in record["owned"]
@@ -1518,14 +1528,19 @@ def style_clear(obj: str, quiet: str = "0") -> None:
     notes = _drop_replaced(cmd, record, [name, *outputs])
     # A replaced output is the user's object now, and nothing was restored on it.
     present = present and not (was_owned and name not in record["owned"])
-    notes += restore_object(cmd, record, name) if name in record["objects"] else []
+    had_record = name in record["objects"]
+    notes += restore_object(cmd, record, name) if had_record else []
     record["objects"].pop(name, None)
-    notes += delete_owned(cmd, record, name)
+    delete_notes, deleted = delete_owned(cmd, record, name)
+    notes += delete_notes
     _drop_accents(record, name, outputs)
     write_record(cmd, record)
     _print_lines(notes)
-    if present and not silent:
-        print(f"style_clear: restored {name}")
+    if not silent:
+        if present and had_record:
+            print(f"style_clear: restored {name}")
+        if deleted:
+            print(f"deleted: {', '.join(deleted)}")
 
 
 # Camera geometry. Camera coordinates are ``(p - o) @ R`` with ``o = view[12:15]`` and ``R`` read
@@ -2370,7 +2385,7 @@ def style_chains(obj: str, palette: str = "Light", quiet: str = "0") -> dict[str
             tx.set_atoms("cartoon_color", name, chain_sel)
             tx.set_atoms("surface_color", name, chain_sel)
         note_on_screen(tx.record, colours.values(), target)
-    if repeated:
+    if repeated and not silent:
         print(f"style_chains: palette repeats for chains {', '.join(repeated)}")
     if not silent:
         # The MCP ``do`` tool returns printed output only, so the colours go in the summary.
