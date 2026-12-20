@@ -567,6 +567,42 @@ def test_esp_rerun_under_one_name_leaves_the_others_apbs_map(monkeypatch, tmp_pa
     assert [n for n in stub.objects if n.startswith("_hp_st_")] == []
 
 
+def _apbs_map_borrowed_by_pocket(monkeypatch, tmp_path):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    tool = _fake_tools(tmp_path, "touch esp.dx\n")
+    monkeypatch.setattr(m, "find_tool", lambda n: tool)
+    m.style_esp("m")
+    m.style_esp("m", source="map", map="m_esp_map", name="pocket")
+    return m, stub
+
+
+def test_esp_refuses_to_drop_an_apbs_map_another_names_ramp_uses(monkeypatch, tmp_path):
+    m, stub = _apbs_map_borrowed_by_pocket(monkeypatch, tmp_path)
+    before = _snapshot(m, stub)
+    # The unnamed run makes no map this time, so replacing its outputs would delete m_esp_map.
+    with pytest.raises(m.CmdException) as info:
+        m.style_esp("m", source="map", map="pot")
+    assert str(info.value) == (
+        "style_esp: m_esp_map is still used by pocket_esp_ramp; rerun that name with another map"
+        " or run style_clear m first"
+    )
+    assert _snapshot(m, stub) == before
+    assert {"m_esp_map", "pocket_esp_ramp"} <= set(stub.objects)
+    assert m.read_record(stub)["owned"]["pocket_esp_ramp"]["ramp"]["map"] == "m_esp_map"
+
+
+def test_esp_drops_its_apbs_map_once_no_other_name_uses_it(monkeypatch, tmp_path):
+    m, stub = _apbs_map_borrowed_by_pocket(monkeypatch, tmp_path)
+    m.style_esp("m", source="map", map="pot", name="pocket")
+    m.style_esp("m", source="map", map="pot")
+    owned = m.read_record(stub)["owned"]
+    assert "m_esp_map" not in stub.objects
+    assert "m_esp_map" not in owned
+    assert owned["m_esp_ramp"]["ramp"]["map"] == "pot"
+    assert owned["pocket_esp_ramp"]["ramp"]["map"] == "pot"
+    assert [n for n in stub.objects if n.startswith("_hp_st_")] == []
+
+
 def test_esp_colours_a_carved_surface_and_keeps_the_carve(monkeypatch):
     m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
     m.style_surface("m", carve="lig")

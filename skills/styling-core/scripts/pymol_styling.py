@@ -2941,6 +2941,29 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
                 f"style_esp: the previous map '{prior['map']}' of {ramp_name} is no longer loaded, so a failed"
                 f" rerun could not be undone; run style_clear {target} first"
             )
+        # A run under another key may colour with this key's APBS map (source=map). replace_outputs
+        # deletes every previous output this run does not make again, which would leave that ramp
+        # on a deleted map, so the call is refused before anything changes.
+        made = {map_name} if origin == "apbs" else set()
+        if density_map:
+            made.add(iso_name)
+        dropped = {
+            n
+            for n in tx.record["owned"]
+            if owned_by(tx.record, n, target, outputs_key) and n not in made and is_owned(cmd, tx.record, n)
+        }
+        for other, entry in tx.record["owned"].items():
+            used = entry.get("ramp", {}).get("map")
+            if (
+                used in dropped
+                and (entry["command"] == _ESP_RAMP or entry["command"].startswith(f"{_ESP_RAMP}@"))
+                and (entry["target"], entry["command"]) != (target, ramp_key)
+                and is_owned(cmd, tx.record, other)
+            ):
+                raise CmdException(
+                    f"style_esp: {used} is still used by {other}; rerun that name with another map or run"
+                    f" style_clear {entry['target']} first"
+                )
         if not density_map:
             if surf in cmd.get_names("all") or surf in tx.record["owned"]:
                 claim(cmd, tx.record, surf, target, output_key("style_surface", target, name))
