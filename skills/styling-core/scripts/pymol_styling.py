@@ -3537,7 +3537,8 @@ def style_lattice(  # noqa: PLR0917  # PyMOL passes command arguments positional
     disable mates more than 5 A nearer the camera than the ASU, so they depend on the view: run the
     command again after turning the scene. ``interface`` shows the ASU and one mate with the
     residues of their contact as sticks, in the owned selections ``<obj>_iface_asu`` and
-    ``<obj>_iface_mate``, and frames them. A re-run replaces the previous mates.
+    ``<obj>_iface_mate``, and frames them. A re-run replaces the previous mates made under the same
+    ``name``; mates made under another ``name`` stay.
 
     :param obj: A molecule object with crystal symmetry.
     :param mode: ``cutaway_surface``, ``cutaway_cartoon`` or ``interface``.
@@ -3571,6 +3572,7 @@ def style_lattice(  # noqa: PLR0917  # PyMOL passes command arguments positional
     group = derived_name(cmd, target, "mates", name)
     iface_asu = derived_name(cmd, target, "iface_asu", name) if interface else ""
     iface_mate = derived_name(cmd, target, "iface_mate", name) if interface else ""
+    key = output_key("style_lattice", target, name)
     ops: dict[str, int] = {}
     chosen: list[str] = []
 
@@ -3622,8 +3624,8 @@ def style_lattice(  # noqa: PLR0917  # PyMOL passes command arguments positional
         # Refused before anything changes, rather than after symexp has run.
         for owned in (group, iface_asu, iface_mate):
             if owned:
-                claim(cmd, tx.record, owned, target, "style_lattice")
-        replace_outputs(tx, target, "style_lattice", build)
+                claim(cmd, tx.record, owned, target, key)
+        replace_outputs(tx, target, key, build)
         mates = list(ops)
         # The rename of the staged group may not carry its members over, so say it again.
         cmd.group(group, " ".join(mates))
