@@ -58,41 +58,11 @@ No fixture checks the chain palette order when one chain holds only a ligand.
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 10 of plan 2026-12-17-styling-skills
 
-# 2026-12-19: style_clear test for the vdw restore
-
-No unit test checks that `style_clear` restores atom `vdw` values changed by `style_ts`.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 14 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: ts_relabel raises for a deleted atom
-
-`ts_relabel` raises when a recorded pair has a deleted atom instead of skipping it with a note, and no test covers rollback there.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 15 of plan 2026-12-17-styling-skills
-
 # 2026-12-19: Namespace guard does not compare shared values
 
 The guard test for names shared by `pymol_styling.py` and `pymol_interactions.py` allow-lists `Vec` and `_PROBE_VALUES` without checking the two definitions are equal (both are `(0, 1)` today).
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 16 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Live test for a non-single bond after clear and reset
-
-No live test checks that a double or aromatic bond removed by `ts_bond` comes back at its order after `style_clear` and `style_reset`.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 16 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Live label test checks only length and z
-
-The live `ts_bond` label test checks the label count and depth, not the text or placement.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 16 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Test that the shell keeps every hydrogen
-
-No test pins that the vdw shell shows every hydrogen with `hydrogens=key`, as decided at the stage 3 gallery.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 17 of plan 2026-12-17-styling-skills
 
 # 2026-12-19: Lattice rerun and rollback tests
 

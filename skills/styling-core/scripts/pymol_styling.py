@@ -3555,17 +3555,20 @@ def ts_relabel(obj: str) -> int:
     """Set the labels of an object's ``ts_bond`` distances off their bonds again, for the current view.
 
     The side away from the molecule depends on the view, so run it after turning the molecule.
-    A recorded pair whose object is gone or was replaced is skipped and forgotten.
+    A recorded pair whose object is gone or was replaced, or one of whose atoms is gone, is skipped
+    and forgotten.
 
     :param obj: The molecule ``ts_bond`` was run on.
     :returns: The number of distance objects relabelled.
-    :raises CmdException: When ``obj`` is not a molecule object, or a pair's atom is gone.
+    :raises CmdException: When ``obj`` is not a molecule object.
     """
     cmd = _cmd()
     ensure_session(cmd)
     target = str(obj).strip()
     require_molecule(cmd, target)
     count = 0
+    # Printed only once the transaction commits, so a rolled-back run reports no skipped pairs.
+    skipped: list[str] = []
     with Transaction(cmd) as tx:
         record = tx.record
         pairs = record["objects"].get(target, {}).get("ts_pairs", {})
@@ -3579,11 +3582,18 @@ def ts_relabel(obj: str) -> int:
             ):
                 del pairs[name]
                 continue
+            missing = [i for i in (id1, id2) if cmd.count_atoms(f"({target}) and id {i}") == 0]
+            if missing:
+                skipped.append(f"ts_relabel: {name} skipped, atom {missing[0]} no longer exists")
+                del pairs[name]
+                continue
             position = ts_label_position(cmd, target, id1, id2)
             before = object_own_setting(cmd, "label_position", name)
             tx.add_undo(functools.partial(_apply_object_setting, cmd, "label_position", name, before))
             cmd.set("label_position", position, name, quiet=1)
             count += 1
+    for line in skipped:
+        print(line)
     if not pairs:
         print(f"ts_relabel: no ts_bond pairs recorded for {target}")
     return count

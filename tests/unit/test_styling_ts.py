@@ -228,6 +228,29 @@ def test_rerun_without_the_shell_removes_it_and_reset_deletes_it(monkeypatch):
     assert set(stub.objects) == {"ts"}
 
 
+def test_clear_restores_vdw_changed_by_style_ts(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    for a in stub.atoms:
+        a["vdw"] = 0.5 + a["index"] / 10
+    before = {a["index"]: a["vdw"] for a in stub.atoms}
+    m.style_ts("ts")
+    assert {a["index"]: a["vdw"] for a in stub.atoms} != before
+    m.style_clear("ts", quiet="1")
+    assert {a["index"]: a["vdw"] for a in stub.atoms} == before
+
+
+def test_shell_keeps_every_hydrogen_with_key_hydrogens(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    m.style_ts("ts", hydrogens="key", keep=KEEP, vdw_shell="1")
+    # H6 is hidden on the molecule, but the shell shows every hydrogen's sphere.
+    assert {a["name"]: a["reps"] for a in stub.atoms if a["model"] == "ts"}["H6"] == 0
+    hydrogens = {a["name"] for a in stub.atoms if a["model"] == "ts" and a["elem"] == "H"}
+    shell = {a["name"]: a["reps"] for a in stub.atoms if a["model"] == "ts_vdw" and a["elem"] == "H"}
+    assert set(shell) == hydrogens == {"H6", "H7"}
+    spheres = 1 << 1
+    assert all(reps & spheres for reps in shell.values())
+
+
 def _shell_token(m, stub, name):
     return m.read_record(stub)["owned"][name]["marker"]["token"]
 
@@ -790,3 +813,46 @@ def test_ts_relabel_without_pairs(monkeypatch, capsys):
     m, _stub = ts_stub(monkeypatch)
     assert m.ts_relabel("ts") == 0
     assert "no ts_bond pairs" in capsys.readouterr().out
+
+
+def _delete_atom(stub, index):
+    stub.atoms = [a for a in stub.atoms if (a["model"], a["index"]) != ("ts", index)]
+
+
+def test_relabel_skips_a_pair_with_a_deleted_atom(monkeypatch, capsys):
+    m, stub = ts_stub(monkeypatch)
+    m.ts_bond("ts and index 1", "ts and index 5")
+    m.ts_bond("ts and index 2", "ts and index 3")
+    _delete_atom(stub, 5)
+    capsys.readouterr()
+    assert m.ts_relabel("ts") == 1
+    assert capsys.readouterr().out == "ts_relabel: ts_ts_1 skipped, atom 5 no longer exists\n"
+    assert m.read_record(stub)["objects"]["ts"]["ts_pairs"] == {"ts_ts_2": [2, 3]}
+
+
+def test_relabel_with_only_deleted_atoms_returns_zero(monkeypatch):
+    m, stub = ts_stub(monkeypatch)
+    m.ts_bond("ts and index 1", "ts and index 5")
+    _delete_atom(stub, 1)
+    _delete_atom(stub, 5)
+    assert m.ts_relabel("ts") == 0
+    assert m.read_record(stub)["objects"]["ts"]["ts_pairs"] == {}
+
+
+def test_relabel_rolls_back_when_a_later_pair_fails(monkeypatch, capsys):
+    m, stub = ts_stub(monkeypatch)
+    m.ts_bond("ts and index 1", "ts and index 5")
+    m.ts_bond("ts and index 2", "ts and index 3")
+    m.ts_bond("ts and index 1", "ts and index 4")
+    # The second pair is skipped, so the third pair's set is the second one ts_relabel makes.
+    _delete_atom(stub, 3)
+    before = m.read_record(stub)
+    first = stub.object_settings["ts_ts_1"]["label_position"]
+    stub.view = list(TURNED_VIEW)
+    stub.fail["set"] = stub.call_numbers["set"] + 2
+    capsys.readouterr()
+    with pytest.raises(m.CmdException, match="injected set failure"):
+        m.ts_relabel("ts")
+    assert stub.object_settings["ts_ts_1"]["label_position"] == first
+    assert m.read_record(stub) == before
+    assert "skipped" not in capsys.readouterr().out
