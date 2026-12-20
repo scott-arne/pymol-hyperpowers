@@ -3160,9 +3160,6 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
         # once a renamed one was deleted crashed PyMOL. An existing ramp is updated in place, which
         # keeps its colour entry and so the colour of the surface.
         claim(cmd, tx.record, ramp_name, target, ramp_key)
-        old_ramps = [
-            n for n, e in owned.items() if e["target"] == target and e["command"] == ramp_key and n != ramp_name
-        ]
         previous_ramp = owned[ramp_name].get("ramp") if ramp_name in owned else None
         made_ramp = ramp_name not in cmd.get_names("all")
         # Read before the update: ``ramp_new`` enables the ramp and the run disables it again, so only
@@ -3199,22 +3196,6 @@ def style_esp(  # noqa: PLR0917  # PyMOL passes command arguments positionally
             "coloured": coloured,
             "ramp": {"map": potential, "levels": levels, "colours": colours},
         }
-        # Another ramp under this key goes when the call succeeds; ramps under other keys stay.
-        # Deleting, unlike renaming, leaves the colour entries of the other ramps intact.
-        doomed = [n for n in old_ramps if is_owned(cmd, tx.record, n)]
-        for old in old_ramps:
-            del owned[old]
-        if doomed:
-
-            def delete_old_ramps() -> None:
-                # The run has succeeded by now, so a failed delete is a note, not an error.
-                for old in doomed:
-                    try:
-                        _delete_outputs(cmd, [old])
-                    except Exception as error:  # noqa: BLE001, PERF203  # a PyMOL failure must not undo a finished run
-                        _print_lines([f"{old}: old ramp not deleted ({error})"])
-
-            tx.on_commit(delete_old_ramps)
         # Destinations outside this command's outputs (a ``style_surface`` surface), which
         # replace_outputs does not drop baselines for. The record is only written when the
         # outermost transaction commits, so a failure discards this like the rest of the record.

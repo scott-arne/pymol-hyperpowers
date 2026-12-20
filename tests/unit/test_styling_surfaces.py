@@ -437,30 +437,6 @@ def test_restore_keeps_an_enabled_ramp_enabled(monkeypatch):
     assert "m_esp_ramp" in stub.enabled
 
 
-def test_failed_old_ramp_delete_is_a_note(monkeypatch, capsys):
-    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
-    m.style_esp("m", source="map", map="pot")
-    # A ramp left under the same key by an earlier version, now under another name.
-    record = m.read_record(stub)
-    record["owned"]["old_ramp"] = record["owned"].pop("m_esp_ramp")
-    m.write_record(stub, record)
-    del stub.objects["m_esp_ramp"]
-    stub.objects["old_ramp"] = "object:ramp"
-    real_delete = stub.delete
-
-    def failing_delete(name, *args, **kwargs):
-        if name == "old_ramp":
-            raise m.CmdException("locked")
-        return real_delete(name, *args, **kwargs)
-
-    monkeypatch.setattr(stub, "delete", failing_delete)
-    capsys.readouterr()
-    result = m.style_esp("m", source="map", map="pot")
-    assert result["ramp"] == "m_esp_ramp"
-    assert "old_ramp: old ramp not deleted (locked)" in capsys.readouterr().out
-    assert "old_ramp" not in m.read_record(stub)["owned"]
-
-
 def _fail_last_step(monkeypatch, m, stub):
     """Make the next ``surface_ramp_above_mode`` set fail once: the last step of a ``style_esp`` run."""
     real_set = stub.set
