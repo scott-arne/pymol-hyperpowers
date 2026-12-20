@@ -105,7 +105,7 @@ Each entry below names its `BACKLOG.md` heading and the required result.
 - **Unbounded wait after the APBS output drain.** The `proc.wait()` after closing the pipes takes a timeout of `_DRAIN_SECONDS`; when it expires, the command reports the process id it could not reap and continues.
 - **style_esp prints au for source=map.** For `source=map` the printed range carries no unit, followed by `(map units)`. `source=apbs` keeps `kT/e`.
 - **restore_ramp always disables the ramp.** The ramp's enabled flag is recorded before the change and restored as it was.
-- **Unguarded on_commit ramp delete.** A failure deleting an old ramp in the commit callback becomes a note, as other commit work reports.
+- **Unguarded on_commit ramp delete.** Moot once reruns are keyed by `name=`: each target and key has one ramp name, so no old ramp is left to delete, and the unreachable delete was removed.
 - **Live APBS test timeout above pytest's default.** The two live tests that pass `timeout=600` carry `@pytest.mark.timeout(660)`.
 - **Wall-clock APBS tests.** The tests use an injected clock or fake process instead of real sleeps.
 - **Borrowed-map assertion is narrow.** The `source=map` test checks the borrowed map's name, type, extent and that it is not on the owned list after the run and after `style_reset`.
