@@ -100,7 +100,6 @@ No fixture checks the chain palette order when one chain holds only a ligand.
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 10 of plan 2026-12-17-styling-skills
 
-
 # 2026-12-19: Borrowed-map assertion is narrow
 
 The `style_esp source=map` test that the map is borrowed, not consumed, checks only one property of the map.
@@ -130,8 +129,6 @@ Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperp
 The ESP ramp deletion runs in an `on_commit` callback without a guard, so a failure there is not reported like other commit work.
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 13 of plan 2026-12-17-styling-skills
-
-
 
 # 2026-12-19: style_clear test for the vdw restore
 
