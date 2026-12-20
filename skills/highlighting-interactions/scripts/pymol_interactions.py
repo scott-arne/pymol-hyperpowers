@@ -3655,7 +3655,7 @@ def _destination_mode(target: Path, info: os.stat_result | None) -> tuple[str, s
     split the link, change the owner or turn a device or pipe into a regular file. ``refuse``
     writes nothing.
 
-    :param info: The ``os.stat`` of ``target``, read once by the caller so that the decision and
+    :param info: The ``os.lstat`` of ``target``, read once by the caller so that the decision and
         the write concern the same file, or ``None`` when ``target`` does not exist.
     :returns: The mode, ``replace``, ``in_place`` or ``refuse``, and the reason for a refusal, or
         ``""`` for the other modes.
@@ -3732,7 +3732,7 @@ def _replace_file(table: str, target: Path, existing: os.stat_result | None) -> 
     the table is written in place instead, bound to ``existing``.
 
     :param target: The destination, already resolved by ``os.path.realpath``.
-    :param existing: The ``os.stat`` of ``target`` the caller classified it from, or ``None`` when
+    :param existing: The ``os.lstat`` of ``target`` the caller classified it from, or ``None`` when
         it did not exist.
     :raises OSError: When any step fails, after the new file is removed.
     :raises ValueError: When ``target`` has no name to build the new file's name from.
