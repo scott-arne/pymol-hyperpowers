@@ -94,12 +94,6 @@ No fixture checks the chain palette order when one chain holds only a ligand.
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 10 of plan 2026-12-17-styling-skills
 
-# 2026-12-19: run_apbs takes the first .dx file
-
-`run_apbs` picks the first `*.dx` in the APBS output directory instead of the one its input names.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 11 of plan 2026-12-17-styling-skills
-
 # 2026-12-19: Borrowed-map assertion is narrow
 
 The `style_esp source=map` test that the map is borrowed, not consumed, checks only one property of the map.
@@ -127,18 +121,6 @@ Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperp
 # 2026-12-19: Unguarded on_commit ramp delete
 
 The ESP ramp deletion runs in an `on_commit` callback without a guard, so a failure there is not reported like other commit work.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 13 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Wall-clock APBS tests
-
-Some APBS tests depend on wall-clock timing and can be slow or flaky on a loaded machine.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 13 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Unbounded wait after the APBS output drain
-
-`proc.wait()` after draining APBS output has no timeout, so a hung APBS process blocks the command.
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 13 of plan 2026-12-17-styling-skills
 
