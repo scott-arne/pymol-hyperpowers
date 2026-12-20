@@ -9,6 +9,20 @@ Approved by the user 2026-12-19 in brainstorming. This spec changes one rule of 
 - Version: 0.6.0, set with `vrzn bump minor -y`, because `name=` changes behaviour.
 - A backlog entry is removed from `BACKLOG.md` in the commit that resolves it. At the end `BACKLOG.md` holds only entries added by this plan's own reviews.
 
+## Stages
+
+The plan runs these stages in order. Each ends with the global checks passing; stages 1 to 4 and 6 also run the live suite.
+
+1. Reruns keyed by `name=`: all of Part 1, including the record upgrade, framing, `ts_relabel`, the skills text and the backlog entry "Tests for ESP carve and name switch".
+2. Core correctness: the "Core correctness" entries below.
+3. Surfaces and ESP: the "Surfaces and ESP" entries.
+4. Transition states and lattices: the "Transition states and lattices" entries.
+5. Interactions: the "Interactions" entries.
+6. Performance: the benchmark, then the conditional fix.
+7. Release: `vrzn bump minor -y` to 0.6.0, `uv lock --offline`, the README's styling section updated for name-keyed reruns, and a check that `BACKLOG.md` holds no entry from before this plan. It runs after every other stage.
+
+Stage 1 comes first because stages 2 to 4 touch the same functions (`claim`, `replace_outputs`, `style_esp`, `ts_bond`, `style_lattice`) and their tests should be written against the new keys. Stages 2 to 6 do not depend on each other.
+
 ## Part 1: reruns keyed by `name=`
 
 ### The rule
@@ -22,14 +36,24 @@ From now on the key carries the base name when it differs from the target:
 
 A rerun replaces only the outputs filed under the same key. So `style_surface 1m17` then `style_surface 1m17, name=pocket` leaves both `1m17_surf` and `pocket_surf`; rerunning either replaces only that one. One helper computes the key, and every creating command calls it before `claim` and `replace_outputs`.
 
-Sessions saved by 0.5.0 have only plain keys, which are exactly the keys a run without `name=` produces, so they keep working with no migration.
+### Upgrading 0.5.0 records
+
+Version 0.5.0 already accepted `name=` but filed those outputs under the plain key, so after the change a rerun under the same name would find its own earlier output filed under another key and `claim` would refuse it. The record is therefore upgraded once, when it is read:
+
+- `RECORD_VERSION` becomes 2. `read_record` upgrades a record whose version is 1 or missing before returning it.
+- For each owned entry, the base is inferred from the output name with `^(?P<base>.+)_(?:surf|carve|esp_map|esp_ramp|esp_iso|vdw|ts|ts_\d+|mates|iface_asu|iface_mate|m\d{2}(?:00|01|-1){3})$`, whose last alternative is the lattice mate code `_MATE_CODE` (`<base>_m0300-1-1`). When the name matches and the base differs from the entry's target, the entry's command becomes `f"{command}@{base}"`. When the base equals the target, or the name matches no suffix, the entry keeps its plain key.
+- The `ts_pairs` metadata needs no change: it maps output names to atom ids, and the names stay the same.
+
+Tests: a version-1 record holding `1m17_surf` and `pocket_surf`, both under `style_surface`, upgrades to `style_surface` and `style_surface@pocket`; a rerun of `style_surface 1m17, name=pocket` then replaces `pocket_surf` and leaves `1m17_surf`; a rerun without `name=` replaces `1m17_surf` and leaves `pocket_surf`. The same for one `ts_bond` pair (`x_ts_1` with base `x`) and one named lattice set (the group `p_mates` with members `p_m0300-1-1` and `p_m02000000`, base `p`): after the upgrade a rerun of `style_lattice` with `name=p` replaces the group and both members and leaves an unnamed lattice set of the same object in place.
 
 ### Per command
 
 - `style_surface`: the surface copy and the carve selection use the key.
 - `style_esp`: the map, the isosurface and the ramp use the key (`style_esp@<base>`, `style_esp_ramp@<base>`). The surface it colours is `<base>_surf`, created as today when missing. The cleanup of old ramps considers only ramps under the same key, so two surfaces can carry different ESP ranges at once.
-- `ts_bond`: the pair key becomes `ts_bond:<low>-<high>@<base>` and the group key gains `@<base>` the same way. Drawing a pair under a new `name=` adds a second distance object in the `<base>_ts` group and leaves the first one where it was. `_ts_pair_name` looks up the pair under its own key only.
-- `style_ts` and `style_lattice`: the same rule, for all their owned outputs.
+- `ts_bond`: the pair key becomes `ts_bond:<low>-<high>@<base>` and the group key gains `@<base>` the same way. Drawing a pair under a new `name=` adds a second distance object in the `<base>_ts` group and leaves the first one where it was. `_ts_pair_name` looks up the pair under its own key only. When `ts_bond` updates the object's `ts_pairs` metadata, it removes only the entry for the output it replaced, not every entry for the same atom pair.
+- `ts_relabel`: a recorded pair is kept and relabelled when its owned entry's key is `ts_bond:<id1>-<id2>`, with or without an `@<base>` suffix; today only the plain key is accepted, so named pairs would be forgotten.
+- `style_ts` and `style_lattice`: the same rule, for all their owned outputs (`<base>_vdw`; `<base>_mates` and its members, `<base>_iface_asu`, `<base>_iface_mate`).
+- Framing: `carved_surface(cmd, obj)` returns every carved `style_surface` output of `obj` under any key, as a list of `(surface, carve, cutoff)`, and `_clear_carved_surfaces` moves the front clip plane in front of all of them. A surface that fails its ownership check is skipped, not a reason to return nothing.
 
 ### What stays shared
 
@@ -49,11 +73,12 @@ Unit tests in the existing styling test files:
 
 - `style_surface` twice with different `name=` leaves both surfaces, both owned; a third run with the first name replaces only the first.
 - `style_surface` with and without `name=` equal to the object's name files under the same key.
-- `style_esp` on two names leaves two ramps with different ranges; rerunning one leaves the other's ramp and map in place; `style_esp` with `carve` works (backlog: "Tests for ESP carve and name switch").
-- `ts_bond` on one pair under two names leaves two distance objects in two groups; rerunning under the first name replaces only its object.
-- `style_lattice` under two names leaves both sets of mates.
+- `style_esp` on two names leaves two ramps with different ranges; rerunning one leaves the other's ramp and map in place; `style_esp` colours a surface that `style_surface` made with `carve=` and keeps the carve (backlog: "Tests for ESP carve and name switch").
+- `ts_bond` on one pair under two names leaves two distance objects in two groups, both in `ts_pairs`; rerunning under the first name replaces only its object and its metadata entry; `ts_relabel` relabels both.
+- `style_ts` under two names leaves `<obj>_vdw` and `<name>_vdw`; rerunning one name replaces only its shell, and rerunning it with `vdw_shell=0` removes only that name's shell.
+- `style_lattice` under two names leaves both sets of mates; rerunning one name replaces only that name's mates and interface objects.
+- Framing with two carved named surfaces of one object clears the front clip plane for both.
 - `style_clear` and `style_reset` delete outputs under every key.
-- A record holding plain 0.5.0 keys is replaced by a run without `name=`.
 
 One live test: two named surfaces of one object exist after both runs and both go after `style_reset`.
 
@@ -102,12 +127,15 @@ Each entry below names its `BACKLOG.md` heading and the required result.
 
 ### Performance
 
-- **Batch bond-level settings** and **copied_atom_records scans every molecule.** One task times both: bond settings recorded and applied by `style_ts` on the largest fixture available (at least 3,000 bonds), and `copied_atom_records` in a session with 200 molecule objects. Assumption: neither takes over 1 s, validate via that timing task. If one does, a fix task follows (one `set_bond` per selection pair for uniform values; the scan limited to objects carrying `p.hp_st_*` properties). If neither does, both entries are closed with the measured times in the commit message.
+- **Batch bond-level settings** and **copied_atom_records scans every molecule.** A benchmark script, `tests/perf/bench_styling.py` (not collected by pytest, whose files start with `test_`), runs in headless PyMOL with `pymol -cqk tests/perf/bench_styling.py` and prints one line per measurement: `<name>: median <s> s over 5 runs`. Each measurement makes one warm-up run, then five timed runs with `time.perf_counter`, and reports the median.
+  - `set_bonds`: load `tests/data/5t35.cif.gz`, then time one `Transaction` that calls `tx.set_bonds("stick_radius", 0.15, "polymer")` and commits, followed by `style_reset`; the line also prints the bond count.
+  - `copied_atom_records`: load `tests/data/1ubq.cif.gz`, run `style_chains 1ubq` so its atoms carry styling properties, make 200 `create` copies, then time `copied_atom_records` alone.
+  - Assumption: both medians are at most 1.0 s, validate via that script. A median over 1.0 s brings in the matching fix: one `set_bond` per selection pair when the values are uniform, or a scan limited to objects carrying `p.hp_st_*` properties. Either way, the script's output goes in the commit message of the commit that closes or fixes the entries, and the script stays in the repository.
 
 ## Decisions
 
 1. **Reruns are keyed by name=.** A rerun replaces only outputs under the same target, command and base name, for all five creating commands. Rejected: keying only the surface commands (the commands would disagree about `name=`) and a `keep=1` flag (a new argument on five commands, and a second output still needs a different name).
-2. **No migration of 0.5.0 records.** A run without `name=` keeps the plain key, so old records already match it. Rejected: rewriting keys on load, which adds code for no change in behaviour.
+2. **0.5.0 records are upgraded once, on read.** Named outputs from 0.5.0 sit under the plain key, so without an upgrade a rerun under the same name is refused. The base is inferred from the output name's known suffix. Rejected: no migration (breaks named reruns in old sessions) and asking users to run `style_reset` after upgrading (loses their styling).
 3. **Object-level state is shared between named runs, last run wins.** Keying it would mean two recorded originals for one setting. Rejected: per-name copies of object settings, which PyMOL cannot show at once anyway.
 4. **Ownership tolerates untokened atoms.** An output stays owned when atoms without a token are added, and becomes foreign only when an atom carries another output's token. Rejected: re-tokening on every command (misses `h_add` run between commands) and documenting the order only (the backlog entry's status quo).
 5. **Readerless FIFO swap stays blocking.** Rejected: a non-blocking open with a retry window, which turns a late-starting reader into an error to defend against a hostile local process that can write nothing anyway.
