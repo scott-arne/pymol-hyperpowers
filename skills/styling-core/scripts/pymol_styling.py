@@ -2935,7 +2935,10 @@ def _stop_tool(name: str, proc: subprocess.Popen[str]) -> tuple[str, str]:
             proc.wait(timeout=_DRAIN_SECONDS)
         except subprocess.TimeoutExpired:
             # A process stuck in the kernel ignores SIGKILL; report it rather than hang the command.
-            stderr = f"{stderr}\n{name}: process {proc.pid} could not be reaped"
+            # One newline between the drained text and the note, and none before it when nothing was drained.
+            note = f"{name}: process {proc.pid} could not be reaped"
+            drained = stderr.rstrip("\n")
+            stderr = f"{drained}\n{note}" if drained else note
     return stdout or "", stderr or ""
 
 

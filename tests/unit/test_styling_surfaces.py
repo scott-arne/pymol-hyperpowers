@@ -882,15 +882,18 @@ def test_apbs_drain_gives_up_on_held_pipes(monkeypatch, kills_find_it_gone):
     assert not Path(made[0]).exists()
 
 
-def test_unreapable_process_is_reported_not_waited_on(monkeypatch):
+@pytest.mark.parametrize(
+    ("drained", "expected"),
+    [("partial err\n", "partial err\n{note}"), ("partial err", "partial err\n{note}"), ("", "{note}")],
+)
+def test_unreapable_process_is_reported_not_waited_on(monkeypatch, drained, expected):
     m, _stub = surface_stub(monkeypatch)
-    _fake_popen(monkeypatch, m, [_expired("partial out\n", "partial err\n")])
+    _fake_popen(monkeypatch, m, [_expired("partial out\n", drained)])
     proc = FakePopen(["tool"])
     proc.wait_raises = True
     stdout, stderr = m._stop_tool("pdb2pqr30", proc)
     assert stdout == "partial out\n"
-    assert stderr.startswith("partial err\n")
-    assert f"pdb2pqr30: process {proc.pid} could not be reaped" in stderr
+    assert stderr == expected.format(note=f"pdb2pqr30: process {proc.pid} could not be reaped")
     assert proc.wait_calls == [m._DRAIN_SECONDS]
 
 
