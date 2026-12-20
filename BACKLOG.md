@@ -142,12 +142,6 @@ Some APBS tests depend on wall-clock timing and can be slow or flaky on a loaded
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 13 of plan 2026-12-17-styling-skills
 
-# 2026-12-19: Tests for ESP carve and name switch
-
-No test covers `style_esp` with a carve, or rerunning it under another `name=`.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 13 of plan 2026-12-17-styling-skills
-
 # 2026-12-19: Unbounded wait after the APBS output drain
 
 `proc.wait()` after draining APBS output has no timeout, so a hung APBS process blocks the command.

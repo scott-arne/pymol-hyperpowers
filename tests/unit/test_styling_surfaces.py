@@ -380,7 +380,7 @@ def test_esp_rerun_updates_the_ramp_in_place_and_never_renames_it(monkeypatch):
         ("alt_esp_ramp", 0.3),
     ]
     assert not [a for n, a, _ in stub.calls if n == "set_name" and "ramp" in str(a)]
-    assert "m_esp_ramp" not in stub.objects
+    assert stub.objects.get("m_esp_ramp") == "object:ramp"
     assert stub.objects.get("alt_esp_ramp") == "object:ramp"
 
 
@@ -513,14 +513,143 @@ def test_switching_to_density_uncolours_the_molecular_surface(monkeypatch):
     assert _esp_settings(stub, "m_surf") == before
 
 
-def test_changing_name_uncolours_the_old_surface(monkeypatch):
+def test_a_named_esp_run_leaves_the_unnamed_surface_coloured(monkeypatch):
     m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
     m.style_esp("m", source="map", map="pot")
     m.style_esp("m", source="map", map="pot", name="alt")
-    assert _esp_settings(stub, "m_surf") == {"surface_color": None, "surface_ramp_above_mode": None}
-    assert _esp_settings(stub, "alt_surf")["surface_color"] == "alt_esp_ramp"
+    assert _esp_settings(stub, "m_surf") == {"surface_color": "m_esp_ramp", "surface_ramp_above_mode": 1}
+    assert _esp_settings(stub, "alt_surf") == {"surface_color": "alt_esp_ramp", "surface_ramp_above_mode": 1}
     m.style_reset(quiet="1")
     assert _esp_settings(stub, "alt_surf") == {"surface_color": None, "surface_ramp_above_mode": None}
+
+
+def _ramp_levels(stub, ramp):
+    """The levels of the last ``ramp_new`` call that made or updated ``ramp``."""
+    return [a[2] for a in _ramp_calls(stub) if a[0] == ramp][-1]
+
+
+def _two_named_esp_runs(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    m.style_esp("m", source="map", map="pot", range="5")
+    m.style_esp("m", source="map", map="pot", range="2", name="pocket")
+    return m, stub
+
+
+def test_esp_on_two_names_keeps_two_ramps(monkeypatch):
+    _m, stub = _two_named_esp_runs(monkeypatch)
+    assert {"m_esp_ramp", "pocket_esp_ramp"} <= set(stub.objects)
+    assert _ramp_levels(stub, "m_esp_ramp") == [-5.0, 0.0, 5.0]
+    assert _ramp_levels(stub, "pocket_esp_ramp") == [-2.0, 0.0, 2.0]
+
+
+def test_esp_rerun_under_one_name_leaves_the_other(monkeypatch):
+    m, stub = _two_named_esp_runs(monkeypatch)
+    m.style_esp("m", source="map", map="pot", range="3", name="pocket")
+    assert _ramp_levels(stub, "m_esp_ramp") == [-5.0, 0.0, 5.0]
+    assert _ramp_levels(stub, "pocket_esp_ramp") == [-3.0, 0.0, 3.0]
+    assert stub.objects.get("m_esp_ramp") == "object:ramp"
+    assert _esp_settings(stub, "m_surf") == {"surface_color": "m_esp_ramp", "surface_ramp_above_mode": 1}
+
+
+def test_esp_rerun_under_one_name_leaves_the_others_apbs_map(monkeypatch, tmp_path):
+    m, stub = surface_stub(monkeypatch)
+    tool = _fake_tools(tmp_path, "touch esp.dx\n")
+    monkeypatch.setattr(m, "find_tool", lambda n: tool)
+    m.style_esp("m")
+    m.style_esp("m", name="pocket")
+    owned = m.read_record(stub)["owned"]
+    assert owned["m_esp_map"]["command"] == "style_esp"
+    assert owned["pocket_esp_map"]["command"] == "style_esp@pocket"
+    assert owned["pocket_esp_ramp"]["command"] == "style_esp_ramp@pocket"
+    m.style_esp("m", name="pocket")
+    assert {"m_esp_map", "pocket_esp_map", "m_esp_ramp", "pocket_esp_ramp"} <= set(stub.objects)
+    assert not [a for n, a, _ in stub.calls if n in {"set_name", "delete"} and a and a[0] == "m_esp_map"]
+    assert [n for n in stub.objects if n.startswith("_hp_st_")] == []
+
+
+def _apbs_map_borrowed_by_pocket(monkeypatch, tmp_path):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    tool = _fake_tools(tmp_path, "touch esp.dx\n")
+    monkeypatch.setattr(m, "find_tool", lambda n: tool)
+    m.style_esp("m")
+    m.style_esp("m", source="map", map="m_esp_map", name="pocket")
+    return m, stub
+
+
+def test_esp_refuses_to_drop_an_apbs_map_another_names_ramp_uses(monkeypatch, tmp_path):
+    m, stub = _apbs_map_borrowed_by_pocket(monkeypatch, tmp_path)
+    before = _snapshot(m, stub)
+    # The unnamed run makes no map this time, so replacing its outputs would delete m_esp_map.
+    with pytest.raises(m.CmdException) as info:
+        m.style_esp("m", source="map", map="pot")
+    assert str(info.value) == (
+        "style_esp: m_esp_map is still used by pocket_esp_ramp; rerun that name with another map"
+        " or run style_clear m first"
+    )
+    assert _snapshot(m, stub) == before
+    assert {"m_esp_map", "pocket_esp_ramp"} <= set(stub.objects)
+    assert m.read_record(stub)["owned"]["pocket_esp_ramp"]["ramp"]["map"] == "m_esp_map"
+
+
+def test_esp_drops_its_apbs_map_once_no_other_name_uses_it(monkeypatch, tmp_path):
+    m, stub = _apbs_map_borrowed_by_pocket(monkeypatch, tmp_path)
+    m.style_esp("m", source="map", map="pot", name="pocket")
+    m.style_esp("m", source="map", map="pot")
+    owned = m.read_record(stub)["owned"]
+    assert "m_esp_map" not in stub.objects
+    assert "m_esp_map" not in owned
+    assert owned["m_esp_ramp"]["ramp"]["map"] == "pot"
+    assert owned["pocket_esp_ramp"]["ramp"]["map"] == "pot"
+    assert [n for n in stub.objects if n.startswith("_hp_st_")] == []
+
+
+def test_esp_colours_a_carved_surface_and_keeps_the_carve(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    m.style_surface("m", carve="lig")
+    m.style_esp("m", source="map", map="pot")
+    assert stub.object_settings["m_surf"]["surface_carve_selection"] == "m_carve"
+    assert "m_carve" in stub.objects
+    assert _esp_settings(stub, "m_surf") == {"surface_color": "m_esp_ramp", "surface_ramp_above_mode": 1}
+
+
+def test_esp_on_a_named_surface(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    stub.selections["(pocket_surf) and elem C and neighbor ((pocket_surf) and elem N+O)"] = []
+    m.style_surface("m", name="pocket")
+    m.style_esp("m", source="map", map="pot", name="pocket")
+    assert "pocket_esp_ramp" in stub.objects
+    assert m.read_record(stub)["owned"]["pocket_surf"]["command"] == "style_surface@pocket"
+
+
+def test_esp_creates_a_named_surface_under_its_own_key(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    m.style_esp("m", source="map", map="pot", name="pocket")
+    m.style_esp("m", source="map", map="pot", name="pocket")
+    owned = m.read_record(stub)["owned"]
+    assert owned["pocket_surf"]["command"] == "style_surface@pocket"
+    assert owned["pocket_esp_ramp"]["command"] == "style_esp_ramp@pocket"
+
+
+def test_esp_reruns_by_name_on_an_upgraded_record(monkeypatch):
+    m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
+    m.style_esp("m", source="map", map="pot", name="pocket")
+    stored = stub._pymol.session.hp_styling
+    stored["version"] = 1
+    for entry in stored["owned"].values():
+        entry["command"] = entry["command"].split("@")[0]
+    m.style_esp("m", source="map", map="pot", range="3", name="pocket")
+    assert _ramp_levels(stub, "pocket_esp_ramp") == [-3.0, 0.0, 3.0]
+    owned = m.read_record(stub)["owned"]
+    assert owned["pocket_surf"]["command"] == "style_surface@pocket"
+    assert owned["pocket_esp_ramp"]["command"] == "style_esp_ramp@pocket"
+
+
+def test_clear_deletes_esp_outputs_under_every_key(monkeypatch):
+    m, stub = _two_named_esp_runs(monkeypatch)
+    m.style_clear("m", quiet="1")
+    left = {"m_surf", "m_esp_ramp", "m_esp_map", "pocket_surf", "pocket_esp_ramp", "pocket_esp_map"}
+    assert not left & set(stub.objects)
+    assert [n for n in stub.objects if n.startswith("_hp_st_")] == []
 
 
 def _replace_with_user_object(stub, name, settings):
