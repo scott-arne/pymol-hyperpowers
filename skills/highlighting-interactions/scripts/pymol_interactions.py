@@ -7,6 +7,7 @@ imports with no PyMOL present so that the classifier can be tested on its own.
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import re
@@ -3696,7 +3697,14 @@ def _write_in_place(table: str, target: Path, expected: os.stat_result) -> None:
     # swapped for a pipe with no reader, a blocking open would hang before the identity check could
     # refuse it. A pipe the user named is opened blocking, as the user meant to write to it.
     nonblocking = 0 if stat.S_ISFIFO(expected.st_mode) else getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(target, flags | nonblocking)
+    try:
+        fd = os.open(target, flags | nonblocking)
+    except OSError as error:
+        if error.errno == errno.ENXIO:
+            # A pipe with no reader, swapped in since the classification: the same refusal as the
+            # identity check below, so the user is told the destination changed.
+            raise OSError(errno.ENXIO, "destination changed before writing") from error
+        raise
     try:
         opened = os.fstat(fd)
         if (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino):
@@ -3760,7 +3768,7 @@ def _write_table(table: str, path: Path, *, new: bool = False) -> str | None:
 
     Otherwise a symlink at ``path`` is followed, so the link survives and its target receives the
     table, which then reaches it as :func:`_destination_mode` says. The resolved target is
-    stat-ed once, and that stat serves the classification and binds the write to the same file.
+    lstat-ed once, and that stat serves the classification and binds the write to the same file.
 
     :returns: The ``could not write`` line when writing failed, otherwise ``None``.
     :raises FileExistsError: When ``new`` and ``path`` exists.
@@ -3773,7 +3781,9 @@ def _write_table(table: str, path: Path, *, new: bool = False) -> str | None:
             return None
         target = Path(os.path.realpath(path))
         try:
-            info: os.stat_result | None = target.stat()
+            # lstat, so that a link swapped in since realpath is classified as the link: where
+            # O_NOFOLLOW is absent, the open would follow it and the identity check would match.
+            info: os.stat_result | None = os.lstat(target)
         except FileNotFoundError:
             info = None
         mode, reason = _destination_mode(target, info)

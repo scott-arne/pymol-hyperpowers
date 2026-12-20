@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_interactions_sigma_pi import amide_contact
 
 from support.interactions import atom, bond, load_script
 
@@ -2948,6 +2949,7 @@ def test_in_place_refuses_a_readerless_fifo_swapped_in_after_classification(tmp_
     assert not worker.is_alive(), "the open blocked on a pipe with no reader"
     assert len(outcome) == 1
     assert outcome[0].errno == errno.ENXIO
+    assert "destination changed before writing" in str(outcome[0])
 
 
 @pytest.mark.skipif(not hasattr(os, "O_NONBLOCK"), reason="no O_NONBLOCK on this platform")
@@ -3127,3 +3129,41 @@ def test_out_is_the_eighth_positional_argument(monkeypatch, capsys, temp_dir, tm
     m, _stub, s, result = _spill_run(monkeypatch, rows, "default", "interactions", 0, 1, "auto", str(path))
     assert path.read_text(encoding="utf-8") == _table(m, rows, result, s)
     assert capsys.readouterr().out == ""
+
+
+def test_interactions_clear_accepts_all(monkeypatch, capsys):
+    # validate_name refuses reserved words, but interactions_clear deliberately does not check them.
+    _clear(monkeypatch, _session(objects={}, groups={}), name="all")
+    assert capsys.readouterr().out == "interactions_clear: nothing to clear for all\n"
+
+
+def test_write_table_classifies_with_lstat(monkeypatch, tmp_path):
+    m = load_script()
+    target = tmp_path / "out.txt"
+    target.write_text("old", encoding="utf-8")
+    seen = []
+    real_lstat = os.lstat
+    # os.path.realpath lstats the path itself, so it is stubbed out to leave only the classification.
+    monkeypatch.setattr(os.path, "realpath", str)
+
+    def spy(path, *args, **kwargs):
+        seen.append(Path(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", spy)
+    assert m._write_table("table", target) is None
+    assert target in seen
+    assert target.read_text(encoding="utf-8") == "table"
+
+
+def test_prefixes_on_ring_charged_group_and_amide_labels():
+    m, s, grid, atoms = amide_contact()
+    for a in atoms:
+        a.label_prefix = "1ubq_m01000000"
+    ring = m.Ring(tuple(atoms[:6]), (0.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+    assert ring.label() == "1ubq_m01000000:A/PHE 1/ring6"
+    group = m.ChargedGroup(atoms=(atoms[6],), charge=1, center=(0.0, 0.0, 0.0), heteroatoms=())
+    assert group.label() == "1ubq_m01000000:A/GLY 5/+"
+    (row,) = m.detect_amide_pi(s, grid)
+    assert row.end1.label == "1ubq_m01000000:A/GLY 5/amide"
+    assert all(label.startswith("1ubq_m01000000:") for label in (*row.atoms1, *row.atoms2))
