@@ -3688,7 +3688,8 @@ def _write_in_place(table: str, target: Path, expected: os.stat_result) -> None:
 
     :param expected: The ``os.stat`` the destination was classified from.
     :raises OSError: When opening or writing fails, or when the destination is no longer the file
-        ``expected`` describes (``destination changed before writing``).
+        ``expected`` describes (``destination changed before writing``, also for a pipe swapped
+        in with no reader; a device with no backing keeps the system's ENXIO error).
     """
     # O_NOFOLLOW is absent on Windows, where the identity check below refuses a swapped-in link.
     # O_BINARY is explained in _create_exclusive.
@@ -3700,10 +3701,16 @@ def _write_in_place(table: str, target: Path, expected: os.stat_result) -> None:
     try:
         fd = os.open(target, flags | nonblocking)
     except OSError as error:
-        if error.errno == errno.ENXIO:
-            # A pipe with no reader, swapped in since the classification: the same refusal as the
-            # identity check below, so the user is told the destination changed.
-            raise OSError(errno.ENXIO, "destination changed before writing") from error
+        if error.errno == errno.ENXIO and nonblocking:
+            # A pipe with no reader and a device node with no device both fail the open with
+            # ENXIO. Only the pipe means the destination changed: the open was non-blocking, so
+            # the destination was not classified as a pipe. Anything else keeps the system's error.
+            try:
+                swapped = stat.S_ISFIFO(os.lstat(target).st_mode)
+            except OSError:
+                raise error from None
+            if swapped:
+                raise OSError(errno.ENXIO, "destination changed before writing") from error
         raise
     try:
         opened = os.fstat(fd)

@@ -2952,6 +2952,40 @@ def test_in_place_refuses_a_readerless_fifo_swapped_in_after_classification(tmp_
     assert "destination changed before writing" in str(outcome[0])
 
 
+def _enxio_open(target, before=lambda: None):
+    def fake_open(path, flags, *args):
+        before()
+        raise OSError(errno.ENXIO, os.strerror(errno.ENXIO), str(target))
+
+    return fake_open
+
+
+def test_in_place_keeps_enxio_from_a_device_without_backing(monkeypatch, tmp_path):
+    m = load_script()
+    target = tmp_path / "out.txt"
+    target.write_text("old", encoding="utf-8")
+    info = target.stat()
+    monkeypatch.setattr(m.os, "open", _enxio_open(target))
+    with pytest.raises(OSError, match=os.strerror(errno.ENXIO)) as raised:
+        m._write_in_place("table", target, info)
+    assert raised.value.errno == errno.ENXIO
+    assert raised.value.strerror == os.strerror(errno.ENXIO)
+    assert "destination changed" not in str(raised.value)
+
+
+def test_in_place_keeps_enxio_when_the_destination_is_gone(monkeypatch, tmp_path):
+    m = load_script()
+    target = tmp_path / "out.txt"
+    target.write_text("old", encoding="utf-8")
+    info = target.stat()
+    monkeypatch.setattr(m.os, "open", _enxio_open(target, before=target.unlink))
+    with pytest.raises(OSError, match=os.strerror(errno.ENXIO)) as raised:
+        m._write_in_place("table", target, info)
+    assert raised.value.errno == errno.ENXIO
+    assert not isinstance(raised.value, FileNotFoundError)
+    assert "destination changed" not in str(raised.value)
+
+
 @pytest.mark.skipif(not hasattr(os, "O_NONBLOCK"), reason="no O_NONBLOCK on this platform")
 def test_in_place_restores_blocking_mode_after_a_non_fifo_open(monkeypatch, tmp_path):
     m = load_script()

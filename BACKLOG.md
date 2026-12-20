@@ -1,9 +1,3 @@
-# 2026-12-20: ENXIO wording for device nodes
-
-The interactions writer translates ENXIO into "destination changed before writing". A device node with no backing device also raises ENXIO, so that rare case gets a misleading message (`skills/highlighting-interactions/scripts/pymol_interactions.py`, the `errno.ENXIO` branch).
-
-Source: [docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md](docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md), Task 14 of plan 2026-12-19-styling-backlog
-
 # 2026-12-20: Sibling test-module import
 
 `tests/unit/test_interactions_adapter.py` imports `amide_contact` from the sibling test module `test_interactions_sigma_pi`. A shared helper in `tests/support/` would decouple the two modules.
