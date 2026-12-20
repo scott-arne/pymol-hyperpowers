@@ -245,6 +245,107 @@ def test_removed_bond_comes_back_with_its_original_setting(monkeypatch):
     assert stub.bond_settings == {("m", 10, 30): {"stick_radius": 0.3}}
 
 
+def bonded_chain(obj, n_bonds):
+    """``n_bonds + 1`` atoms bonded in a chain, IDs (and indices) from 1, and the bonds between them."""
+    template = two_atoms(obj)[0]
+    atoms = [{**template, "index": i, "ID": i, "name": f"C{i}"} for i in range(1, n_bonds + 2)]
+    return atoms, {(obj, i, i + 1, 1) for i in range(1, n_bonds + 1)}
+
+
+def calls_named(stub, name, since=0):
+    return [call for call in stub.calls[since:] if call[0] == name]
+
+
+@pytest.mark.parametrize("original", [None, 0.2])
+def test_uniform_set_bonds_uses_one_call(monkeypatch, original):
+    atoms, bonds = bonded_chain("m", 50)
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=atoms, bonds=bonds)
+    if original is not None:
+        stub.bond_settings = {(b[0], b[1], b[2]): {"stick_radius": original} for b in bonds}
+    before = copy.deepcopy(stub.bond_settings)
+    applied = []
+
+    def body(tx):
+        start = len(stub.calls)
+        tx.set_bonds("stick_radius", 0.15, "m")
+        assert len(calls_named(stub, "set_bond", start)) == 1
+        assert all(v == {"stick_radius": 0.15} for v in stub.bond_settings.values())
+        assert len(stub.bond_settings) == 50
+        applied.append(len(stub.calls))
+
+    with pytest.raises(RuntimeError):
+        fail_inside_transaction(m, stub, body)
+    assert stub.bond_settings == before
+    rollback = calls_named(stub, "set_bond", applied[0]) + calls_named(stub, "unset_bond", applied[0])
+    assert len(rollback) == 1
+    # Reset restores the recorded originals the same way.
+    with m.Transaction(stub) as tx:
+        tx.set_bonds("stick_radius", 0.15, "m")
+    start = len(stub.calls)
+    m.style_reset(quiet="1")
+    assert stub.bond_settings == before
+    assert len(calls_named(stub, "set_bond", start)) + len(calls_named(stub, "unset_bond", start)) == 1
+
+
+def test_mixed_set_bonds_restores_each_bond(monkeypatch):
+    atoms, bonds = bonded_chain("m", 10)
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=atoms, bonds=bonds)
+    stub.bond_settings = {("m", i, i + 1): {"stick_radius": 0.2} for i in range(1, 11, 2)}
+    before = copy.deepcopy(stub.bond_settings)
+    with pytest.raises(RuntimeError):
+        fail_inside_transaction(m, stub, lambda tx: tx.set_bonds("stick_radius", 0.15, "m"))
+    assert stub.bond_settings == before
+    with m.Transaction(stub) as tx:
+        tx.set_bonds("stick_radius", 0.15, "m")
+    assert len(stub.bond_settings) == 10
+    m.style_reset(quiet="1")
+    assert stub.bond_settings == before
+
+
+def test_uniform_bond_restore_leaves_other_bonds_between_the_atoms(monkeypatch):
+    # A per-bond record, as every version writes it, whose atoms have since gained a bond of their own.
+    atoms, bonds = bonded_chain("m", 4)
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=atoms, bonds=bonds)
+    with m.Transaction(stub) as tx:
+        tx.set_bonds("stick_radius", 0.15, "m")
+    assert m.read_record(stub)["objects"]["m"]["bond_settings"] == {
+        "stick_radius": [[1, 2, None], [2, 3, None], [3, 4, None], [4, 5, None]]
+    }
+    stub.bonds.add(("m", 1, 5, 1))
+    stub.bond_settings[("m", 1, 5)] = {"stick_radius": 0.4}
+    m.style_reset(quiet="1")
+    assert stub.bond_settings == {("m", 1, 5): {"stick_radius": 0.4}}
+
+
+def test_uniform_bond_restore_with_a_missing_bond_restores_the_rest(monkeypatch):
+    atoms, bonds = bonded_chain("m", 4)
+    m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=atoms, bonds=bonds)
+    with m.Transaction(stub) as tx:
+        tx.set_bonds("stick_radius", 0.15, "m")
+    stub.unbond("(m) and id 2", "(m) and id 3")
+    start = len(stub.calls)
+    m.style_reset(quiet="1")
+    assert stub.bond_settings == {}
+    # Bond by bond, as before, so that a bond PyMOL refuses is reported on its own.
+    assert len(calls_named(stub, "unset_bond", start)) == 4
+
+
+def test_copy_scan_skips_unstyled_objects(monkeypatch):
+    plain = [f"p{i}" for i in range(10)]
+    m, stub = setup(
+        monkeypatch,
+        objects=dict.fromkeys(["m", *plain], "object:molecule"),
+        atoms=[a for name in ["m", *plain] for a in two_atoms(name)],
+    )
+    with m.Transaction(stub) as tx:
+        tx.set_atoms("sphere_scale", 0.15, "m")
+    stub.create("copy", "m")
+    start = len(stub.calls)
+    assert m.copied_atom_records(stub, m.read_record(stub)) == {"copy": ["sphere_scale"]}
+    # One read of every atom, not one per object: each separate selection costs a pass over the session.
+    assert len(calls_named(stub, "iterate", start)) == 1
+
+
 def test_reset_restores_copies_of_styled_objects(monkeypatch):
     m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=two_atoms("m"))
     stub.atom_settings = {("m", 1): {"sphere_scale": 0.3}}

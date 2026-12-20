@@ -677,6 +677,64 @@ def _apply_bond_value(cmd: Any, name: str, obj: str, bond: Sequence[Any]) -> Non
         cmd.set_bond(name, value, a, b)
 
 
+def _apply_bond_value_at_once(cmd: Any, name: str, obj: str, pairs: Collection[tuple[int, int]], value: object) -> bool:  # noqa: ANN401
+    """Give every bond in ``pairs``, ``(ID1, ID2)`` IDs ascending, one value of a setting with a single call.
+
+    Each ``set_bond`` with atom selections costs a pass over every atom in the session, so one call
+    per bond is slow on a large selection. The call reaches every bond between the pairs' atoms; a
+    bond among them that is not in ``pairs`` gets its own value back afterwards.
+
+    :returns: ``False``, having changed nothing, when a bond in ``pairs`` no longer exists.
+    """
+    ids = sorted({atom_id for pair in pairs for atom_id in pair})
+    sel = cmd.get_unused_name("_hp_st_bonds")
+    try:
+        for start in range(0, len(ids), _INDEX_CHUNK):
+            part = f"({obj}) and id {'+'.join(str(i) for i in ids[start : start + _INDEX_CHUNK])}"
+            cmd.select(sel, part if start == 0 else f"{sel} or ({part})", enable=0)
+        id_of: dict[int, int] = {}
+        cmd.iterate(sel, "id_of[index] = ID", space={"id_of": id_of})
+        reached: dict[tuple[int, int], object | None] = {}
+        for _, bonds in cmd.get_bond(name, sel) or ():
+            for index1, index2, current in bonds:
+                low, high = sorted((id_of[index1], id_of[index2]))
+                reached[(low, high)] = current
+        if not set(pairs) <= reached.keys():
+            return False
+        if value is None:
+            cmd.unset_bond(name, sel, sel)
+        else:
+            cmd.set_bond(name, value, sel, sel)
+        for (id1, id2), current in reached.items():
+            if (id1, id2) not in pairs:
+                _apply_bond_value(cmd, name, obj, (id1, id2, current))
+    finally:
+        cmd.delete(sel)
+    return True
+
+
+def _apply_bond_values(cmd: Any, name: str, obj: str, bonds: Sequence[Sequence[Any]]) -> list[str]:  # noqa: ANN401
+    """Give each bond, ``[ID1, ID2, value]``, its value of a setting, with one call when the values are all equal.
+
+    :returns: Note lines for the bonds not restored.
+    """
+    pairs = {(int(id1), int(id2)) for id1, id2, _ in bonds}
+    # repr, so that values differing only in type (1 and 1.0, as JSON may give them) go bond by bond.
+    if len(bonds) > 1 and len({repr(value) for _, _, value in bonds}) == 1:
+        try:
+            if _apply_bond_value_at_once(cmd, name, obj, pairs, bonds[0][2]):
+                return []
+        except CmdException:
+            pass  # bond by bond below, which reports each bond PyMOL refuses
+    notes = []
+    for bond in bonds:
+        try:
+            _apply_bond_value(cmd, name, obj, bond)
+        except CmdException as error:  # noqa: PERF203  # one bond must not stop the others
+            notes.append(f"{obj}: {name} on bond {bond[0]}-{bond[1]} not restored ({error})")
+    return notes
+
+
 def _clear_atom_property(cmd: Any, prop: str, keys: Collection[tuple[str, int]]) -> None:  # noqa: ANN401
     for model in dict.fromkeys(m for m, _ in keys):
         cmd.alter(f"({model})", f"p.{prop} = None if (model, index) in keys else p.{prop}", space={"keys": keys})
@@ -884,7 +942,8 @@ class Transaction:
         """Change a bond-level setting on the bonds between selected atoms, recording each bond's own value once.
 
         The originals are kept under ``objects[obj]["bond_settings"][name]`` as ``[ID1, ID2, value]``,
-        IDs ascending, with ``None`` where the bond inherited the setting.
+        IDs ascending, with ``None`` where the bond inherited the setting. Rollback and reset restore
+        them with one call per object when they are all equal, and bond by bond otherwise.
 
         :param name: A bond-level setting name, such as ``stick_radius``.
         :param value: The new value.
@@ -900,12 +959,14 @@ class Transaction:
 
         def undo() -> None:
             # Back to the values before this call, which may differ from the recorded originals.
+            notes: list[str] = []
             for obj, bonds in own.items():
-                for (id1, id2), before in bonds.items():
-                    _apply_bond_value(cmd, name, obj, (id1, id2, before))
+                notes += _apply_bond_values(cmd, name, obj, [(*pair, before) for pair, before in bonds.items()])
+            if notes:
+                raise CmdException("; ".join(notes))
 
         self.add_undo(undo)
-        cmd.set(name, value, sel, quiet=1)
+        cmd.set_bond(name, value, sel, sel)
 
     def save_atoms(self, selection: str) -> None:
         """Keep the colour, vdw, ss and representations of atoms not saved before.
@@ -1026,23 +1087,23 @@ def copied_atom_records(cmd: Any, record: dict[str, Any]) -> dict[str, list[str]
     :returns: Each such object's name to the atom-level settings recorded on its atoms.
     """
     known = set(record["objects"]) | set(record["owned"])
+    candidates = [obj for obj in cmd.get_names("objects") if obj not in known]
+    if not candidates:
+        return {}
+    # One read of every atom: each separate selection costs a pass over all atoms in the session,
+    # so one per object grows with the square of the session size. Only molecules hold atoms.
+    held: dict[str, set[str]] = {}
+    cmd.iterate("all", "held.setdefault(model, set()).update(p.all)", space={"held": held})
     found: dict[str, list[str]] = {}
-    for obj in cmd.get_names("objects"):
-        if obj in known or cmd.get_type(obj) != "object:molecule":
-            continue
-        marks: set[str] = set()
-        cmd.iterate(
-            f"({obj})",
-            f"marks.update(k for k in p.all if k in ('hp_st_color', '{_OWNER_PROP}') "
-            f"or k.startswith('{_ATOM_SETTING_PREFIX}'))",
-            space={"marks": marks},
-        )
+    for obj in candidates:
+        marks = held.get(obj, set())
         # An owned output the user renamed keeps its owner token and the records it copied from its
         # source; restoring those would undo the user's own edits to what is now their object.
         if _OWNER_PROP in marks:
             continue
-        if marks:
-            found[obj] = sorted(k[len(_ATOM_SETTING_PREFIX) :] for k in marks if k.startswith(_ATOM_SETTING_PREFIX))
+        settings = sorted(k[len(_ATOM_SETTING_PREFIX) :] for k in marks if k.startswith(_ATOM_SETTING_PREFIX))
+        if settings or "hp_st_color" in marks:
+            found[obj] = settings
     return found
 
 
@@ -1075,11 +1136,7 @@ def restore_object(cmd: Any, record: dict[str, Any], obj: str) -> list[str]:  # 
     if cmd.get_type(obj) == "object:molecule":
         notes += _restore_atoms(cmd, obj, entry.get("atom_settings", []))
         for name, bonds in entry.get("bond_settings", {}).items():
-            for bond in bonds:
-                try:
-                    _apply_bond_value(cmd, name, obj, bond)
-                except CmdException as error:  # noqa: PERF203  # one bond must not stop the others
-                    notes.append(f"{obj}: {name} on bond {bond[0]}-{bond[1]} not restored ({error})")
+            notes += _apply_bond_values(cmd, name, obj, bonds)
     if "enabled" in entry:
         _apply_enabled(cmd, obj, entry["enabled"])
     if "cell" in entry:
