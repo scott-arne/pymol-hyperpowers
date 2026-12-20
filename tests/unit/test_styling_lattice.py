@@ -1,5 +1,6 @@
 """Tests for parse_mate, operator_colour, cutaway_hidden and style_lattice."""
 
+import copy
 import re
 
 import pytest
@@ -225,7 +226,7 @@ def test_cutaway_cell_zero_hides_the_cell(monkeypatch):
 
 
 def test_cutaway_then_interface_ends_with_the_cell_hidden(monkeypatch):
-    m, stub, _frames, _result = _interface(monkeypatch)
+    m, stub, _frames = _interface_setup(monkeypatch)
     m.style_lattice("1ubq")
     assert "1ubq" in stub.cell
     m.style_lattice("1ubq", mode="interface")
@@ -294,6 +295,11 @@ def test_a_disabled_asu_is_enabled_and_restored(monkeypatch):
 
 
 def _interface(monkeypatch, **kwargs):
+    m, stub, frames = _interface_setup(monkeypatch)
+    return m, stub, frames, m.style_lattice("1ubq", mode="interface", **kwargs)
+
+
+def _interface_setup(monkeypatch):
     m, stub = lattice_stub(monkeypatch)
     # The second mate lies against the ASU; the first is far away.
     original = stub.symexp
@@ -307,7 +313,7 @@ def _interface(monkeypatch, **kwargs):
     stub.symexp = place
     frames = []
     monkeypatch.setattr(m, "style_frame", lambda *a, **k: frames.append(a))
-    return m, stub, frames, m.style_lattice("1ubq", mode="interface", **kwargs)
+    return m, stub, frames
 
 
 def _interface_with_cell(monkeypatch):
@@ -508,3 +514,104 @@ def test_upgraded_named_lattice_reruns_by_name(monkeypatch):
     assert _mates_of(stub, "1ubq") == plain
     assert len(_mates_of(stub, "fig")) == 3
     assert [n for n in stub.objects if n.startswith("_hp_st_")] == []
+
+
+def test_interface_then_cutaway_rerun(monkeypatch):
+    m, stub, _frames, _result = _interface(monkeypatch)
+    assert {"1ubq_iface_asu", "1ubq_iface_mate"} <= set(stub.objects)
+    assert "1ubq" not in stub.cell
+    m.style_lattice("1ubq", mode="cutaway_cartoon")
+    assert not {"1ubq_iface_asu", "1ubq_iface_mate"} & set(stub.objects)
+    assert set(_mates_of(stub, "1ubq")) == {"1ubq_m01000000", "1ubq_m0200-1-1", "1ubq_mates"}
+    assert "1ubq" in stub.cell
+    assert set(m.read_record(stub)["owned"]) == {"1ubq_mates", "1ubq_m01000000", "1ubq_m0200-1-1"}
+
+
+def _failing_cutaway(monkeypatch, *, enabled=True, cell=False):
+    """A lattice stub whose cutaway fails at the first ``disable``, after the styling has been applied."""
+    m, stub = lattice_stub(monkeypatch)
+    if not enabled:
+        stub.enabled.discard("1ubq")
+    if cell:
+        stub.cell.add("1ubq")
+    original = stub.symexp
+
+    def far(prefix, obj, selection, cutoff, *args, **kwargs):
+        original(prefix, obj, selection, cutoff, *args, **kwargs)
+        for a in stub.atoms:
+            if a["model"] == f"{prefix}01000000":
+                a["coord"] = (0.0, 0.0, 20.0)
+
+    stub.symexp = far
+    stub.fail = {"disable": 1}
+    mid = []
+    disable = stub.disable
+
+    def spy(*args, **kwargs):
+        # A deep copy: the snapshot shares the per-object setting dicts that the rollback empties.
+        mid.append(copy.deepcopy(_snapshot(stub)))
+        return disable(*args, **kwargs)
+
+    stub.disable = spy
+    return m, stub, mid
+
+
+def test_rollback_restores_a_disabled_asu(monkeypatch):
+    m, stub, mid = _failing_cutaway(monkeypatch, enabled=False)
+    before = _snapshot(stub)
+    with pytest.raises(m.CmdException, match="injected disable"):
+        m.style_lattice("1ubq")
+    # The command had enabled the ASU by the time it failed, so the restore is real.
+    assert "1ubq" in mid[0][1]
+    assert "1ubq" not in stub.enabled
+    assert _snapshot(stub) == before
+
+
+def test_rollback_restores_a_shown_cell(monkeypatch):
+    m, stub, mid = _failing_cutaway(monkeypatch, cell=True)
+    before = _snapshot(stub)
+    owned_before = dict(m.read_record(stub)["owned"])
+    with pytest.raises(m.CmdException, match="injected disable"):
+        m.style_lattice("1ubq")
+    # The grey cell colour was already applied when the command failed.
+    assert mid[0] != before
+    assert mid[0][6]["1ubq"]["cell_color"] == "hp_st_gray40"
+    assert "1ubq" in stub.cell
+    assert m.read_record(stub)["owned"] == owned_before
+    assert _snapshot(stub) == before
+
+
+def test_clear_restores_the_cell(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    assert "1ubq" not in stub.cell
+    m.style_lattice("1ubq")
+    assert "1ubq" in stub.cell
+    m.style_clear("1ubq", quiet="1")
+    assert "1ubq" not in stub.cell
+
+
+def test_mate_ties_go_to_the_first_name(monkeypatch):
+    # The stub makes the mates in reverse name order, so a tie won by insertion order would pick the other.
+    monkeypatch.setitem(globals(), "CODES", tuple(reversed(CODES)))
+    m, stub = lattice_stub(monkeypatch)
+    original = stub.symexp
+
+    def place(prefix, obj, selection, cutoff, *args, **kw):
+        original(prefix, obj, selection, cutoff, *args, **kw)
+        for a in stub.atoms:
+            if a["model"].startswith(prefix):
+                a["coord"] = (1.0 if a["index"] == 1 else 100.0, 0.0, 0.0)
+
+    stub.symexp = place
+    monkeypatch.setattr(m, "style_frame", lambda *a, **k: None)
+    counts = []
+    count_atoms = stub.count_atoms
+
+    def spy(selection, *args, **kwargs):
+        counts.append(count_atoms(selection, *args, **kwargs))
+        return counts[-1]
+
+    stub.count_atoms = spy
+    result = m.style_lattice("1ubq", mode="interface")
+    assert counts[0] == counts[1] > 0
+    assert result["mate"] == "1ubq_m01000000"

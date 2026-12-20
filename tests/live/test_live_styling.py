@@ -1205,19 +1205,72 @@ def test_ts_scene_and_reset(tmp_path: Path) -> None:
     assert r["objects_after_reset"] == ["ts"], r
 
 
+BODY_TS_ORDER = """
+cmd.load(DA_TS, "ts")
+model = cmd.get_model("ts")
+first = next(b for b in model.bond if all(model.atom[i].symbol == "C" for i in b.index))
+a1, a2 = (f"ts and index {model.atom[i].index}" for i in first.index)
+
+
+def order():
+    return [b.order for b in cmd.get_model(f"({a1}) or ({a2})").bond]
+
+
+# XYZ files carry no bond orders, so the double bond is made here.
+cmd.unbond(a1, a2)
+cmd.bond(a1, a2, 2)
+before = order()
+ts_bond(a1, a2)
+removed = order()
+style_clear("ts")
+after_clear = order()
+ts_bond(a1, a2)
+style_reset()
+emit({"before": before, "removed": removed, "after_clear": after_clear, "after_reset": order()})
+"""
+
+
+def test_ts_bond_restores_a_double_bond_after_clear_and_reset(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_TS_ORDER)
+    assert r["before"] == [2], r
+    assert r["removed"] == [], r
+    assert r["after_clear"] == [2], r
+    assert r["after_reset"] == [2], r
+
+
 BODY_LABEL = """
 cmd.load(DA_TS, "ts")
 cmd.orient("ts")
 name = ts_bond("ts and index 1", "ts and index 5")
 x, y, z = (float(v) for v in cmd.get("label_position", name).strip("[]() ").split(","))
-emit({"length": (x * x + y * y) ** 0.5, "z": z})
+# PyMOL keeps no label text: it formats the measured distance with label_distance_digits when it
+# draws, so the text is rebuilt from the distance object's own two points. In the session data,
+# entry[5][2][0][1] is the object's state 0 coordinate list (names entry, object, states, Coord).
+entry = next(n for n in cmd.get_session(name)["names"] if n and n[0] == name)
+measured = entry[5][2][0][1]
+p, q = measured[:3], measured[3:]
+length = sum((p[i] - q[i]) ** 2 for i in range(3)) ** 0.5
+digits = int(cmd.get("label_distance_digits", name))
+# The bond's direction on screen: camera axis j takes model axis i with weight view[3 * i + j].
+view = cmd.get_view()
+d = [q[i] - p[i] for i in range(3)]
+bx, by = (sum(d[i] * view[3 * i + j] for i in range(3)) for j in range(2))
+emit({
+    "length": (x * x + y * y) ** 0.5,
+    "z": z,
+    "text": f"{length:.{digits}f}",
+    "expected_text": f"{cmd.get_distance('ts and index 1', 'ts and index 5'):.2f}",
+    "perpendicular": abs(x * by - y * bx) / (bx * bx + by * by) ** 0.5,
+})
 """
 
 
-def test_label_position_is_a_screen_offset(tmp_path: Path) -> None:
+def test_label_text_and_offset(tmp_path: Path) -> None:
     r = probe(tmp_path, BODY_LABEL)
     assert r["length"] == pytest.approx(1.5, abs=0.01), r
     assert r["z"] == 1.75, r
+    assert r["text"] == r["expected_text"], r
+    assert r["perpendicular"] > 0.1, r
 
 
 BODY_ELEMENTS = """
