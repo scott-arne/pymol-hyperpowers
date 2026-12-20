@@ -93,12 +93,58 @@ def test_removed_bond_and_cell_are_restored(monkeypatch):
 
 def test_record_version(monkeypatch):
     m, stub = setup(monkeypatch)
-    stub._pymol.session.hp_styling = {"version": 2}
+    stub._pymol.session.hp_styling = {"version": 3}
     with pytest.raises(m.CmdException, match=r"update pymol_styling\.py"):
         m.read_record(stub)
     stub._pymol.session.hp_styling = {"version": 0, "baseline": {"ambient": 0.1}}
     assert m.read_record(stub)["owned"] == {}
     assert m.read_record(stub)["baseline"] == {"ambient": 0.1}
+    assert m.read_record(stub)["version"] == 2
+
+
+def _legacy_entry(command, kind="object:molecule"):
+    return {"target": "1m17", "command": command, "marker": {"type": kind}}
+
+
+def test_version_1_record_upgrades_named_keys(monkeypatch):
+    m, stub = setup(monkeypatch)
+    stub._pymol.session.hp_styling = {
+        "version": 1,
+        "baseline": {},
+        "objects": {},
+        "owned": {
+            "1m17_surf": _legacy_entry("style_surface"),
+            "pocket_surf": _legacy_entry("style_surface"),
+            "x_ts_1": _legacy_entry("ts_bond:1-2", "object:measurement"),
+            "p_mates": _legacy_entry("style_lattice", "object:group"),
+            "p_m0300-1-1": _legacy_entry("style_lattice"),
+            "p_m02000000": _legacy_entry("style_lattice"),
+        },
+        "preset": None,
+        "accents": {},
+    }
+    rec = m.read_record(stub)
+    assert rec["version"] == 2
+    assert rec["owned"]["1m17_surf"]["command"] == "style_surface"
+    assert rec["owned"]["pocket_surf"]["command"] == "style_surface@pocket"
+    assert rec["owned"]["x_ts_1"]["command"] == "ts_bond:1-2@x"
+    assert rec["owned"]["p_mates"]["command"] == "style_lattice@p"
+    assert rec["owned"]["p_m0300-1-1"]["command"] == "style_lattice@p"
+    assert rec["owned"]["p_m02000000"]["command"] == "style_lattice@p"
+    # Only the copy changes: the session keeps what it stored until write_record.
+    assert stub._pymol.session.hp_styling["owned"]["pocket_surf"]["command"] == "style_surface"
+
+
+def test_unmatched_legacy_name_keeps_its_key(monkeypatch):
+    m, stub = setup(monkeypatch)
+    stub._pymol.session.hp_styling = {"version": 1, "owned": {"odd_name": _legacy_entry("style_surface")}}
+    assert m.read_record(stub)["owned"]["odd_name"]["command"] == "style_surface"
+
+
+def test_a_version_2_record_is_not_upgraded_again(monkeypatch):
+    m, stub = setup(monkeypatch)
+    stub._pymol.session.hp_styling = {"version": 2, "owned": {"pocket_surf": _legacy_entry("style_surface")}}
+    assert m.read_record(stub)["owned"]["pocket_surf"]["command"] == "style_surface"
 
 
 def test_nested_transaction_rolls_back_with_its_caller(monkeypatch):
@@ -279,7 +325,7 @@ def test_reinitialize_redefines_the_colours_and_empties_the_record(monkeypatch):
     assert m.ensure_session(stub) is True
     assert set(m.COLOURS) <= set(stub.colors)
     assert stub._pymol.session.hp_styling == {
-        "version": 1,
+        "version": 2,
         "baseline": {},
         "objects": {},
         "owned": {},

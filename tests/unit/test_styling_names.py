@@ -1,6 +1,6 @@
 import pytest
 
-from support.styling import AtomProperties, setup, two_atoms
+from support.styling import AtomProperties, load_script, setup, two_atoms
 
 PRIVATE = ("_hp_st_tmp_", "_hp_st_bak_")
 
@@ -42,6 +42,26 @@ def test_illegal_derived_name_is_refused(monkeypatch):
     with pytest.raises(m.CmdException, match="'a\\+b_surf' is not a legal PyMOL name; pass name="):
         m.derived_name(stub, "a+b", "surf")
     assert m.derived_name(stub, "a+b", "surf", base="ab") == "ab_surf"
+
+
+def test_derived_name_strips_the_base(monkeypatch):
+    m, stub = setup(monkeypatch)
+    assert m.derived_name(stub, "m", "surf", base=" pocket ") == "pocket_surf"
+    assert m.derived_name(stub, "m", "surf", base="  ") == "m_surf"
+
+
+def test_output_key():
+    m = load_script()
+    assert m.output_key("style_surface", "m", "") == "style_surface"
+    assert m.output_key("style_surface", "m", "m") == "style_surface"
+    assert m.output_key("style_surface", "m", "pocket") == "style_surface@pocket"
+
+
+def test_key_strips_the_name():
+    m = load_script()
+    assert m.output_key("style_surface", "m", " pocket ") == "style_surface@pocket"
+    assert m.output_key("style_surface", "m", " m ") == "style_surface"
+    assert m.output_key("style_surface", "m", "   ") == "style_surface"
 
 
 def test_non_molecule_target_is_refused(monkeypatch):

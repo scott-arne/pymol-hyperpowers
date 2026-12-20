@@ -353,7 +353,9 @@ def _cmd() -> Any:  # noqa: ANN401
 # The attribute of ``cmd._pymol.session`` holding the styling record. PyMOL pickles the session
 # storage into a .pse, so the record holds plain data only.
 RECORD_ATTR = "hp_styling"
-RECORD_VERSION = 1
+# Version 2 files outputs made under ``name=`` by their own key (see ``output_key``); version 1,
+# written by 0.5.0, filed them under the plain command.
+RECORD_VERSION = 2
 
 
 def _empty_record() -> dict[str, Any]:
@@ -363,8 +365,9 @@ def _empty_record() -> dict[str, Any]:
 def read_record(cmd: Any) -> dict[str, Any]:  # noqa: ANN401
     """Return a copy of the session's styling record, or a new empty one.
 
-    A record written by an older script gains the keys it lacks. The copy can be changed freely:
-    nothing reaches the session until ``write_record``.
+    A record written by an older script gains the keys it lacks, and one from before version 2 has
+    its owned entries rekeyed by ``upgrade_record_keys``. The copy can be changed freely: nothing
+    reaches the session until ``write_record``.
 
     :param cmd: The PyMOL command module.
     :returns: The record.
@@ -381,6 +384,8 @@ def read_record(cmd: Any) -> dict[str, Any]:  # noqa: ANN401
     record = copy.deepcopy(stored)
     for key, default in _empty_record().items():
         record.setdefault(key, default)
+    if not isinstance(version, int) or version < RECORD_VERSION:
+        upgrade_record_keys(record)
     record["version"] = RECORD_VERSION
     return record
 
@@ -1091,14 +1096,57 @@ def derived_name(cmd: Any, target: str, suffix: str, base: str = "") -> str:  # 
     :param cmd: The PyMOL command module.
     :param target: The target object name.
     :param suffix: The output's suffix, such as ``surf``.
-    :param base: The ``name=`` argument, replacing the target as the base when given.
+    :param base: The ``name=`` argument, stripped, replacing the target as the base when given.
     :returns: The name.
     :raises CmdException: When PyMOL would not keep the name as it is.
     """
-    name = f"{base or target}_{suffix}"
+    # Stripped as ``output_key`` strips it, so a name and its key always share one base.
+    name = f"{base.strip() or target}_{suffix}"
     if cmd.get_legal_name(name) != name:
         raise CmdException(f"'{name}' is not a legal PyMOL name; pass name=")
     return name
+
+
+def output_key(command: str, target: str, base: str) -> str:
+    """Return the key filing ``command``'s outputs for ``target`` made under the ``name=`` argument ``base``.
+
+    A rerun replaces only the outputs under its own key, so outputs made under different names
+    live side by side. A name that is empty or equal to the target gives the plain command, the
+    key of a run without ``name=``.
+
+    :param command: The command's own key, such as ``style_surface``.
+    :param target: The target object name.
+    :param base: The ``name=`` argument.
+    :returns: ``command``, or ``<command>@<base>`` for a stripped base other than the target.
+    """
+    stripped = base.strip()
+    if not stripped or stripped == target:
+        return command
+    return f"{command}@{stripped}"
+
+
+# The output names 0.5.0 derived from a base, with every suffix a creating command used; the last
+# alternative is a lattice mate's code (``_MATE_CODE``).
+_LEGACY_OUTPUT = re.compile(
+    r"^(?P<base>.+)_(?:surf|carve|esp_map|esp_ramp|esp_iso|vdw|ts|ts_\d+|mates|iface_asu|iface_mate|m\d{2}(?:00|01|-1){3})$"
+)
+
+
+def upgrade_record_keys(record: dict[str, Any]) -> None:
+    """Refile the owned entries of a record from before version 2 under the keys ``output_key`` gives.
+
+    Such a record filed outputs made under ``name=`` under the plain command, so a rerun under the
+    same name would find its own output under another key and ``claim`` would refuse it. The base
+    is read back from each output name; an entry whose name has no known suffix, or whose base is
+    its target, keeps its key.
+
+    :param record: The record, changed in place.
+    """
+    for name, entry in record["owned"].items():
+        match = _LEGACY_OUTPUT.match(name)
+        if match is None or match["base"] == entry["target"]:
+            continue
+        entry["command"] = f"{entry['command']}@{match['base']}"
 
 
 def _rounded_extent(cmd: Any, name: str) -> list[list[float]]:  # noqa: ANN401
@@ -1706,32 +1754,36 @@ def _place_camera(
     cmd.set_view(tuple(view))
 
 
-def carved_surface(cmd: Any, obj: str) -> tuple[str, str, float] | None:  # noqa: ANN401
-    """Return the carved ``style_surface`` output of ``obj``: the surface, its carve selection and cutoff.
+def carved_surface(cmd: Any, obj: str) -> list[tuple[str, str, float]]:  # noqa: ANN401
+    """Return every carved ``style_surface`` output of ``obj``, under any key, with its carve selection and cutoff.
 
     The carve and cutoff are read from the surface's own ``surface_carve_selection`` and
     ``surface_carve_cutoff``, which ``style_surface`` sets, so they are what PyMOL draws.
 
     :param cmd: The PyMOL command module.
-    :param obj: The object the surface was made from.
-    :returns: ``(surface, carve, cutoff)``, or ``None`` unless the surface and its carve selection
-        are both ``style_surface`` outputs of ``obj`` that pass their ownership check.
+    :param obj: The object the surfaces were made from.
+    :returns: ``(surface, carve, cutoff)`` for each surface whose carve selection is filed under the
+        same key and both pass their ownership check; a surface failing either is left out.
     """
     record = read_record(cmd)
+    found: list[tuple[str, str, float]] = []
     for name, entry in record["owned"].items():
-        if entry["marker"]["type"] != "object:molecule" or not owned_by(record, name, obj, "style_surface"):
+        command = entry["command"]
+        if not (command == "style_surface" or command.startswith("style_surface@")):
+            continue
+        if entry["marker"]["type"] != "object:molecule" or not owned_by(record, name, obj, command):
             continue
         if not is_owned(cmd, record, name):
-            return None
+            continue
         carve = object_own_setting(cmd, "surface_carve_selection", name)
         cutoff = object_own_setting(cmd, "surface_carve_cutoff", name)
         if not carve or cutoff is None:
-            return None
+            continue
         carve = str(carve)
-        if not (owned_by(record, carve, obj, "style_surface") and is_owned(cmd, record, carve)):
-            return None
-        return name, carve, float(cutoff)  # type: ignore[arg-type]
-    return None
+        if not (owned_by(record, carve, obj, command) and is_owned(cmd, record, carve)):
+            continue
+        found.append((name, carve, float(cutoff)))  # type: ignore[arg-type]
+    return found
 
 
 def _clear_carved_surfaces(cmd: Any, focus: str) -> None:  # noqa: ANN401
@@ -1745,21 +1797,18 @@ def _clear_carved_surfaces(cmd: Any, focus: str) -> None:  # noqa: ANN401
     distance = -view[11]
     front = view[15]
     for obj in cmd.get_object_list(f"({focus})") or ():
-        found = carved_surface(cmd, obj)
-        if found is None:
-            continue
-        surf, carve, cutoff = found
-        rows: list[tuple[float, float, float, float]] = []
-        cmd.iterate_state(
-            cmd.get_state(),
-            f"({surf}) within {cutoff} of ({carve})",
-            "rows.append((x, y, z, vdw))",
-            space={"rows": rows},
-        )
-        for x, y, z, vdw in rows:
-            # Clip distances run from the camera, so a point at height z lies distance - z away.
-            near_side = distance - to_camera(view, (x, y, z))[2] - vdw
-            front = min(front, near_side - CARVED_FRONT_CLEARANCE)
+        for surf, carve, cutoff in carved_surface(cmd, obj):
+            rows: list[tuple[float, float, float, float]] = []
+            cmd.iterate_state(
+                cmd.get_state(),
+                f"({surf}) within {cutoff} of ({carve})",
+                "rows.append((x, y, z, vdw))",
+                space={"rows": rows},
+            )
+            for x, y, z, vdw in rows:
+                # Clip distances run from the camera, so a point at height z lies distance - z away.
+                near_side = distance - to_camera(view, (x, y, z))[2] - vdw
+                front = min(front, near_side - CARVED_FRONT_CLEARANCE)
     if front < view[15]:
         view[15] = max(front, 0.1)
         cmd.set_view(tuple(view))
@@ -2595,7 +2644,8 @@ def style_surface(  # noqa: PLR0917  # PyMOL passes command arguments positional
     """Show a surface of the whole polymer on a heavy-atom copy, optionally carved around a selection.
 
     The copy ``<obj>_surf`` and the carve selection ``<obj>_carve`` are owned outputs, replaced by
-    each call. A carve is always a named selection, as an inline expression made the surface vanish.
+    each call under the same ``name=``; a call under another name leaves them and adds its own. A
+    carve is always a named selection, as an inline expression made the surface vanish.
 
     :param obj: A molecule object.
     :param scheme: ``yrb``, ``plain`` or ``chains``.
@@ -2643,7 +2693,7 @@ def style_surface(  # noqa: PLR0917  # PyMOL passes command arguments positional
         return outputs
 
     with Transaction(cmd) as tx:
-        replace_outputs(tx, target, "style_surface", build)
+        replace_outputs(tx, target, output_key("style_surface", target, name), build)
         # A copy keeps the atom-level surface colours of its source, which would override the scheme.
         cmd.unset("surface_color", f"({surf})")
         if kind == "yrb":

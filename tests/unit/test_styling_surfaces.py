@@ -224,6 +224,92 @@ def test_surface_reset_removes_copy_and_selection(monkeypatch):
     assert "m_carve" not in stub.objects
 
 
+def _token(m, stub, name):
+    return m.read_record(stub)["owned"][name]["marker"]["token"]
+
+
+def test_spaced_name_builds_the_stripped_output(monkeypatch):
+    m, stub = surface_stub(monkeypatch)
+    assert m.style_surface("m", scheme="plain", name=" pocket ") == "pocket_surf"
+    assert m.read_record(stub)["owned"]["pocket_surf"]["command"] == "style_surface@pocket"
+
+
+def test_two_names_keep_two_surfaces(monkeypatch):
+    m, stub = surface_stub(monkeypatch)
+    m.style_surface("m")
+    m.style_surface("m", scheme="plain", carve="lig", name="pocket")
+    assert {"m_surf", "pocket_surf", "pocket_carve"} <= set(stub.objects)
+    owned = m.read_record(stub)["owned"]
+    assert owned["m_surf"]["command"] == "style_surface"
+    assert owned["pocket_surf"]["command"] == "style_surface@pocket"
+    assert owned["pocket_carve"]["command"] == "style_surface@pocket"
+    pocket = _token(m, stub, "pocket_surf")
+    first = _token(m, stub, "m_surf")
+    m.style_surface("m", scheme="plain")
+    assert {"pocket_surf", "pocket_carve"} <= set(stub.objects)
+    assert _token(m, stub, "pocket_surf") == pocket
+    assert _token(m, stub, "m_surf") != first
+    assert [n for n in stub.objects if n.startswith("_hp_st_")] == []
+
+
+def test_name_equal_to_the_object_uses_the_plain_key(monkeypatch):
+    m, stub = surface_stub(monkeypatch)
+    m.style_surface("m", name="m")
+    assert m.read_record(stub)["owned"]["m_surf"]["command"] == "style_surface"
+    m.style_surface("m")
+    assert m.read_record(stub)["owned"]["m_surf"]["command"] == "style_surface"
+    assert [n for n in stub.objects if n.startswith("_hp_st_")] == []
+
+
+def version_1_surfaces(monkeypatch):
+    """A session holding ``m_surf`` and ``pocket_surf``, both filed under ``style_surface`` as 0.5.0 filed them."""
+    m, stub = surface_stub(monkeypatch)
+    m.style_surface("m")
+    m.style_surface("m", scheme="plain", name="pocket")
+    stored = stub._pymol.session.hp_styling
+    stored["version"] = 1
+    for entry in stored["owned"].values():
+        entry["command"] = "style_surface"
+    return m, stub
+
+
+def test_upgraded_record_reruns_by_name(monkeypatch):
+    m, stub = version_1_surfaces(monkeypatch)
+    first, pocket = _token(m, stub, "m_surf"), _token(m, stub, "pocket_surf")
+    m.style_surface("m", scheme="plain", name="pocket")
+    assert {"m_surf", "pocket_surf"} <= set(stub.objects)
+    assert _token(m, stub, "m_surf") == first
+    assert _token(m, stub, "pocket_surf") != pocket
+    pocket = _token(m, stub, "pocket_surf")
+    m.style_surface("m")
+    assert {"m_surf", "pocket_surf"} <= set(stub.objects)
+    assert _token(m, stub, "m_surf") != first
+    assert _token(m, stub, "pocket_surf") == pocket
+    assert [n for n in stub.objects if n.startswith("_hp_st_")] == []
+
+
+def test_upgraded_record_resets_cleanly(monkeypatch, capsys):
+    m, stub = version_1_surfaces(monkeypatch)
+    capsys.readouterr()
+    m.style_reset()
+    assert "m_surf" not in stub.objects
+    assert "pocket_surf" not in stub.objects
+    assert "changed since" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["style_clear", "style_reset"])
+def test_reset_and_clear_delete_surfaces_under_every_key(monkeypatch, command):
+    m, stub = surface_stub(monkeypatch)
+    m.style_surface("m", carve="lig")
+    m.style_surface("m", scheme="plain", carve="lig", name="pocket")
+    if command == "style_clear":
+        m.style_clear("m", quiet="1")
+    else:
+        m.style_reset(quiet="1")
+    assert not {"m_surf", "m_carve", "pocket_surf", "pocket_carve"} & set(stub.objects)
+    assert m.read_record(stub)["owned"] == {}
+
+
 def test_ramps_are_float_lists_and_symmetric():
     m = load_script()
     levels, colours = m.esp_ramp("rwb", 5)

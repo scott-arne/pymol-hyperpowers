@@ -212,6 +212,32 @@ def test_site_front_clip_clears_a_carved_surface(monkeypatch):
     assert view[16] == pytest.approx(distance + 12)
 
 
+def test_site_front_clip_clears_two_named_carved_surfaces(monkeypatch):
+    m, stub = carved_stub(monkeypatch, near=6.0)
+    # A second carved surface of obj under name=pocket, copied after the near atom moved to 8 A.
+    stub.atoms[0]["coord"] = (0.0, 0.0, 8.0)
+    stub.selections["(pocket_surf) within 7.0 of (pocket_carve)"] = [("pocket_surf", 1), ("pocket_surf", 2)]
+    m.style_surface("obj", scheme="plain", carve="lig", ao="0", name="pocket")
+    assert {"obj_surf", "pocket_surf"} <= set(stub.objects)
+    assert [s for s, _, _ in m.carved_surface(stub, "obj")] == ["obj_surf", "pocket_surf"]
+    m.style_frame("lig", quiet="1")
+    view = stub.view
+    distance = -view[11]
+    # In front of the nearer surface: its kept atom lies 8 A before the focus, with radius 1.7 A.
+    assert view[15] == pytest.approx(distance - 8.0 - 1.7 - 1.0)
+
+
+def test_a_surface_failing_its_check_does_not_hide_another_carved_surface(monkeypatch):
+    m, stub = carved_stub(monkeypatch, near=6.0)
+    stub.atoms[0]["coord"] = (0.0, 0.0, 8.0)
+    stub.selections["(pocket_surf) within 7.0 of (pocket_carve)"] = [("pocket_surf", 1), ("pocket_surf", 2)]
+    m.style_surface("obj", scheme="plain", carve="lig", ao="0", name="pocket")
+    for atom in stub.atoms:
+        if atom["model"] == "obj_surf":
+            atom["p"].hp_st_owner = "users"
+    assert [s for s, _, _ in m.carved_surface(stub, "obj")] == ["pocket_surf"]
+
+
 def test_site_front_clip_never_moves_back_for_a_carved_surface(monkeypatch):
     m, stub = carved_stub(monkeypatch, near=-1.0)
     m.style_frame("lig", quiet="1")
