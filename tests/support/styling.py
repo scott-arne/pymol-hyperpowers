@@ -728,6 +728,17 @@ class StubCmd:
             "alter", (selection, expression, *args), kwargs, lambda: self._run(selection, expression, space, write=True)
         )
 
+    # Test helpers, not cmd methods
+
+    def add_atoms(self, obj, n):
+        """Append ``n`` hydrogens to ``obj`` with empty properties, as ``h_add`` would, copying its last atom."""
+        own = [a for a in self.atoms if a["model"] == obj]
+        last = max(a["index"] for a in own)
+        for i in range(last + 1, last + 1 + n):
+            atom = {k: v for k, v in own[-1].items() if k != "p"}
+            atom.update(index=i, ID=i, elem="H", name=f"H{i}", p=AtomProperties())
+            self.atoms.append(atom)
+
     # Calls the stub only records: they change nothing the script reads back.
     RECORDED = frozenset({"bg_color", "extend", "rebuild", "save", "space"})
 

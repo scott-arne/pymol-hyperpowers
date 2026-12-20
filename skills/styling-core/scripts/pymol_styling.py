@@ -1186,6 +1186,9 @@ def owned_marker(cmd: Any, name: str) -> dict[str, Any]:  # noqa: ANN401
 def is_owned(cmd: Any, record: dict[str, Any], name: str) -> bool:  # noqa: ANN401
     """Whether ``name`` is a recorded output that still exists with its recorded type and marker.
 
+    A molecule passes when some atom carries its token and no atom carries another; atoms with no
+    token, such as hydrogens ``h_add`` added later, do not count.
+
     :param cmd: The PyMOL command module.
     :param record: The styling record.
     :param name: The output name.
@@ -1198,7 +1201,7 @@ def is_owned(cmd: Any, record: dict[str, Any], name: str) -> bool:  # noqa: ANN4
     if cmd.get_type(name) != marker["type"]:
         return False
     if "token" in marker:
-        return _owner_tokens(cmd, name) == {marker["token"]}
+        return _owner_tokens(cmd, name) - {None, ""} == {marker["token"]}
     if "extent" in marker:
         return bool(_rounded_extent(cmd, name) == marker["extent"])
     if "count" in marker:
@@ -1371,12 +1374,14 @@ def replace_outputs(
                 continue
             # The previous name is already legal and unique, so it serves as the backup's suffix.
             backup = f"{_BACKUP_PREFIX}{token}_{name}"
-            cmd.set_name(name, backup)
+            # Each rename is registered before it is made: a set_name that renames and then raises
+            # is still undone, and undo skips a name that does not exist when it did not happen.
             backups[backup] = name
+            cmd.set_name(name, backup)
             del owned[name]
         for temporary, final in mapping.items():
-            cmd.set_name(temporary, final)
             finals.append(final)
+            cmd.set_name(temporary, final)
         for final in finals:
             owned[final] = {"target": target, "command": command, "marker": owned_marker(cmd, final)}
     except Exception as error:

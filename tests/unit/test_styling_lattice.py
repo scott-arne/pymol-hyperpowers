@@ -275,6 +275,15 @@ def test_reset_restores_enabled_and_cell(monkeypatch):
     assert "ray_trace_disco_factor" not in stub.settings
 
 
+def test_h_add_on_a_mate_keeps_it_owned(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    m.style_lattice("1ubq")
+    stub.add_atoms("1ubq_m01000000", 2)  # new atoms carry no p.hp_st_owner
+    assert m.is_owned(stub, m.read_record(stub), "1ubq_m01000000")
+    m.style_reset(quiet="1")
+    assert not any(n.startswith("1ubq_m") for n in stub.objects)
+
+
 def test_a_disabled_asu_is_enabled_and_restored(monkeypatch):
     m, stub = lattice_stub(monkeypatch)
     stub.enabled.discard("1ubq")

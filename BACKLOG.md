@@ -34,12 +34,6 @@ Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperp
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 2 of plan 2026-12-17-styling-skills
 
-# 2026-12-19: set_name that acts then raises escapes undo
-
-If PyMOL's `set_name` renames an object and then raises, the rename is not undone by the transaction rollback.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 3 of plan 2026-12-17-styling-skills
-
 # 2026-12-19: style_clear reports restored with nothing to restore
 
 `style_clear <obj>` prints "restored" for an object that has no record entry, which misleads the reader.
@@ -207,12 +201,6 @@ Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperp
 No unit test pins that ties in the default interface mate go to the first mate in sorted name order.
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 21 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Adding atoms to a styling output orphans it
-
-Ownership requires every atom of an output to carry its token, so `h_add` run after `style_surface` or `style_lattice` makes the outputs look like user objects and `style_reset` leaves them. Running `using-pymol` first avoids it.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), final review of plan 2026-12-17-styling-skills
 
 # 2026-12-19: Reset and clear do not name deleted outputs
 

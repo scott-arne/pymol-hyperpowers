@@ -85,6 +85,44 @@ def test_user_replacement_under_owned_name_is_foreign(monkeypatch):
     assert "m_surf" in stub.objects
 
 
+def test_h_add_on_a_surface_copy_keeps_it_owned(monkeypatch):
+    m, stub, _ = owned_surface(monkeypatch)
+    stub.add_atoms("m_surf", 2)  # new atoms carry no p.hp_st_owner
+    assert m.is_owned(stub, m.read_record(stub), "m_surf")
+    m.style_reset(quiet="1")
+    assert "m_surf" not in stub.objects
+
+
+def test_atoms_with_another_token_make_an_output_foreign(monkeypatch):
+    m, stub, _ = owned_surface(monkeypatch)
+    first_atom(stub, "m_surf")["p"].hp_st_owner = "another"
+    assert not m.is_owned(stub, m.read_record(stub), "m_surf")
+    m.style_reset(quiet="1")
+    assert "m_surf" in stub.objects
+
+
+def test_atoms_without_any_token_make_an_output_foreign(monkeypatch):
+    m, stub, _ = owned_surface(monkeypatch)
+    for a in stub.atoms:
+        if a["model"] == "m_surf":
+            a["p"].hp_st_owner = ""
+    assert not m.is_owned(stub, m.read_record(stub), "m_surf")
+
+
+# The rerun's renames: 1 moves the previous m_surf to its backup, 2 moves the temporary to m_surf.
+@pytest.mark.parametrize("rename", [1, 2])
+def test_set_name_that_renames_then_raises_is_undone(monkeypatch, rename):
+    m, stub, _ = owned_surface(monkeypatch)
+    token_before = first_atom(stub, "m_surf")["p"].hp_st_owner
+    stub.fail_after = {"set_name": stub.call_numbers.get("set_name", 0) + rename}
+    with pytest.raises(m.CmdException, match="injected set_name failure after acting"):
+        rerun_surface(m, stub)
+    assert "m_surf" in stub.objects
+    assert first_atom(stub, "m_surf")["p"].hp_st_owner == token_before
+    assert m.is_owned(stub, m.read_record(stub), "m_surf")
+    assert private_names(stub) == []
+
+
 def test_rerun_replaces_and_leaves_no_temporaries_or_backups(monkeypatch):
     m, stub, _ = owned_surface(monkeypatch)
     rerun_surface(m, stub)
