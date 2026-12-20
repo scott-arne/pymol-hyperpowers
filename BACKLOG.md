@@ -10,12 +10,6 @@ Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperp
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 2 of plan 2026-12-17-styling-skills
 
-# 2026-12-19: Palette-order fixture with a ligand-only chain
-
-No fixture checks the chain palette order when one chain holds only a ligand.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 10 of plan 2026-12-17-styling-skills
-
 # 2026-12-19: Borrowed-map assertion is narrow
 
 The `style_esp source=map` test that the map is borrowed, not consumed, checks only one property of the map.

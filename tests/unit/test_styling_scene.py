@@ -133,6 +133,21 @@ def test_style_chains_prints_the_colour_of_each_chain(monkeypatch, capsys):
     ]
 
 
+def test_ligand_only_chain_takes_a_palette_slot(monkeypatch):
+    # A ligand-only chain counts as a chain, per the styling spec, so it takes the third Light colour.
+    atoms = [
+        _atom("m", 1, "A", "ALA", 3, "H", (1.0, 0.0, 0.0)),
+        _atom("m", 2, "L", "LIG", 5, "L", (2.0, 0.0, 0.0)),
+        _atom("m", 3, "B", "ALA", 3, "H", (3.0, 0.0, 0.0)),
+    ]
+    install_stub(monkeypatch, StubCmd(atoms=atoms, objects={"m": "object:molecule"}))
+    m = load_script()
+    colours = m.style_chains("m", quiet="1")
+    assert colours == {"A": "hp_st_light_1", "B": "hp_st_light_2", "L": "hp_st_light_3"}
+    stub = m._cmd()
+    assert {a["chain"]: a["color"] for a in stub.atoms} == colours
+
+
 def test_style_ligand_twice_keeps_its_accent(monkeypatch):
     m, _stub = protein_with_chains(monkeypatch, "ABCDEFGHI")
     m.style_chains("m")
