@@ -1,15 +1,12 @@
 """Tests for yrb_class, style_surface and style_esp."""
 
-import contextlib
 import copy
-import os
-import shlex
 import shutil
 import signal
 import subprocess
-import sys
-import time
+import types
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -457,7 +454,7 @@ def test_an_esp_rerun_is_refused_when_the_previous_map_is_gone(monkeypatch):
 
 def test_an_esp_rerun_is_refused_when_the_previous_apbs_map_is_gone(monkeypatch, tmp_path):
     m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
-    tool = _fake_tools(tmp_path, "touch esp.dx\n")
+    tool = _fake_tools(tmp_path, _WRITES_ESP_MAP)
     monkeypatch.setattr(m, "find_tool", lambda n: tool)
     m.style_esp("m")
     stub.delete("m_esp_map")
@@ -553,7 +550,7 @@ def test_esp_rerun_under_one_name_leaves_the_other(monkeypatch):
 
 def test_esp_rerun_under_one_name_leaves_the_others_apbs_map(monkeypatch, tmp_path):
     m, stub = surface_stub(monkeypatch)
-    tool = _fake_tools(tmp_path, "touch esp.dx\n")
+    tool = _fake_tools(tmp_path, _WRITES_ESP_MAP)
     monkeypatch.setattr(m, "find_tool", lambda n: tool)
     m.style_esp("m")
     m.style_esp("m", name="pocket")
@@ -569,7 +566,7 @@ def test_esp_rerun_under_one_name_leaves_the_others_apbs_map(monkeypatch, tmp_pa
 
 def _apbs_map_borrowed_by_pocket(monkeypatch, tmp_path):
     m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
-    tool = _fake_tools(tmp_path, "touch esp.dx\n")
+    tool = _fake_tools(tmp_path, _WRITES_ESP_MAP)
     monkeypatch.setattr(m, "find_tool", lambda n: tool)
     m.style_esp("m")
     m.style_esp("m", source="map", map="m_esp_map", name="pocket")
@@ -691,22 +688,14 @@ def test_a_failed_switch_keeps_the_previous_surface_coloured(monkeypatch):
     assert _esp_settings(stub, "m_surf") == {"surface_color": "m_esp_ramp", "surface_ramp_above_mode": 1}
 
 
+_WRITES_ESP_MAP = 'echo "write pot dx esp" > esp.in\ntouch esp.dx\n'
+
+
 def _fake_tools(tmp_path, body):
     script = tmp_path / "tool.sh"
     script.write_text("#!/bin/sh\n" + body)
     script.chmod(0o755)
     return str(script)
-
-
-def _warmed_tool(tmp_path, body):
-    """A fake tool already run once, so the time limit of a test covers only the run under test.
-
-    macOS checks a new executable on its first run: measured, 0.2 s alone and over a second with
-    ten at once, which used up a 0.5 s limit before the tool printed anything.
-    """
-    tool = _fake_tools(tmp_path, '[ "$1" = warm ] && exit 0\n' + body)
-    subprocess.run([tool, "warm"], check=True)
-    return tool
 
 
 _NOISY = "for i in $(seq 1 15); do echo out$i; echo err$i >&2; done\n"
@@ -744,11 +733,70 @@ def test_apbs_nonzero_exit_reports_the_last_twenty_lines(monkeypatch, tmp_path):
     assert not Path(made[0]).exists()
 
 
-def test_apbs_timeout_reports_the_last_twenty_lines(monkeypatch, tmp_path):
+class FakePipe:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class FakePopen:
+    """A stand-in for ``subprocess.Popen`` that follows ``script``, one step per ``communicate`` call.
+
+    A step is an exception to raise or an ``(stdout, stderr)`` pair to return.
+    """
+
+    script: ClassVar[list] = []
+    made: ClassVar[list] = []
+
+    def __init__(self, argv, **kwargs):
+        self.argv, self.kwargs = argv, kwargs
+        self.pid = 4242
+        self.returncode = 0
+        self.stdout, self.stderr = FakePipe(), FakePipe()
+        self.communicate_timeouts = []
+        self.wait_calls = []
+        self.kills = 0
+        self.wait_raises = False
+        FakePopen.made.append(self)
+
+    def communicate(self, timeout=None):
+        self.communicate_timeouts.append(timeout)
+        step = FakePopen.script.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+    def kill(self):
+        self.kills += 1
+
+    def wait(self, timeout=None):
+        self.wait_calls.append(timeout)
+        if self.wait_raises:
+            raise subprocess.TimeoutExpired("fake", timeout)
+        return self.returncode
+
+
+def _fake_popen(monkeypatch, m, script):
+    FakePopen.script, FakePopen.made = list(script), []
+    monkeypatch.setattr(m.subprocess, "Popen", FakePopen)
+    killpgs = []
+    monkeypatch.setattr(m.os, "killpg", lambda pid, sig: killpgs.append((pid, sig)))
+    monkeypatch.setattr(m, "find_tool", lambda n: f"/fake/{n}")
+    return killpgs
+
+
+def _expired(out="", err=""):
+    return subprocess.TimeoutExpired("fake", 1, output=out, stderr=err)
+
+
+_PARTIAL = ("".join(f"out{i}\n" for i in range(1, 16)), "".join(f"err{i}\n" for i in range(1, 16)))
+
+
+def test_apbs_timeout_reports_the_last_twenty_lines(monkeypatch):
     m, stub = surface_stub(monkeypatch)
-    tool = _warmed_tool(tmp_path, _NOISY + "sleep 30\n")
-    monkeypatch.setattr(m, "find_tool", lambda n: tool)
-    monkeypatch.setattr(m.run_apbs, "__defaults__", (0.5,))
+    _fake_popen(monkeypatch, m, [_expired(*_PARTIAL), _PARTIAL])
     made = _capture_workdirs(monkeypatch, m)
     before, owned = dict(stub.objects), dict(m.read_record(stub)["owned"])
     with pytest.raises(m.CmdException) as info:
@@ -762,31 +810,14 @@ def test_apbs_timeout_reports_the_last_twenty_lines(monkeypatch, tmp_path):
     assert not Path(made[0]).exists()
 
 
-def _alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
-def test_apbs_timeout_stops_the_processes_the_tool_started(monkeypatch, tmp_path):
+def test_apbs_timeout_kills_the_tool_group(monkeypatch):
     m, _stub = surface_stub(monkeypatch)
-    pid_file = tmp_path / "child.pid"
-    # The background sleep holds the pipes; killing only the shell left it running and holding them.
-    tool = _warmed_tool(tmp_path, _NOISY + f"sleep 30 &\necho $! > {pid_file}\nwait\n")
-    monkeypatch.setattr(m, "find_tool", lambda n: tool)
-    monkeypatch.setattr(m.run_apbs, "__defaults__", (0.5,))
-    with pytest.raises(m.CmdException, match="pdb2pqr30 timed out") as info:
+    killpgs = _fake_popen(monkeypatch, m, [_expired(*_PARTIAL), _PARTIAL])
+    with pytest.raises(m.CmdException, match="pdb2pqr30 timed out"):
         m.style_esp("m")
-    assert str(info.value).splitlines()[-1] == "err15"
-    child = int(pid_file.read_text())
-    # The orphaned child is reaped by init once killed, which can take a moment.
-    for _ in range(50):
-        if not _alive(child):
-            break
-        time.sleep(0.1)
-    assert not _alive(child)
+    (proc,) = FakePopen.made
+    assert proc.kwargs["start_new_session"] is True
+    assert killpgs == [(proc.pid, signal.SIGKILL)]
 
 
 def _gone(*args, **kwargs):
@@ -794,63 +825,85 @@ def _gone(*args, **kwargs):
 
 
 @pytest.mark.parametrize("kills_find_it_gone", [False, True], ids=["real", "kills-raise"])
-def test_apbs_timeout_after_the_tool_exits_with_a_detached_child_holding_its_pipes(
-    monkeypatch, tmp_path, request, kills_find_it_gone
-):
+def test_apbs_drain_gives_up_on_held_pipes(monkeypatch, kills_find_it_gone):
     m, stub = surface_stub(monkeypatch)
-    pid_file = tmp_path / "detached.pid"
-
-    def kill_detached():
-        # The detached child left the tool's session, so nothing in style_esp can reach it.
-        if pid_file.exists() and pid_file.read_text().strip():
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(int(pid_file.read_text()), signal.SIGKILL)
-
-    request.addfinalizer(kill_detached)
-    # The tool prints, starts a child that calls setsid (leaving the tool's group) and keeps the
-    # pipes, and exits at once.
-    detached = f"import os, time; os.setsid(); open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)"
-    tool = _warmed_tool(tmp_path, _NOISY + f"{shlex.quote(sys.executable)} -c {shlex.quote(detached)} &\nexit 0\n")
-    monkeypatch.setattr(m, "find_tool", lambda n: tool)
-    real_communicate = subprocess.Popen.communicate
-    timed_out_from = []
-
-    def communicate_once_detached(self, *args, **kwargs):
-        # A fixed limit raced the child's start, which now and then took over 2 s, so the first wait
-        # times out only once the child has detached. The drain after it runs unchanged.
-        if timed_out_from:
-            return real_communicate(self, *args, **kwargs)
-        for _ in range(400):
-            if pid_file.exists() and pid_file.read_text().strip():
-                break
-            time.sleep(0.05)
-        else:
-            pytest.fail("the detached child did not start within 20 s")
-        timed_out_from.append(time.monotonic())
-        return real_communicate(self, timeout=0.5)
-
-    monkeypatch.setattr(subprocess.Popen, "communicate", communicate_once_detached)
+    # The second communicate times out too: a process outside the group holds the pipes.
+    killpgs = _fake_popen(monkeypatch, m, [_expired(*_PARTIAL), _expired(*_PARTIAL)])
     if kills_find_it_gone:
-        # As where the tool and its group are gone: CPython's own Popen.kill reaps an exited child
-        # and so returns quietly, but neither kill may let an error replace the timeout message.
+        # Neither kill may let an error replace the timeout message.
         monkeypatch.setattr(m.os, "killpg", _gone)
-        monkeypatch.setattr(subprocess.Popen, "kill", _gone)
+        monkeypatch.setattr(FakePopen, "kill", _gone)
     made = _capture_workdirs(monkeypatch, m)
     before, record = dict(stub.objects), copy.deepcopy(m.read_record(stub))
     with pytest.raises(m.CmdException) as info:
         m.style_esp("m")
-    elapsed = time.monotonic() - timed_out_from[0]
-    # The child was out of the tool's group and so still running: the drain had to give up on it.
-    assert _alive(int(pid_file.read_text()))
+    (proc,) = FakePopen.made
+    assert proc.communicate_timeouts[1] == m._DRAIN_SECONDS
+    assert proc.stdout.closed
+    assert proc.stderr.closed
+    assert proc.wait_calls == [m._DRAIN_SECONDS]
+    assert killpgs == ([] if kills_find_it_gone else [(proc.pid, signal.SIGKILL)])
     header, _, tail = str(info.value).partition("\n")
     assert header == "style_esp: pdb2pqr30 timed out"
     assert tail.splitlines() == ([f"out{i}" for i in range(1, 16)] + [f"err{i}" for i in range(1, 16)])[-20:]
-    # The 0.5 s wait and the 5 s drain of the pipes the detached child holds, then the call returns.
-    assert elapsed < 10
     assert dict(stub.objects) == before
     assert m.read_record(stub) == record
     assert len(made) == 1
     assert not Path(made[0]).exists()
+
+
+def test_unreapable_process_is_reported_not_waited_on(monkeypatch):
+    m, _stub = surface_stub(monkeypatch)
+    _fake_popen(monkeypatch, m, [_expired("partial out\n", "partial err\n")])
+    proc = FakePopen(["tool"])
+    proc.wait_raises = True
+    stdout, stderr = m._stop_tool("pdb2pqr30", proc)
+    assert stdout == "partial out\n"
+    assert stderr.startswith("partial err\n")
+    assert f"pdb2pqr30: process {proc.pid} could not be reaped" in stderr
+    assert proc.wait_calls == [m._DRAIN_SECONDS]
+
+
+def test_apbs_map_path_reads_the_write_line(monkeypatch, tmp_path):
+    m, _stub = surface_stub(monkeypatch)
+    (tmp_path / "esp.in").write_text("elec\n  write pot dx esp_pot\nend\n")
+    (tmp_path / "aaa.dx").write_text("")
+    (tmp_path / "esp_pot.dx").write_text("")
+    assert m.apbs_map_path(tmp_path / "esp.in") == tmp_path / "esp_pot.dx"
+
+
+def test_apbs_map_path_without_a_write_line(monkeypatch, tmp_path):
+    m, _stub = surface_stub(monkeypatch)
+    (tmp_path / "esp.in").write_text("elec\nend\n")
+    with pytest.raises(m.CmdException, match="no 'write pot dx' line"):
+        m.apbs_map_path(tmp_path / "esp.in")
+
+
+def _fake_apbs_run(monkeypatch, m, apbs_files):
+    monkeypatch.setattr(m, "find_tool", lambda n: f"/fake/{n}")
+
+    def run_tool(name, argv, workdir, deadline):
+        if name == "pdb2pqr30":
+            (workdir / "esp.in").write_text("elec\n  write pot dx esp_pot\nend\n")
+        else:
+            for file in apbs_files:
+                (workdir / file).write_text("")
+
+    monkeypatch.setattr(m, "_run_tool", run_tool)
+    return types.SimpleNamespace(save=lambda *args: None)
+
+
+def test_run_apbs_returns_the_named_map(monkeypatch, tmp_path):
+    m, _stub = surface_stub(monkeypatch)
+    stub = _fake_apbs_run(monkeypatch, m, ["aaa.dx", "esp_pot.dx"])
+    assert m.run_apbs(stub, "m", tmp_path) == tmp_path / "esp_pot.dx"
+
+
+def test_run_apbs_reports_a_missing_named_map(monkeypatch, tmp_path):
+    m, _stub = surface_stub(monkeypatch)
+    stub = _fake_apbs_run(monkeypatch, m, ["aaa.dx"])
+    with pytest.raises(m.CmdException, match=r"apbs wrote no map at .*esp_pot\.dx"):
+        m.run_apbs(stub, "m", tmp_path)
 
 
 def test_apbs_failure_reports_tail_and_leaves_nothing(monkeypatch, tmp_path):

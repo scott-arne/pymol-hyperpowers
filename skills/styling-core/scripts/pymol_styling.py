@@ -2768,12 +2768,13 @@ def _text(data: str | bytes | None) -> str:
     return data.decode(errors="replace") if isinstance(data, bytes) else data or ""
 
 
-def _stop_tool(proc: subprocess.Popen[str]) -> tuple[str, str]:
+def _stop_tool(name: str, proc: subprocess.Popen[str]) -> tuple[str, str]:
     """Kill a tool with every process it started, then return all it wrote to its pipes.
 
     A tool or group that has exited already counts as stopped, so neither kill raises: the drain and
     the caller's error with the output tail must follow. A descendant that left the session with
     ``setsid`` is out of reach; the drain gives up on the pipes it holds after ``_DRAIN_SECONDS``.
+    A tool that cannot be reaped within ``_DRAIN_SECONDS`` of that is named in the returned stderr.
     """
     killpg = getattr(os, "killpg", None)
     killed = False
@@ -2795,7 +2796,11 @@ def _stop_tool(proc: subprocess.Popen[str]) -> tuple[str, str]:
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
                 pipe.close()
-        proc.wait()
+        try:
+            proc.wait(timeout=_DRAIN_SECONDS)
+        except subprocess.TimeoutExpired:
+            # A process stuck in the kernel ignores SIGKILL; report it rather than hang the command.
+            stderr = f"{stderr}\n{name}: process {proc.pid} could not be reaped"
     return stdout or "", stderr or ""
 
 
@@ -2820,14 +2825,31 @@ def _run_tool(name: str, argv: Sequence[str], workdir: Path, deadline: float) ->
     try:
         stdout, stderr = proc.communicate(timeout=remaining)
     except subprocess.TimeoutExpired as error:
-        stdout, stderr = _stop_tool(proc)
+        stdout, stderr = _stop_tool(name, proc)
         raise CmdException(f"style_esp: {name} timed out\n{_tail(stdout + stderr)}") from error
     except BaseException:
         # Such as a KeyboardInterrupt, which the tool in its own session never received.
-        _stop_tool(proc)
+        _stop_tool(name, proc)
         raise
     if proc.returncode != 0:
         raise CmdException(f"style_esp: {name} failed with exit status {proc.returncode}\n{_tail(stdout + stderr)}")
+
+
+_WRITE_POT_DX = re.compile(r"^\s*write\s+pot\s+dx\s+(\S+)", re.IGNORECASE)
+
+
+def apbs_map_path(apbs_input: Path) -> Path:
+    """Find the map an APBS input file writes, which APBS puts next to the input.
+
+    :param apbs_input: The ``.in`` file ``pdb2pqr30`` wrote.
+    :returns: The path of the ``.dx`` map its first ``write pot dx`` line names.
+    :raises CmdException: When the input has no such line.
+    """
+    for line in apbs_input.read_text().splitlines():
+        found = _WRITE_POT_DX.match(line)
+        if found:
+            return apbs_input.parent / f"{found.group(1)}.dx"
+    raise CmdException(f"style_esp: no 'write pot dx' line in {apbs_input}")
 
 
 def run_apbs(cmd: Any, obj: str, workdir: Path, timeout: float = 300) -> Path:  # noqa: ANN401
@@ -2838,8 +2860,8 @@ def run_apbs(cmd: Any, obj: str, workdir: Path, timeout: float = 300) -> Path:  
     :param workdir: An existing directory for the files; the caller removes it.
     :param timeout: Seconds for both tools together.
     :returns: The path of the ``.dx`` map.
-    :raises CmdException: When a tool is missing, exits non-zero or runs out of time; the message ends
-        with the last 20 lines of the tool's output.
+    :raises CmdException: When a tool is missing, exits non-zero or runs out of time (the message ends
+        with the last 20 lines of the tool's output), or when apbs wrote no map its input names.
     """
     deadline = time.monotonic() + timeout
     tools: dict[str, str] = {}
@@ -2857,10 +2879,10 @@ def run_apbs(cmd: Any, obj: str, workdir: Path, timeout: float = 300) -> Path:  
         deadline,
     )
     _run_tool("apbs", [tools["apbs"], str(apbs_input)], workdir, deadline)
-    maps = sorted(workdir.glob("*.dx"))
-    if not maps:
-        raise CmdException("style_esp: apbs wrote no .dx map")
-    return maps[0]
+    dx = apbs_map_path(apbs_input)
+    if not dx.is_file():
+        raise CmdException(f"style_esp: apbs wrote no map at {dx}")
+    return dx
 
 
 # The owned-output key of the ``style_esp`` ramp, apart from the command's other outputs because
