@@ -294,15 +294,35 @@ def define_colours(cmd: Any) -> None:  # noqa: ANN401  # the real cmd module and
 def parse_switch(value: object, name: str) -> bool:
     """Read a 0/1 command argument.
 
-    :param value: ``0``, ``1``, ``"0"`` or ``"1"``.
+    :param value: ``True``, ``False``, ``0``, ``1``, ``"0"`` or ``"1"``.
     :param name: Argument name, for the error message.
     :returns: The flag.
     :raises CmdException: When the value is anything else.
     """
+    if isinstance(value, bool):
+        return value
     text = str(value).strip()
     if text not in ("0", "1"):
         raise CmdException(f"{name} must be 0 or 1, not {value!r}")
     return text == "1"
+
+
+def average_rgba(np: Any, stack: Any) -> Any:  # noqa: ANN401  # numpy is only importable inside PyMOL
+    """Average blur frames with the colour of each pixel weighted by its alpha.
+
+    A plain mean would pull the colour of an edge pixel towards the black that PyMOL stores
+    under fully transparent pixels.
+
+    :param np: The numpy module, passed in because it is only available inside PyMOL.
+    :param stack: Float array of shape ``(n, h, w, 4)`` holding RGBA values from 0 to 255.
+    :returns: The ``(h, w, 4)`` uint8 image.
+    """
+    alpha = stack[..., 3:4]
+    weight = alpha.sum(axis=0)
+    weighted = (stack[..., :3] * alpha).sum(axis=0)
+    colour = np.divide(weighted, weight, out=np.zeros_like(weighted), where=weight > 0)
+    image = np.concatenate([colour, alpha.mean(axis=0)], axis=-1)
+    return np.rint(image).astype(np.uint8)
 
 
 def parse_number(value: object, name: str, low: float | None = None, high: float | None = None) -> float:
@@ -2221,12 +2241,11 @@ def style_blur(  # noqa: PLR0917  # PyMOL passes command arguments positionally
         import numpy as np
         from PIL import Image
 
-        total: Any = None
+        stack = []
         for frame in frames:
             with Image.open(frame) as image:
-                pixels = np.asarray(image.convert("RGBA"), dtype=np.float32)
-            total = pixels if total is None else total + pixels
-        Image.fromarray(np.rint(total / len(frames)).astype(np.uint8)).save(out)
+                stack.append(np.asarray(image.convert("RGBA"), dtype=np.float32))
+        Image.fromarray(average_rgba(np, np.stack(stack))).save(out)
     finally:
         cmd.set_view(original)
         _write_global(cmd, "light", light)
