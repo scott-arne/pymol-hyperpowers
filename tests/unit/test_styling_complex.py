@@ -166,7 +166,7 @@ def _grow_site(stub):
     """Add 13 one-atom residues to the site, for 14 in all."""
     for i in range(10, 23):
         stub.atoms.append(_atom("m", i, "C", "CA", "GLY", (0.0, 0.0, float(i))))
-        stub.atoms[-1].update(resi=str(i), p=stub.atoms[0]["p"].__class__())
+        stub.atoms[-1].update(resi=str(i), p=AtomProperties())
         stub.selections[SITE].append(("m", i))
 
 
@@ -415,3 +415,22 @@ def test_grid_refuses_a_non_molecule_before_changing_anything(monkeypatch):
     assert not any(n == "color" for n, _, _ in stub.calls)
     with pytest.raises(m.CmdException, match="objs"):
         m.style_grid("  ")
+
+
+def test_note_on_screen_replaces_an_owner():
+    m = load_script()
+    record = {"accents": {}}
+    m.note_on_screen(record, ["a"], "o")
+    m.note_on_screen(record, ["b"], "o")
+    assert record["accents"]["on_screen"] == {"o": ["b"]}
+
+
+def test_grid_with_chains_colours_by_chain(monkeypatch):
+    m, stub = complex_stub(monkeypatch, extra_objects=("n",))
+    stub.selections["(m) and polymer.protein"] = [("m", 1)]
+    stub.selections["(n) and polymer.protein"] = [("n", 1)]
+    m.style_grid("m n", chains="1")
+    for obj in ("m", "n"):
+        carbons = [a for a in stub.atoms if a["model"] == obj and a["chain"] == "A" and a["elem"] == "C"]
+        assert carbons
+        assert all(a["color"] == "hp_st_light_1" for a in carbons)

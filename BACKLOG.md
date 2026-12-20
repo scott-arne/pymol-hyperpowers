@@ -1,21 +1,3 @@
-# 2026-12-19: Tests for parse_number ranges and parse_choice casing
-
-No unit test covers `parse_number` accepting values inside its range or `parse_choice` matching choices case-insensitively.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 1 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Transaction rollback test covers four methods
-
-The styling transaction rollback test exercises only four of the `Transaction` recording methods; the others roll back by the same mechanism but are not pinned.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 2 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Baseline tests for colour space and background
-
-`_colour_space` defines its probe at call time, and no unit test checks that `style_reset` restores the colour space and background baselines.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 2 of plan 2026-12-17-styling-skills
-
 # 2026-12-19: Batch bond-level settings
 
 `Transaction` records and applies bond-level settings with one `set_bond` call per bond, which is slow on large selections.
@@ -27,42 +9,6 @@ Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperp
 `copied_atom_records` iterates every molecule object to find `create` copies carrying styling properties, which is slow in sessions with many objects.
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 2 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: StubCmd atom filter handles one filter
-
-The unit-test `StubCmd` `_ATOM_FILTER` supports only one filter expression, which limits what selection tests can model.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 4 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: rotate_xy test is partly circular
-
-The framing `rotate_xy` unit test derives part of its expectation from the code under test.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 5 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: __class__() hack in the complex tests
-
-`tests/unit/test_styling_complex.py` builds a stub variant with a `__class__()` call rather than a named fixture.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 7 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Tests for note_on_screen owners and style_grid chains=1
-
-No unit test covers `note_on_screen` replacing an owner's colours or `style_grid chains=1`.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 7 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Palette-order fixture with a ligand-only chain
-
-No fixture checks the chain palette order when one chain holds only a ligand.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 10 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: Namespace guard does not compare shared values
-
-The guard test for names shared by `pymol_styling.py` and `pymol_interactions.py` allow-lists `Vec` and `_PROBE_VALUES` without checking the two definitions are equal (both are `(0, 1)` today).
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 16 of plan 2026-12-17-styling-skills
 
 # 2026-12-19: Lattice rerun and rollback tests
 

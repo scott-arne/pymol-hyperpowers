@@ -97,6 +97,17 @@ def test_parse_switch_accepts_bools():
     assert m.parse_switch(False, "x") is False
 
 
+def test_parse_number_inside_range():
+    m = load_script()
+    assert m.parse_number("0.5", "x", 0, 1) == 0.5
+    assert m.parse_number("0", "x", 0, 1) == 0
+    assert m.parse_number("1", "x", 0, 1) == 1
+
+
+def test_parse_choice_ignores_case():
+    assert load_script().parse_choice("YRB", "scheme", ("yrb", "plain")) == "yrb"
+
+
 def test_parse_errors_name_the_argument():
     m = load_script()
     with pytest.raises(m.CmdException, match="ortho"):

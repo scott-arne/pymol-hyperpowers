@@ -1,3 +1,4 @@
+import copy
 import importlib.util
 import sys
 import types
@@ -476,3 +477,68 @@ def test_first_touch_drop_prints_its_note(monkeypatch, capsys):
         tx.set_object("stick_radius", 0.3, "m_surf")
     assert "m_surf: changed since styling created it, left in place" in capsys.readouterr().out
     assert "m_surf" not in m.read_record(stub)["owned"]
+
+
+def _remove_bond(tx, stub):
+    tx.record_bond("m", 10, 20, 1)
+    stub.unbond("(m) and id 10", "(m) and id 20")
+
+
+RECORDING_METHODS = {
+    "set_global": lambda tx, stub: tx.set_global("ambient", 0.45),
+    "set_object": lambda tx, stub: tx.set_object("stick_radius", 0.15, "m"),
+    "unset_object": lambda tx, stub: tx.unset_object("sphere_scale", "m"),
+    "set_atoms": lambda tx, stub: tx.set_atoms("cartoon_color", "hp_st_gray85", "m"),
+    "set_bonds": lambda tx, stub: tx.set_bonds("stick_radius", 0.15, "m"),
+    "save_atoms": lambda tx, stub: tx.save_atoms("m"),
+    "set_enabled": lambda tx, stub: tx.set_enabled("m", False),
+    "save_cell": lambda tx, stub: tx.save_cell("m"),
+    "show_cell": lambda tx, stub: tx.show_cell("m"),
+    "record_bond": _remove_bond,
+}
+
+
+def _stub_state(stub):
+    # A property restored to None reads as never set, so compare ``p.all`` and not the namespace.
+    atoms = [{**{k: v for k, v in a.items() if k != "p"}, "p": a["p"].all} for a in stub.atoms]
+    return copy.deepcopy(
+        {
+            "settings": stub.settings,
+            "object_settings": stub.object_settings,
+            "atom_settings": stub.atom_settings,
+            "bond_settings": stub.bond_settings,
+            "bonds": stub.bonds,
+            "enabled": stub.enabled,
+            "cell": stub.cell,
+            "atoms": atoms,
+        }
+    )
+
+
+@pytest.mark.parametrize("method", RECORDING_METHODS)
+def test_every_recording_method_rolls_back(monkeypatch, method):
+    atoms, bonds = three_bonded_atoms("m")
+    m, stub = setup(
+        monkeypatch,
+        settings={"ambient": 0.14},
+        object_settings={"m": {"sphere_scale": 0.5}},
+        objects={"m": "object:molecule"},
+        atoms=atoms,
+        bonds=bonds,
+    )
+    stub.enabled = {"m"}
+    before = _stub_state(stub)
+    with pytest.raises(RuntimeError):
+        fail_inside_transaction(m, stub, lambda tx: RECORDING_METHODS[method](tx, stub))
+    assert _stub_state(stub) == before
+
+
+def test_reset_restores_space_and_background(monkeypatch):
+    m, stub = setup(monkeypatch, settings={"bg_rgb": "black"})
+    # The stub does not model the colour space: show the probe as cmyk draws pure blue.
+    stub.get_color_tuple = lambda name, *args, **kwargs: (0.076, 0.171, 0.618)
+    m.style_scene(quiet="1")
+    stub.calls.clear()
+    m.style_reset(quiet="1")
+    restored = {name: args[0] for name, args, _ in stub.calls if name in ("space", "bg_color")}
+    assert restored == {"space": "cmyk", "bg_color": "black"}
