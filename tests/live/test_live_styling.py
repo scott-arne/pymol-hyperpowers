@@ -1244,7 +1244,8 @@ cmd.orient("ts")
 name = ts_bond("ts and index 1", "ts and index 5")
 x, y, z = (float(v) for v in cmd.get("label_position", name).strip("[]() ").split(","))
 # PyMOL keeps no label text: it formats the measured distance with label_distance_digits when it
-# draws, so the text is rebuilt from the distance object's own two points.
+# draws, so the text is rebuilt from the distance object's own two points. In the session data,
+# entry[5][2][0][1] is the object's state 0 coordinate list (names entry, object, states, Coord).
 entry = next(n for n in cmd.get_session(name)["names"] if n and n[0] == name)
 measured = entry[5][2][0][1]
 p, q = measured[:3], measured[3:]
