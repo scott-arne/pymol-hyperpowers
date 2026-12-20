@@ -11,9 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_interactions_sigma_pi import amide_contact
 
-from support.interactions import atom, bond, load_script
+from support.interactions import amide_contact, atom, bond, load_script
 
 DEFAULTS = ("hbond", "salt_bridge", "halogen", "pi_pi", "cation_pi", "metal")
 

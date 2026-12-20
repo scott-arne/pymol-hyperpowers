@@ -3,9 +3,8 @@ import subprocess
 
 import pytest
 from test_interactions_polar import hbond_pair
-from test_interactions_sigma_pi import _ring
 
-from support.interactions import SCRIPT_PATH, UNREACHABLE_ANGLES, atom, bond, load_script, place_edge
+from support.interactions import SCRIPT_PATH, UNREACHABLE_ANGLES, atom, bond, load_script, place_edge, planar_ring
 from support.py310 import python310
 
 IMPORT_BY_PATH = (
@@ -99,7 +98,7 @@ def test_non_ring_n_is_not_sp2():
 
 def test_ring5_label():
     m = load_script()
-    s = m.Structure(_ring(["S", "C", "N", "C", "C"], side=1, resn="TZL", radius=1.25))
+    s = m.Structure(planar_ring(["S", "C", "N", "C", "C"], side=1, resn="TZL", radius=1.25))
     (ring,) = m.perception_rings(s)
     assert ring.label() == "A/TZL 1/ring5"
 

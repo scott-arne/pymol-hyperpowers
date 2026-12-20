@@ -74,6 +74,92 @@ def bond(structure_atoms: list[Atom], i: int, j: int, order: int = 1) -> None:
     b.neighbors.append((a.key, order))
 
 
+def exact_cos_sin(deg: float) -> tuple[float, float]:
+    """Return (cos, sin) of ``deg``, exact at the multiples of 90 so that 0 and 180 are not blurred."""
+    exact = {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}
+    if deg in exact:
+        return exact[deg]
+    r = math.radians(deg)
+    return math.cos(r), math.sin(r)
+
+
+def planar_ring(
+    elems: list[str],
+    *,
+    side: int,
+    resn: str,
+    kekule: bool = True,
+    center: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    radius: float = 1.39,
+    first: int = 100,
+) -> list[Atom]:
+    """Return a planar ring in the xy plane (normal +z), Kekule bonded unless ``kekule`` is false.
+
+    ``elems`` gives each vertex's element; bonds alternate 2, 1 round the ring from vertex 0 (six
+    atoms), or follow the thiazole pattern for five.
+    """
+    n = len(elems)
+    atoms = [
+        atom(
+            first + k,
+            e,
+            (
+                center[0] + radius * exact_cos_sin(360.0 * k / n)[0],
+                center[1] + radius * exact_cos_sin(360.0 * k / n)[1],
+                center[2],
+            ),
+            side=side,
+            name=f"{e}{k}",
+            resn=resn,
+        )
+        for k, e in enumerate(elems)
+    ]
+    orders = [2 if k % 2 == 0 else 1 for k in range(n)] if n == 6 else [1, 2, 1, 2, 1]
+    for k in range(n):
+        bond(atoms, k, (k + 1) % n, orders[k] if kekule else 1)
+    return atoms
+
+
+def structure_and_grid(atoms: list[Atom]) -> tuple[types.ModuleType, Any, Any]:
+    """Return the script module, a Structure of ``atoms`` and a Grid over its side-1 and side-2 atoms."""
+    m = load_script()
+    s = m.Structure(atoms)
+    return m, s, m.Grid(s.side(1) + s.side(2))
+
+
+def amide_contact(
+    *, perp: float = 3.5, plane: float = 10.0, offset: float = 1.0, amide_side: int = 1, carbonyl_n: bool = True
+) -> tuple[Any, ...]:
+    """Build a Phe ring at the origin (xy plane, side ``3 - amide_side``) and a C(=O)-N amide over it.
+
+    The amide centroid (O, C, N) is ``perp`` above the ring plane and ``offset`` along x; the amide plane
+    is tilted ``plane`` degrees about y. Returns module, structure, grid, atoms ordered ring (6), C, O, N, CA.
+    """
+    m = load_script()
+    ring = planar_ring(["C"] * 6, side=3 - amide_side, resn="PHE")
+    cos_t, sin_t = exact_cos_sin(plane)
+    e1, e2 = (cos_t, 0.0, -sin_t), (0.0, 1.0, 0.0)
+    plane_pts = {"C": (0.0, 0.0), "O": (1.23, 0.0), "N": (-0.665, 1.152), "CA": (-0.76, -1.316)}
+    gx = (plane_pts["C"][0] + plane_pts["O"][0] + plane_pts["N"][0]) / 3.0
+    gy = (plane_pts["C"][1] + plane_pts["O"][1] + plane_pts["N"][1]) / 3.0
+    target = (offset, 0.0, perp)
+
+    def place(name):
+        x, y = plane_pts[name][0] - gx, plane_pts[name][1] - gy
+        return tuple(target[i] + x * e1[i] + y * e2[i] for i in range(3))
+
+    sides = {"C": amide_side, "O": amide_side, "N": amide_side, "CA": 0}
+    atoms = [*ring]
+    for k, name in enumerate(("C", "O", "N", "CA")):
+        atoms.append(atom(20 + k, name[0], place(name), side=sides[name], name=name, resn="GLY", resi="5"))
+    bond(atoms, 6, 7, 2)
+    bond(atoms, 6, 8, 1)
+    bond(atoms, 6, 9, 1)
+    if not carbonyl_n:
+        atoms[8].elem = "C"
+    return (m, *structure_and_grid(atoms)[1:], atoms)
+
+
 # A builder returns ``(module, structure, grid, atoms)``; a measure reads one value from that, or
 # ``None`` when there is nothing to read (a detector that gives no row).
 Built = tuple[Any, Any, Any, list[Atom]]

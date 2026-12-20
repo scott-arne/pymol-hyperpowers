@@ -1,8 +1,15 @@
-import math
-
 import pytest
 
-from support.interactions import atom, bond, load_script, rows_at_edge
+from support.interactions import (
+    amide_contact,
+    atom,
+    bond,
+    exact_cos_sin,
+    load_script,
+    planar_ring,
+    rows_at_edge,
+    structure_and_grid,
+)
 
 # The tables of the spec, transcribed band by band (a band is [low, high)).
 CHALCOGEN_TABLE = {
@@ -25,49 +32,6 @@ ANION_PI_TABLE = {
 }
 
 
-def _cs(deg):
-    """Return (cos, sin) of ``deg``, exact at the multiples of 90 so that 0 and 180 are not blurred."""
-    exact = {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}
-    if deg in exact:
-        return exact[deg]
-    r = math.radians(deg)
-    return math.cos(r), math.sin(r)
-
-
-def _ring(elems, *, side, resn, kekule=True, center=(0.0, 0.0, 0.0), radius=1.39, first=100):
-    """Return a planar ring in the xy plane (normal +z), Kekule bonded unless ``kekule`` is false.
-
-    ``elems`` gives each vertex's element; bonds alternate 2, 1 round the ring from vertex 0 (six
-    atoms), or follow the thiazole pattern for five.
-    """
-    n = len(elems)
-    atoms = [
-        atom(
-            first + k,
-            e,
-            (
-                center[0] + radius * _cs(360.0 * k / n)[0],
-                center[1] + radius * _cs(360.0 * k / n)[1],
-                center[2],
-            ),
-            side=side,
-            name=f"{e}{k}",
-            resn=resn,
-        )
-        for k, e in enumerate(elems)
-    ]
-    orders = [2 if k % 2 == 0 else 1 for k in range(n)] if n == 6 else [1, 2, 1, 2, 1]
-    for k in range(n):
-        bond(atoms, k, (k + 1) % n, orders[k] if kekule else 1)
-    return atoms
-
-
-def _structure(atoms):
-    m = load_script()
-    s = m.Structure(atoms)
-    return m, s, m.Grid(s.side(1) + s.side(2))
-
-
 # ---------------------------------------------------------------- electron-poor rings
 
 
@@ -79,12 +43,12 @@ def _poor(atoms):
 
 
 def test_is_electron_poor_by_pyridine_n_and_fluorines():
-    assert _poor(_ring(["N", "C", "C", "C", "C", "C"], side=2, resn="LIG"))
-    assert not _poor(_ring(["C"] * 6, side=2, resn="PHE"))
+    assert _poor(planar_ring(["N", "C", "C", "C", "C", "C"], side=2, resn="LIG"))
+    assert not _poor(planar_ring(["C"] * 6, side=2, resn="PHE"))
     # An order-less pyridine counts the same: the N carries no H.
-    assert _poor(_ring(["N", "C", "C", "C", "C", "C"], side=2, resn="LIG", kekule=False))
+    assert _poor(planar_ring(["N", "C", "C", "C", "C", "C"], side=2, resn="LIG", kekule=False))
     for count, expected in ((1, False), (2, True)):
-        ring = _ring(["C"] * 6, side=2, resn="LIG")
+        ring = planar_ring(["C"] * 6, side=2, resn="LIG")
         extra = []
         for k in range(count):
             f = atom(200 + k, "F", (3.0 * (k + 1), 0.0, 0.0), side=2, name=f"F{k}", resn="LIG")
@@ -97,7 +61,7 @@ def test_is_electron_poor_by_pyridine_n_and_fluorines():
 
 def test_is_electron_poor_excludes_a_pyrrole_type_n():
     # A ring N that carries a third (heavy) neighbour is not pyridine-type.
-    atoms = _ring(["N", "C", "C", "C", "C", "C"], side=2, resn="LIG")
+    atoms = planar_ring(["N", "C", "C", "C", "C", "C"], side=2, resn="LIG")
     atoms.append(atom(300, "C", (-2.6, 0.0, 0.0), side=2, name="CM", resn="LIG"))
     bond(atoms, 0, 6)
     assert not _poor(atoms)
@@ -116,12 +80,12 @@ def chalcogen_contact(
     its carbon.
     """
     m = load_script()
-    ring = _ring(["S", "C", ring_n, "C", "C"], side=s_side, resn="LIG", radius=1.25)
+    ring = planar_ring(["S", "C", ring_n, "C", "C"], side=s_side, resn="LIG", radius=1.25)
     ring[2].formal_charge = n_charge
     s_pos, c_pos = ring[0].coord, ring[via].coord
     u = m.sub(s_pos, c_pos)
     u = m.scale(u, 1.0 / m.norm(u))
-    cos_a, sin_a = _cs(180.0 - csa)
+    cos_a, sin_a = exact_cos_sin(180.0 - csa)
     w = m.add(m.scale(u, cos_a), (0.0, 0.0, sin_a))
     a_pos = m.add(s_pos, m.scale(w, d))
     acc = atom(10, acceptor, a_pos, side=3 - s_side, name=acceptor, resn="ACC")
@@ -134,7 +98,7 @@ def chalcogen_contact(
         sub = atom(12, n_substituent, (n_pos[0] * 1.8, n_pos[1] * 1.8, -1.0), side=s_side, name="SUB", resn="LIG")
         atoms.append(sub)
         bond(atoms, 2, len(atoms) - 1)
-    return (m, *_structure(atoms)[1:], atoms)
+    return (m, *structure_and_grid(atoms)[1:], atoms)
 
 
 def _chal_rows(**kwargs):
@@ -240,37 +204,6 @@ def test_chalcogen_just_past_the_outer_edges_and_the_180_inclusion():
 # ---------------------------------------------------------------- amide-pi
 
 
-def amide_contact(*, perp=3.5, plane=10.0, offset=1.0, amide_side=1, carbonyl_n=True):
-    """Build a Phe ring at the origin (xy plane, side ``3 - amide_side``) and a C(=O)-N amide over it.
-
-    The amide centroid (O, C, N) is ``perp`` above the ring plane and ``offset`` along x; the amide plane
-    is tilted ``plane`` degrees about y. Returns module, structure, grid, atoms ordered ring (6), C, O, N, CA.
-    """
-    m = load_script()
-    ring = _ring(["C"] * 6, side=3 - amide_side, resn="PHE")
-    cos_t, sin_t = _cs(plane)
-    e1, e2 = (cos_t, 0.0, -sin_t), (0.0, 1.0, 0.0)
-    plane_pts = {"C": (0.0, 0.0), "O": (1.23, 0.0), "N": (-0.665, 1.152), "CA": (-0.76, -1.316)}
-    gx = (plane_pts["C"][0] + plane_pts["O"][0] + plane_pts["N"][0]) / 3.0
-    gy = (plane_pts["C"][1] + plane_pts["O"][1] + plane_pts["N"][1]) / 3.0
-    target = (offset, 0.0, perp)
-
-    def place(name):
-        x, y = plane_pts[name][0] - gx, plane_pts[name][1] - gy
-        return tuple(target[i] + x * e1[i] + y * e2[i] for i in range(3))
-
-    sides = {"C": amide_side, "O": amide_side, "N": amide_side, "CA": 0}
-    atoms = [*ring]
-    for k, name in enumerate(("C", "O", "N", "CA")):
-        atoms.append(atom(20 + k, name[0], place(name), side=sides[name], name=name, resn="GLY", resi="5"))
-    bond(atoms, 6, 7, 2)
-    bond(atoms, 6, 8, 1)
-    bond(atoms, 6, 9, 1)
-    if not carbonyl_n:
-        atoms[8].elem = "C"
-    return (m, *_structure(atoms)[1:], atoms)
-
-
 def _amide_rows(**kwargs):
     m, s, grid, _atoms = amide_contact(**kwargs)
     return m.detect_amide_pi(s, grid)
@@ -356,8 +289,8 @@ def test_amide_pi_just_past_the_outer_edges():
 def sulfur_contact(*, d=3.8, angle=10.0, thioether=False, s_side=1):
     """Build a Phe ring at the origin (normal +z) and a Cys SG (or a Met SD) at ``d`` and ``angle`` from the normal."""
     m = load_script()
-    ring = _ring(["C"] * 6, side=3 - s_side, resn="PHE")
-    cos_a, sin_a = _cs(angle)
+    ring = planar_ring(["C"] * 6, side=3 - s_side, resn="PHE")
+    cos_a, sin_a = exact_cos_sin(angle)
     out = (sin_a, 0.0, cos_a)
     s_pos = m.scale(out, d)
     name = "SD" if thioether else "SG"
@@ -372,7 +305,7 @@ def sulfur_contact(*, d=3.8, angle=10.0, thioether=False, s_side=1):
             atom(22, "C", m.add(s_pos, m.scale((0.0, 1.0, 0.0), 1.8)), side=s_side, name="CE", resn="MET", resi="9")
         )
         bond(atoms, 6, 8)
-    return (m, *_structure(atoms)[1:], atoms)
+    return (m, *structure_and_grid(atoms)[1:], atoms)
 
 
 def _sulfur_rows(**kwargs):
@@ -455,8 +388,8 @@ def anion_contact(
     atoms ordered ring (5 or 6), carboxylate C, O (charged), O, CB.
     """
     m = load_script()
-    ring = _ring(list(ring_elems), side=3 - anion_side, resn="LIG")
-    cos_a, sin_a = _cs(angle)
+    ring = planar_ring(list(ring_elems), side=3 - anion_side, resn="LIG")
+    cos_a, sin_a = exact_cos_sin(angle)
     t = (d * sin_a, 0.0, d * cos_a)
     parts = [
         ("C", (0.0, 0.7, 0.0), 0),
@@ -477,7 +410,7 @@ def anion_contact(
     bond(atoms, n, n + 1, 1)
     bond(atoms, n, n + 2, 2)
     bond(atoms, n, n + 3)
-    return (m, *_structure(atoms)[1:], atoms)
+    return (m, *structure_and_grid(atoms)[1:], atoms)
 
 
 def _anion_rows(**kwargs):

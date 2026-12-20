@@ -1,9 +1,3 @@
-# 2026-12-20: Sibling test-module import
-
-`tests/unit/test_interactions_adapter.py` imports `amide_contact` from the sibling test module `test_interactions_sigma_pi`. A shared helper in `tests/support/` would decouple the two modules.
-
-Source: [docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md](docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md), Task 14 of plan 2026-12-19-styling-backlog
-
 # 2026-12-20: Stub selection added by hand in the named-surface ESP test
 
 `test_esp_on_a_named_surface` adds the yrb selection on `pocket_surf` to the stub by hand. A stub-level fallback would serve later named-surface tests.
@@ -45,3 +39,9 @@ Source: [docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md](docs/hyper
 The single-call bond restore is tested with unset recorded originals and an extra bond holding a value, but not with explicit uniform originals and an unset extra bond, where the repair must unset it again. A real-PyMOL check passed; a parametrized unit case would pin it.
 
 Source: [docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md](docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md), Task 16 of plan 2026-12-19-styling-backlog
+
+# 2026-12-20: Other sibling test-module imports
+
+Eight imports still reach into sibling test modules: `Lister`, `live` and `sid` from `test_selection` in `tests/unit/test_selection_claims.py:8`; in `tests/unit/test_interactions_water_clash.py:4-9`, `halogen_pair` from `test_interactions_aromatic`, `_two_hydroxyls` from `test_interactions_hydrogens`, `_site` from `test_interactions_metal`, `_salt_edge_structure` from `test_interactions_polar`, `chalcogen_contact` from `test_interactions_sigma_pi`, and `carbonyl_contact` and `ch_acceptor` from `test_interactions_weak`; and `DATA` and `probe` from `test_live_interactions` in `tests/live/test_live_pymol_api.py:6`. Helpers in `tests/support/` would decouple these modules.
+
+Source: docs/hyperpowers/plans/2026-12-20-backlog-cleanup.md, Task 3
