@@ -1,15 +1,3 @@
-# 2026-12-20: Stub selection added by hand in the named-surface ESP test
-
-`test_esp_on_a_named_surface` adds the yrb selection on `pocket_surf` to the stub by hand. A stub-level fallback would serve later named-surface tests.
-
-Source: [docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md](docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md), Task 2 of plan 2026-12-19-styling-backlog
-
-# 2026-12-20: add_atoms on an empty object
-
-`tests/support/styling.py` `add_atoms` raises a bare `ValueError` from `max()` on an object with no atoms, and copies fields from the last existing atom.
-
-Source: [docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md](docs/hyperpowers/specs/2026-12-19-styling-backlog-design.md), Task 6 of plan 2026-12-19-styling-backlog
-
 # 2026-12-20: Tests for notes under quiet and first-touch rollback
 
 No test checks that `style_reset`/`style_clear` notes still print under `quiet=1`, and none checks that the first-touch drop note stays silent when the transaction rolls back.

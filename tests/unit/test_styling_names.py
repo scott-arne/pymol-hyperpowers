@@ -93,6 +93,24 @@ def test_h_add_on_a_surface_copy_keeps_it_owned(monkeypatch):
     assert "m_surf" not in stub.objects
 
 
+def test_stub_add_atoms_on_an_empty_object_says_so(monkeypatch):
+    _m, stub = setup(monkeypatch, objects={"e": "object:molecule"})
+    with pytest.raises(ValueError, match="add_atoms: e has no atoms to attach hydrogens to"):
+        stub.add_atoms("e", 2)
+
+
+def test_stub_add_atoms_copies_the_highest_index_atom(monkeypatch):
+    first, second = two_atoms("m")
+    # IDs apart from indices, so that numbering from the wrong maximum shows.
+    first, second = {**first, "ID": 10}, {**second, "ID": 20, "resi": "2"}
+    _m, stub = setup(monkeypatch, objects={"m": "object:molecule"}, atoms=[second, first])  # out of index order
+    stub.add_atoms("m", 2)
+    added = [a for a in stub.atoms if a["model"] == "m" and a["elem"] == "H"]
+    assert [(a["index"], a["ID"], a["name"]) for a in added] == [(3, 21, "H3"), (4, 22, "H4")]
+    assert {a["resi"] for a in added} == {"2"}
+    assert all(not a["p"].all for a in added)
+
+
 def test_atoms_with_another_token_make_an_output_foreign(monkeypatch):
     m, stub, _ = owned_surface(monkeypatch)
     first_atom(stub, "m_surf")["p"].hp_st_owner = "another"

@@ -88,6 +88,7 @@ class _SettingReader:
 _REP_BITS = {"spheres": 1 << 1, "everything": 0xFFFFFFFF}
 
 _INDEX_FILTER = re.compile(r"^(?P<base>.+?) and (?P<field>index|id) (?P<values>\d+(?:\+\d+)*)$")
+_POLAR_CARBONS = re.compile(r"^\((?P<obj>[^()]+)\) and elem C and neighbor \(\((?P=obj)\) and elem N\+O\)$")
 _ATOM_FILTER = re.compile(r"^(?P<base>.+) and (?P<field>chain|elem) (?P<value>\S+)$")
 
 
@@ -130,6 +131,7 @@ class StubCmd:
     - ``selections``: selection text, without outer parentheses, to a list of ``(model, index)``.
       Besides these, an object name selects its atoms, ``all`` selects every atom, ``A or B`` joins two
       selections, and ``A and index i+j`` or ``A and id i+j`` narrows one, the forms the script builds;
+      ``(O) and elem C and neighbor ((O) and elem N+O)`` is computed from ``bonds`` unless listed;
       anything else raises ``CmdException("Invalid selection")``. ``select`` adds a named selection.
       ``get_legal_name`` returns every name unchanged; a test may assign its own rule.
     - ``view`` (18 floats), ``state`` (the current state), and ``_pymol.session``, PyMOL's session
@@ -199,12 +201,27 @@ class StubCmd:
 
     # Selections
 
+    def _polar_carbons(self, obj):
+        """Return the carbons of ``obj`` bonded to an N or O atom of ``obj``, in atom order."""
+        elem_by_id = {a["ID"]: a["elem"] for a in self.atoms if a["model"] == obj}
+        polar_ids = set()
+        for model, id1, id2, _order in self.bonds:
+            if model != obj:
+                continue
+            for carbon, other in ((id1, id2), (id2, id1)):
+                if elem_by_id.get(carbon) == "C" and elem_by_id.get(other) in ("N", "O"):
+                    polar_ids.add(carbon)
+        return [(a["model"], a["index"]) for a in self.atoms if a["model"] == obj and a["ID"] in polar_ids]
+
     def _resolve(self, selection):
         text = str(selection).strip()
         while text.startswith("(") and text.endswith(")") and self._balanced(text[1:-1]):
             text = text[1:-1].strip()
         if text in self.selections:
             return list(self.selections[text])
+        polar = _POLAR_CARBONS.match(text)
+        if polar:
+            return self._polar_carbons(polar["obj"])
         if text == "all":
             return [(a["model"], a["index"]) for a in self.atoms]
         if text in self.objects:
@@ -731,12 +748,20 @@ class StubCmd:
     # Test helpers, not cmd methods
 
     def add_atoms(self, obj, n):
-        """Append ``n`` hydrogens to ``obj`` with empty properties, as ``h_add`` would, copying its last atom."""
+        """Append ``n`` hydrogens to ``obj`` with empty properties, as ``h_add`` would.
+
+        Every field but ``p`` is copied from the atom with the highest ``index``; indices and IDs continue
+        from the object's highest ``index`` and ``ID``.
+        """
         own = [a for a in self.atoms if a["model"] == obj]
-        last = max(a["index"] for a in own)
-        for i in range(last + 1, last + 1 + n):
-            atom = {k: v for k, v in own[-1].items() if k != "p"}
-            atom.update(index=i, ID=i, elem="H", name=f"H{i}", p=AtomProperties())
+        if not own:
+            raise ValueError(f"add_atoms: {obj} has no atoms to attach hydrogens to")
+        template = max(own, key=lambda a: a["index"])
+        last_id = max(a["ID"] for a in own)
+        for i in range(1, n + 1):
+            index = template["index"] + i
+            atom = {k: v for k, v in template.items() if k != "p"}
+            atom.update(index=index, ID=last_id + i, elem="H", name=f"H{index}", p=AtomProperties())
             self.atoms.append(atom)
 
     # Calls the stub only records: they change nothing the script reads back.

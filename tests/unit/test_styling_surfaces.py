@@ -10,7 +10,7 @@ from typing import ClassVar
 
 import pytest
 
-from support.styling import StubCmd, install_stub, load_script
+from support.styling import StubCmd, install_stub, load_script, setup
 
 POLYMER = "(m) and polymer and not hydro"
 APBS_DATA = Path(__file__).resolve().parents[1] / "data" / "apbs"
@@ -69,8 +69,6 @@ def surface_stub(monkeypatch, *, maps=None, foreign_surf=False, second_molecule=
         objects[n] = "object:molecule"
         atoms += [_atom(n, 1, "C", "CB", "ALA"), _atom(n, 2, "N", "N", "GLY")]
         selections[f"({n}) and polymer and not hydro"] = [(n, 1), (n, 2)]
-        for copy_name in (f"{n}_surf", "shared_surf"):  # the second is the name the tests pass as ``name=``
-            selections[f"({copy_name}) and elem C and neighbor (({copy_name}) and elem N+O)"] = []
     stub = StubCmd(atoms=atoms, objects=objects, selections=selections)
     install_stub(monkeypatch, stub)
     return load_script(), stub
@@ -642,7 +640,6 @@ def test_esp_colours_a_carved_surface_and_keeps_the_carve(monkeypatch):
 
 def test_esp_on_a_named_surface(monkeypatch):
     m, stub = surface_stub(monkeypatch, maps={"pot": "object:map"})
-    stub.selections["(pocket_surf) and elem C and neighbor ((pocket_surf) and elem N+O)"] = []
     m.style_surface("m", name="pocket")
     m.style_esp("m", source="map", map="pot", name="pocket")
     assert "pocket_esp_ramp" in stub.objects
@@ -984,3 +981,29 @@ def test_a_failed_switch_keeps_the_old_destination_baseline(monkeypatch):
     assert m.read_record(stub)["objects"]["m_esp_iso"] == baseline
     m.style_reset(quiet="1")
     assert "m_esp_iso" not in stub.objects
+
+
+POLAR_S = "(s) and elem C and neighbor ((s) and elem N+O)"
+
+
+def _polar_stub(monkeypatch):
+    atoms = [
+        _atom("s", 1, "C", "C1", "LIG"),
+        _atom("s", 2, "O", "O2", "LIG"),
+        _atom("s", 3, "C", "C3", "LIG"),
+        _atom("s", 4, "N", "N4", "LIG"),
+        _atom("s", 5, "C", "C5", "LIG"),
+    ]
+    bonds = {("s", 1, 2, 1), ("s", 3, 5, 1), ("s", 4, 5, 1)}
+    return setup(monkeypatch, objects={"s": "object:molecule"}, atoms=atoms, bonds=bonds)
+
+
+def test_stub_finds_polar_carbons_from_bonds(monkeypatch):
+    _m, stub = _polar_stub(monkeypatch)
+    assert stub.index(POLAR_S) == [("s", 1), ("s", 5)]
+
+
+def test_stub_prefers_an_explicit_polar_selection(monkeypatch):
+    _m, stub = _polar_stub(monkeypatch)
+    stub.selections[POLAR_S] = [("s", 3)]
+    assert stub.index(POLAR_S) == [("s", 3)]
