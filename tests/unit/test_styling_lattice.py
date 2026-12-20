@@ -453,3 +453,49 @@ def test_a_failure_after_symexp_rolls_everything_back(monkeypatch):
     with pytest.raises(m.CmdException, match="injected disable"):
         m.style_lattice("1ubq")
     assert _snapshot(stub) == before
+
+
+def _mates_of(stub, base):
+    return sorted(n for n in stub.objects if n.startswith(f"{base}_m"))
+
+
+def test_two_names_keep_two_lattices(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    m.style_lattice("1ubq")
+    m.style_lattice("1ubq", name="alt")
+    assert {"1ubq_mates", "alt_mates"} <= set(stub.objects)
+    assert len(_mates_of(stub, "1ubq")) == 3
+    assert len(_mates_of(stub, "alt")) == 3
+    owned = m.read_record(stub)["owned"]
+    assert owned["1ubq_mates"]["command"] == "style_lattice"
+    assert owned["alt_mates"]["command"] == "style_lattice@alt"
+
+
+def test_rerun_under_one_name_replaces_only_its_mates(monkeypatch):
+    m, stub, _frames, _result = _interface(monkeypatch, name="alt")
+    m.style_lattice("1ubq")
+    plain = _mates_of(stub, "1ubq")
+    alt_mates = _mates_of(stub, "alt")
+    m.style_lattice("1ubq", mode="interface", name="alt")
+    assert _mates_of(stub, "1ubq") == plain
+    assert _mates_of(stub, "alt") == alt_mates
+    assert {"alt_iface_asu", "alt_iface_mate"} <= set(stub.objects)
+    assert [n for n in stub.objects if n.startswith("_hp_st_")] == []
+
+
+def test_upgraded_named_lattice_reruns_by_name(monkeypatch):
+    m, stub = lattice_stub(monkeypatch)
+    m.style_lattice("1ubq")
+    m.style_lattice("1ubq", name="fig")
+    stored = stub._pymol.session.hp_styling
+    stored["version"] = 1
+    for entry in stored["owned"].values():
+        entry["command"] = "style_lattice"
+    plain = _mates_of(stub, "1ubq")
+    m.style_lattice("1ubq", name="fig")
+    owned = m.read_record(stub)["owned"]
+    assert owned["fig_mates"]["command"] == "style_lattice@fig"
+    assert owned["1ubq_mates"]["command"] == "style_lattice"
+    assert _mates_of(stub, "1ubq") == plain
+    assert len(_mates_of(stub, "fig")) == 3
+    assert [n for n in stub.objects if n.startswith("_hp_st_")] == []
