@@ -3156,14 +3156,45 @@ def test_write_table_classifies_with_lstat(monkeypatch, tmp_path):
     assert target.read_text(encoding="utf-8") == "table"
 
 
+def _model_from(atoms, extra=()):
+    """Turn built test atoms (plus ``extra`` model atoms) into a stub model, keeping their bonds."""
+    index = {a.key: i for i, a in enumerate(atoms)}
+    model_atoms = [
+        _model_atom(a.key[1], a.elem, a.name, list(a.coord), resn=a.resn, resi=a.resi, chain=a.chain) for a in atoms
+    ]
+    bonds = [
+        SimpleNamespace(index=[index[a.key], index[k]], order=o) for a in atoms for k, o in a.neighbors if a.key < k
+    ]
+    return SimpleNamespace(atom=[*model_atoms, *extra], bond=bonds)
+
+
 def test_prefixes_on_ring_charged_group_and_amide_labels():
-    m, s, grid, atoms = amide_contact()
-    for a in atoms:
-        a.label_prefix = "1ubq_m01000000"
-    ring = m.Ring(tuple(atoms[:6]), (0.0, 0.0, 0.0), (0.0, 0.0, 1.0))
-    assert ring.label() == "1ubq_m01000000:A/PHE 1/ring6"
-    group = m.ChargedGroup(atoms=(atoms[6],), charge=1, center=(0.0, 0.0, 0.0), heteroatoms=())
-    assert group.label() == "1ubq_m01000000:A/GLY 5/+"
+    # The ring sits in one object and the amide in another, each side with its own Lys NZ.
+    m, _s, _grid, atoms = amide_contact()
+    ring, amide = atoms[:6], atoms[6:]
+    one, two = "1ubq", "1ubq_m01000000"
+    lys1 = _model_atom(900, "N", "NZ", [20.0, 0.0, 0.0], resn="LYS", resi="6", charge=1)
+    lys2 = _model_atom(901, "N", "NZ", [-20.0, 0.0, 0.0], resn="LYS", resi="7", charge=1)
+    index_sets = {
+        "(lig)": [(two, a.key[1]) for a in amide] + [(two, 901)],
+        "(site)": [(one, a.key[1]) for a in ring] + [(one, 900)],
+        "end:polymer.protein": [],
+        "end:solvent": [],
+    }
+    stub = _TwoObjectCmd({one: _model_from(ring, [lys1]), two: _model_from(amide, [lys2])}, index_sets=index_sets)
+    s = m.read_structure(stub, "lig", "site", ["amide_pi"], 1)
+    grid = m.Grid(s.side(1) + s.side(2))
+
+    (ring_obj,) = m.perception_rings(s)
+    assert ring_obj.label().startswith(f"{one}:")
+    (group1,) = m.charged_groups(s, 1)
+    (group2,) = m.charged_groups(s, 2)
+    assert group1.label() == f"{two}:A/LYS 7/+"
+    assert group2.label() == f"{one}:A/LYS 6/+"
     (row,) = m.detect_amide_pi(s, grid)
-    assert row.end1.label == "1ubq_m01000000:A/GLY 5/amide"
-    assert all(label.startswith("1ubq_m01000000:") for label in (*row.atoms1, *row.atoms2))
+    assert row.end1.label == f"{two}:A/GLY 5/amide"
+    assert all(label.startswith(f"{two}:") for label in row.atoms1)
+    assert all(label.startswith(f"{one}:") for label in row.atoms2)
+    table = m.format_table([row], {0: "obj"}, [], s)
+    assert f"{two}:A/GLY 5/N" in table
+    assert f"{one}:A/PHE 1/ring6" in table
