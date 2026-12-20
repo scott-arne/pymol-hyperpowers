@@ -1335,5 +1335,6 @@ def test_two_named_surfaces_coexist_and_reset(tmp_path: Path) -> None:
     r = probe(tmp_path, BODY_TWO_SURFACES, timeout=300)
     assert "1m17_surf" in r["before"], r
     assert "pocket_surf" in r["before"], r
+    assert "pocket_carve" in r["before"], r
     for name in ("1m17_surf", "pocket_surf", "pocket_carve"):
         assert name not in r["after"], r
