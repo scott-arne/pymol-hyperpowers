@@ -47,10 +47,11 @@ def bench_set_bonds() -> None:
     def work() -> None:
         with Transaction(cmd) as tx:
             tx.set_bonds("stick_radius", 0.15, "big and polymer")
+        # The reset is part of the timed work, as the brief specifies, and it
+        # returns each run to the same starting state.
+        style_reset(quiet="1")
 
-    # Reset between runs so each one sees the same starting state.
-    seconds = median_seconds(work, setup=lambda: style_reset(quiet="1"))
-    style_reset(quiet="1")
+    seconds = median_seconds(work)
     print(f"set_bonds: median {seconds:.3f} s over {RUNS} runs ({n_bonds} bonds)")
 
 
