@@ -71,7 +71,7 @@ Six skills, in `skills/`, tell an agent how to make publication figures in PyMOL
 - `styling-lattices`: crystal packing, symmetry mates, the unit cell and the interfaces between molecules of a lattice.
 - `styling-illustrative`: graphical abstracts, TOC graphics, Goodsell and toon looks, and large assemblies drawn as spheres or surfaces.
 
-A rerun under a different `name=` keeps the earlier output, so one object can carry two surfaces.
+A styling command rerun under a different `name=` keeps its earlier output, so one object can carry two surfaces.
 
 The shared script is `skills/styling-core/scripts/pymol_styling.py`. It runs inside PyMOL (`run <path>`), and the other styling skills load it from there. Like the other skills, these are not part of the Python package, and the Claude Code plugin carries them. For Codex and Antigravity, link each skill directory:
 
