@@ -144,7 +144,7 @@ def amide_contact(
     gy = (plane_pts["C"][1] + plane_pts["O"][1] + plane_pts["N"][1]) / 3.0
     target = (offset, 0.0, perp)
 
-    def place(name):
+    def place(name: str) -> tuple[float, ...]:
         x, y = plane_pts[name][0] - gx, plane_pts[name][1] - gy
         return tuple(target[i] + x * e1[i] + y * e2[i] for i in range(3))
 
