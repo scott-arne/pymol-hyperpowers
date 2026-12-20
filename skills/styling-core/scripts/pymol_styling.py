@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
     from types import TracebackType
 
 try:
@@ -294,15 +294,47 @@ def define_colours(cmd: Any) -> None:  # noqa: ANN401  # the real cmd module and
 def parse_switch(value: object, name: str) -> bool:
     """Read a 0/1 command argument.
 
-    :param value: ``0``, ``1``, ``"0"`` or ``"1"``.
+    :param value: ``True``, ``False``, ``0``, ``1``, ``"0"`` or ``"1"``.
     :param name: Argument name, for the error message.
     :returns: The flag.
     :raises CmdException: When the value is anything else.
     """
+    if isinstance(value, bool):
+        return value
     text = str(value).strip()
     if text not in ("0", "1"):
         raise CmdException(f"{name} must be 0 or 1, not {value!r}")
     return text == "1"
+
+
+def average_rgba(np: Any, stack: Any) -> Any:  # noqa: ANN401  # numpy is only importable inside PyMOL
+    """Average blur frames with the colour of each pixel weighted by its alpha.
+
+    A plain mean would pull the colour of an edge pixel towards the black that PyMOL stores
+    under fully transparent pixels.
+
+    :param np: The numpy module, passed in because it is only available inside PyMOL.
+    :param stack: Iterable of ``(h, w, 4)`` float RGBA frames with values from 0 to 255, consumed once so
+        that only one frame is alive at a time. An ``(n, h, w, 4)`` array also works.
+    :returns: The ``(h, w, 4)`` uint8 image.
+    :raises ValueError: When ``stack`` holds no frames.
+    """
+    alpha_sum = weighted = None
+    count = 0
+    for frame in stack:
+        alpha = frame[..., 3:4]
+        if alpha_sum is None:
+            alpha_sum = alpha.astype(np.float64)
+            weighted = frame[..., :3] * alpha
+        else:
+            alpha_sum += alpha
+            weighted += frame[..., :3] * alpha
+        count += 1
+    if alpha_sum is None or weighted is None:
+        raise ValueError("average_rgba needs at least one frame")
+    colour = np.divide(weighted, alpha_sum, out=np.zeros_like(weighted), where=alpha_sum > 0)
+    image = np.concatenate([colour, alpha_sum / count], axis=-1)
+    return np.rint(image).astype(np.uint8)
 
 
 def parse_number(value: object, name: str, low: float | None = None, high: float | None = None) -> float:
@@ -2236,12 +2268,12 @@ def style_blur(  # noqa: PLR0917  # PyMOL passes command arguments positionally
         import numpy as np
         from PIL import Image
 
-        total: Any = None
-        for frame in frames:
-            with Image.open(frame) as image:
-                pixels = np.asarray(image.convert("RGBA"), dtype=np.float32)
-            total = pixels if total is None else total + pixels
-        Image.fromarray(np.rint(total / len(frames)).astype(np.uint8)).save(out)
+        def load_frames() -> Iterator[Any]:
+            for frame in frames:
+                with Image.open(frame) as image:
+                    yield np.asarray(image.convert("RGBA"), dtype=np.float32)
+
+        Image.fromarray(average_rgba(np, load_frames())).save(out)
     finally:
         cmd.set_view(original)
         _write_global(cmd, "light", light)

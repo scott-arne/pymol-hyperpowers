@@ -573,8 +573,8 @@ def test_reframe_for_a_square_render_after_complex(tmp_path: Path) -> None:
     assert r["returned"] == r["size"]
     assert r["reported"] == pytest.approx(r["recomputed"], abs=1e-6)
     # The flap backbone lies over MK1, so the cartoon turns transparent.
-    assert r["complex_covered"] > 0.30, r
-    assert r["complex_transparency"] == 0.35, r
+    # Follow the auto-transparency rule instead of pinning 1HSG's coverage (0.367) against its 0.30 limit.
+    assert r["complex_transparency"] == (0.35 if r["complex_covered"] > 0.30 else 0.0), r
     # The re-frame turns to the same view and leaves the transparency style_complex chose.
     assert r["rotation_after"] == pytest.approx(r["rotation"], abs=1e-4)
     assert r["transparency"] == pytest.approx(r["complex_transparency"])
@@ -630,6 +630,35 @@ def test_blur_writes_restores_and_stops_early(tmp_path: Path) -> None:
     assert r["light_restored"]
     assert not r["late_written"]
     assert r["frames_left"] == []
+
+
+BODY_AVERAGE_RGBA = """
+import numpy as np
+
+red = np.array([[[255, 0, 0, 255], [0, 0, 0, 0]]], dtype=np.float32)
+black = np.array([[[0, 0, 0, 0], [0, 0, 0, 0]]], dtype=np.float32)
+emit(G["average_rgba"](np, np.stack([red, black])).tolist())
+"""
+
+
+def test_average_rgba_weights_colour_by_alpha(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_AVERAGE_RGBA)
+    # Alpha is the plain mean, rint(127.5) = 128; colour ignores the transparent frame's black.
+    assert r == [[[255, 0, 0, 128], [0, 0, 0, 0]]]
+
+
+BODY_AVERAGE_RGBA_STREAM = """
+import numpy as np
+
+red = np.array([[[255, 0, 0, 255], [0, 0, 0, 0]]], dtype=np.float32)
+black = np.array([[[0, 0, 0, 0], [0, 0, 0, 0]]], dtype=np.float32)
+emit(G["average_rgba"](np, (frame for frame in (red, black))).tolist())
+"""
+
+
+def test_average_rgba_accepts_a_one_pass_generator(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_AVERAGE_RGBA_STREAM)
+    assert r == [[[255, 0, 0, 128], [0, 0, 0, 0]]]
 
 
 # --- Restoring a styled complex -------------------------------------------------------------------

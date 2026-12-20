@@ -91,6 +91,12 @@ def test_parse_switch(value, expected):
     assert load_script().parse_switch(value, "ortho") is expected
 
 
+def test_parse_switch_accepts_bools():
+    m = load_script()
+    assert m.parse_switch(True, "x") is True
+    assert m.parse_switch(False, "x") is False
+
+
 def test_parse_errors_name_the_argument():
     m = load_script()
     with pytest.raises(m.CmdException, match="ortho"):

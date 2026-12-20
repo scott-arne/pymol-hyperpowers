@@ -1,9 +1,3 @@
-# 2026-12-19: parse_switch rejects Python bools
-
-`parse_switch` in `skills/styling-core/scripts/pymol_styling.py` accepts only string flags, so a Python caller passing `True` or `False` gets a refusal. Every internal caller passes strings today.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 1 of plan 2026-12-17-styling-skills
-
 # 2026-12-19: Tests for parse_number ranges and parse_choice casing
 
 No unit test covers `parse_number` accepting values inside its range or `parse_choice` matching choices case-insensitively.
@@ -46,12 +40,6 @@ The framing `rotate_xy` unit test derives part of its expectation from the code 
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 5 of plan 2026-12-17-styling-skills
 
-# 2026-12-19: Focal blur averages alpha as a colour channel
-
-`style_blur` averages the alpha channel the same way as colour, which can darken edges of frames with transparent backgrounds.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 6 of plan 2026-12-17-styling-skills
-
 # 2026-12-19: __class__() hack in the complex tests
 
 `tests/unit/test_styling_complex.py` builds a stub variant with a `__class__()` call rather than a named fixture.
@@ -63,12 +51,6 @@ Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperp
 No unit test covers `note_on_screen` replacing an owner's colours or `style_grid chains=1`.
 
 Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 7 of plan 2026-12-17-styling-skills
-
-# 2026-12-19: 1HSG coverage live assertion is close to its limit
-
-The live 1HSG `style_complex` test relies on ligand coverage 0.367 against the 0.30 auto-transparency limit, so a framing change could flip it.
-
-Source: [docs/hyperpowers/specs/2026-12-17-styling-skills-design.md](docs/hyperpowers/specs/2026-12-17-styling-skills-design.md), Task 9 of plan 2026-12-17-styling-skills
 
 # 2026-12-19: Palette-order fixture with a ligand-only chain
 
