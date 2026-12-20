@@ -586,6 +586,39 @@ def test_reframe_for_a_square_render_after_complex(tmp_path: Path) -> None:
     assert all(-1.0 <= v <= 1201.0 for corner in r["buffer_box"] for v in corner), r["buffer_box"]
 
 
+BODY_FORCED_COVER = """
+cmd.load(HSG, "hsg")
+prep("MK1")
+cmd.viewport(900, 600)
+style_scene(quiet="1")
+before = float(cmd.get("cartoon_transparency", "hsg"))
+# Coverage well above the 0.30 limit whatever the framing, so the transparent path always runs.
+G["ligand_coverage"] = lambda cmd, ligand: 0.9
+result = style_complex("lig", quiet="1")
+chosen = float(cmd.get("cartoon_transparency", "hsg"))
+style_frame("lig", "site", width="1200", height="1200", quiet="1")
+after_frame = float(cmd.get("cartoon_transparency", "hsg"))
+style_reset(quiet="1")
+emit({
+    "covered": result["covered"],
+    "transparency": result["transparency"],
+    "before": before,
+    "chosen": chosen,
+    "after_frame": after_frame,
+    "after_reset": float(cmd.get("cartoon_transparency", "hsg")),
+})
+"""
+
+
+def test_complex_turns_the_cartoon_transparent_above_the_coverage_limit(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_FORCED_COVER, timeout=300)
+    assert r["covered"] == pytest.approx(0.9), r
+    assert r["transparency"] == pytest.approx(0.35), r
+    assert r["chosen"] == pytest.approx(0.35), r
+    assert r["after_frame"] == pytest.approx(0.35), r
+    assert r["after_reset"] == pytest.approx(r["before"]), r
+
+
 BODY_BLUR = """
 from PIL import Image
 
