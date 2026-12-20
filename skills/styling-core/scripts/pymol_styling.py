@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
     from types import TracebackType
 
 try:
@@ -314,14 +314,26 @@ def average_rgba(np: Any, stack: Any) -> Any:  # noqa: ANN401  # numpy is only i
     under fully transparent pixels.
 
     :param np: The numpy module, passed in because it is only available inside PyMOL.
-    :param stack: Float array of shape ``(n, h, w, 4)`` holding RGBA values from 0 to 255.
+    :param stack: Iterable of ``(h, w, 4)`` float RGBA frames with values from 0 to 255, consumed once so
+        that only one frame is alive at a time. An ``(n, h, w, 4)`` array also works.
     :returns: The ``(h, w, 4)`` uint8 image.
+    :raises ValueError: When ``stack`` holds no frames.
     """
-    alpha = stack[..., 3:4]
-    weight = alpha.sum(axis=0)
-    weighted = (stack[..., :3] * alpha).sum(axis=0)
-    colour = np.divide(weighted, weight, out=np.zeros_like(weighted), where=weight > 0)
-    image = np.concatenate([colour, alpha.mean(axis=0)], axis=-1)
+    alpha_sum = weighted = None
+    count = 0
+    for frame in stack:
+        alpha = frame[..., 3:4]
+        if alpha_sum is None:
+            alpha_sum = alpha.astype(np.float64)
+            weighted = frame[..., :3] * alpha
+        else:
+            alpha_sum += alpha
+            weighted += frame[..., :3] * alpha
+        count += 1
+    if alpha_sum is None or weighted is None:
+        raise ValueError("average_rgba needs at least one frame")
+    colour = np.divide(weighted, alpha_sum, out=np.zeros_like(weighted), where=alpha_sum > 0)
+    image = np.concatenate([colour, alpha_sum / count], axis=-1)
     return np.rint(image).astype(np.uint8)
 
 
@@ -2241,11 +2253,12 @@ def style_blur(  # noqa: PLR0917  # PyMOL passes command arguments positionally
         import numpy as np
         from PIL import Image
 
-        stack = []
-        for frame in frames:
-            with Image.open(frame) as image:
-                stack.append(np.asarray(image.convert("RGBA"), dtype=np.float32))
-        Image.fromarray(average_rgba(np, np.stack(stack))).save(out)
+        def load_frames() -> Iterator[Any]:
+            for frame in frames:
+                with Image.open(frame) as image:
+                    yield np.asarray(image.convert("RGBA"), dtype=np.float32)
+
+        Image.fromarray(average_rgba(np, load_frames())).save(out)
     finally:
         cmd.set_view(original)
         _write_global(cmd, "light", light)

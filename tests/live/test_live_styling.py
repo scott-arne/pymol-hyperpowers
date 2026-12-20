@@ -647,6 +647,20 @@ def test_average_rgba_weights_colour_by_alpha(tmp_path: Path) -> None:
     assert r == [[[255, 0, 0, 128], [0, 0, 0, 0]]]
 
 
+BODY_AVERAGE_RGBA_STREAM = """
+import numpy as np
+
+red = np.array([[[255, 0, 0, 255], [0, 0, 0, 0]]], dtype=np.float32)
+black = np.array([[[0, 0, 0, 0], [0, 0, 0, 0]]], dtype=np.float32)
+emit(G["average_rgba"](np, (frame for frame in (red, black))).tolist())
+"""
+
+
+def test_average_rgba_accepts_a_one_pass_generator(tmp_path: Path) -> None:
+    r = probe(tmp_path, BODY_AVERAGE_RGBA_STREAM)
+    assert r == [[[255, 0, 0, 128], [0, 0, 0, 0]]]
+
+
 # --- Restoring a styled complex -------------------------------------------------------------------
 
 BODY_RESTORE = """
