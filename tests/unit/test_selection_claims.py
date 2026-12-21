@@ -5,10 +5,10 @@ import textwrap
 import uuid
 
 import pytest
-from test_selection import Lister, live, sid
 
 from pymol_hyperpowers import claims, plugin
 from pymol_hyperpowers.selection import Selection, SelectionError, ambiguity_message
+from support.selection import Lister, live, sid
 
 
 def other_keeper(client="claude-code"):

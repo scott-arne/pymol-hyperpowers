@@ -2,8 +2,6 @@ import uuid
 
 import pytest
 
-from pymol_hyperpowers.client import SessionAddress
-from pymol_hyperpowers.registry import LiveSession
 from pymol_hyperpowers.selection import (
     NO_SESSIONS,
     Selection,
@@ -12,51 +10,7 @@ from pymol_hyperpowers.selection import (
     describe,
     started_clock,
 )
-
-REASON = "plugin speaks protocol 2, this server speaks 1; restart PyMOL so it loads the installed plugin"
-
-
-SESSION_IDS: dict[str, str] = {}
-
-
-def sid(name):
-    """A stable UUID4 session ID for ``name`` within the test run, the form the plugin gives."""
-    return SESSION_IDS.setdefault(name, str(uuid.uuid4()))
-
-
-def live(
-    name,
-    session_id=None,
-    *,
-    compatible=True,
-    objects=("1ubq",),
-    busy=False,
-    unreachable_reason=None,
-    started_at="2026-11-20T10:42:07.512Z",
-    version_note=None,
-):
-    address = SessionAddress(name, session_id or sid(name), "127.0.0.1", 1000, "token")
-    return LiveSession(
-        address,
-        started_at,
-        None if objects is None else list(objects),
-        busy,
-        unreachable_reason is None,
-        unreachable_reason,
-        compatible,
-        None if compatible else REASON,
-        "3.1.9",
-        "0.1.0",
-        version_note,
-    )
-
-
-class Lister:
-    def __init__(self, *sessions):
-        self.sessions = list(sessions)
-
-    def __call__(self):
-        return list(self.sessions)
+from support.selection import REASON, Lister, live
 
 
 def test_with_no_sessions_the_error_says_how_to_start_one():
