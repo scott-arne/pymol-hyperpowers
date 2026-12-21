@@ -569,3 +569,166 @@ def metal_site(
     atoms += metal_donor(kind, d, donor_side)
     atoms += list(extra)
     return m, m.Structure(atoms), m.Grid(atoms), atoms
+
+
+BONDI: dict[str, float] = {"CL": 1.75, "BR": 1.85, "I": 1.98, "N": 1.55, "O": 1.52, "S": 1.80}
+CH: float = 1.08  # The C-H length the script uses for virtual hydrogens.
+
+
+def halogen_pair(
+    *,
+    r: float = 0.9,
+    theta1: float = 170.0,
+    theta2: float = 120.0,
+    halogen: str = "Cl",
+    acceptor: str = "O",
+    d: float | None = None,
+    x_side: int = 1,
+    extra_b: float | None = None,
+) -> Built:
+    """Build C-X...A=B with X at the origin, A on +x, R_XB, the angles at X and A exact by construction.
+
+    ``d`` overrides the X...A distance (otherwise R_XB times the Bondi sum). ``extra_b`` adds a
+    second heavy neighbour of the acceptor at that angle. Returns module, structure, grid, atoms
+    ordered X, C, A, B[, B2].
+    """
+    m = load_script()
+    a_side = 3 - x_side
+    total = BONDI.get(halogen.upper(), 1.47) + BONDI[acceptor.upper()]
+    dd = d if d is not None else r * total
+    c1, s1 = exact_cos_sin(theta1)
+    atoms = [
+        atom(0, halogen, (0.0, 0.0, 0.0), side=x_side, name="X", resn="HAL"),
+        atom(1, "C", (1.75 * c1, 1.75 * s1, 0.0), side=x_side, name="C", resn="HAL"),
+        atom(2, acceptor, (dd, 0.0, 0.0), side=a_side, name="A", resn="ACC"),
+    ]
+    angles = [theta2] if extra_b is None else [theta2, extra_b]
+    for i, t in enumerate(angles):
+        c2, s2 = exact_cos_sin(t)
+        z = (-1) ** i
+        atoms.append(atom(3 + i, "C", (dd - 1.23 * c2, 0.0, z * 1.23 * s2), side=a_side, name=f"B{i}", resn="ACC"))
+    bond(atoms, 0, 1)
+    for i in range(len(angles)):
+        bond(atoms, 2, 3 + i, 2 if i == 0 else 1)
+    s = m.Structure(atoms)
+    return m, s, m.Grid(s.side(1) + s.side(2)), atoms
+
+
+def chalcogen_contact(
+    *,
+    d: float = 3.1,
+    csa: float = 160.0,
+    via: int = 1,
+    ring_n: str = "N",
+    s_side: int = 1,
+    acceptor_order: int = 2,
+    acceptor: str = "O",
+    n_substituent: str | None = None,
+    n_charge: int = 0,
+) -> Built:
+    """Build a thiazole S (atom 0) with an acceptor ``d`` from it at C-S...A angle ``csa`` to neighbour ``via``.
+
+    The acceptor leaves the extension of the S-C(via) bond out of the ring plane, so the other C neighbour
+    makes the smaller angle. Returns module, structure, grid, atoms ordered ring (S, C, X, C, C), acceptor,
+    its carbon.
+    """
+    m = load_script()
+    ring = planar_ring(["S", "C", ring_n, "C", "C"], side=s_side, resn="LIG", radius=1.25)
+    ring[2].formal_charge = n_charge
+    s_pos, c_pos = ring[0].coord, ring[via].coord
+    u = m.sub(s_pos, c_pos)
+    u = m.scale(u, 1.0 / m.norm(u))
+    cos_a, sin_a = exact_cos_sin(180.0 - csa)
+    w = m.add(m.scale(u, cos_a), (0.0, 0.0, sin_a))
+    a_pos = m.add(s_pos, m.scale(w, d))
+    acc = atom(10, acceptor, a_pos, side=3 - s_side, name=acceptor, resn="ACC")
+    carbon = atom(11, "C", m.add(a_pos, m.scale(w, 1.23)), side=0, name="CX", resn="ACC")
+    atoms = [*ring, acc, carbon]
+    bond(atoms, 5, 6, acceptor_order)
+    if n_substituent:
+        # Out of the ring plane, on the side away from the acceptor, so it never meets the contact.
+        n_pos = ring[2].coord
+        sub = atom(12, n_substituent, (n_pos[0] * 1.8, n_pos[1] * 1.8, -1.0), side=s_side, name="SUB", resn="LIG")
+        atoms.append(sub)
+        bond(atoms, 2, len(atoms) - 1)
+    return (m, *structure_and_grid(atoms)[1:], atoms)
+
+
+def ch_acceptor(
+    *,
+    h_a: float = 2.4,
+    cha: float = 150.0,
+    c_a: float | None = None,
+    aromatic: bool = True,
+    placed: bool = False,
+    acceptor_order: int = 2,
+    acceptor_side: int = 2,
+    mode: str = "auto",
+) -> Built:
+    """Build an aromatic C0-H with the acceptor O at ``h_a`` from H and the C-H...O angle ``cha``.
+
+    The ring lies in the xy plane with C0 at the origin and its H on +x; the acceptor is placed off the
+    ring plane, so no other ring H is near it. ``c_a`` overrides ``h_a`` by solving for the H...A
+    distance that gives that C...A distance at this angle. Returns module, structure, grid, atoms
+    ordered C0, ..., acceptor O, its carbon (and H when ``placed``).
+    """
+    m = load_script()
+    c_side = 3 - acceptor_side
+    if aromatic:
+        # Ring carbon k of radius 1.39 round a centre on -x puts C0 at the origin, its H on +x.
+        atoms = [
+            atom(
+                k,
+                "C",
+                (-1.39 + 1.39 * math.cos(math.radians(60.0 * k)), 1.39 * math.sin(math.radians(60.0 * k)), 0.0),
+                side=c_side,
+                name=f"C{k}",
+                resn="LIG",
+            )
+            for k in range(6)
+        ]
+        for k in range(6):
+            bond(atoms, k, (k + 1) % 6, 2 if k % 2 == 0 else 1)
+    else:
+        atoms = [atom(0, "C", (0.0, 0.0, 0.0), side=c_side, name="C0", resn="LIG")]
+    h_coord = (CH, 0.0, 0.0)
+    cos_t, sin_t = exact_cos_sin(cha)
+    if c_a is not None:
+        # c_a^2 = CH^2 + h^2 - 2 CH h cos(cha)
+        b = -2.0 * CH * cos_t
+        h_a = (-b + math.sqrt(b * b - 4.0 * (CH * CH - c_a * c_a))) / 2.0
+    a_coord = (h_coord[0] - h_a * cos_t, 0.0, h_a * sin_t)
+    base = len(atoms)
+    atoms.append(atom(base, "O", a_coord, side=acceptor_side, name="O", resn="ACC"))
+    atoms.append(
+        atom(base + 1, "C", (a_coord[0] + 1.0, 1.0, a_coord[2] + 0.8), side=acceptor_side, name="CX", resn="ACC")
+    )
+    bond(atoms, base, base + 1, acceptor_order)
+    if placed:
+        atoms.append(atom(base + 2, "H", h_coord, side=c_side, name="H0", resn="LIG"))
+        bond(atoms, 0, base + 2)
+    s = m.Structure(atoms, mode)
+    return m, s, m.Grid(s.side(1) + s.side(2)), atoms
+
+
+def carbonyl_contact(*, d: float = 3.0, angle: float = 90.0, donor: str = "F", donor_side: int = 1) -> Built:
+    """Build a carbonyl C=O at the origin (O on +x, side 2) and a C-F (or carbonyl O) at ``d`` and ``angle`` from C.
+
+    The donor F is bonded to a side-0 carbon; for ``donor="O"`` the donor is the carbonyl O of a side-0
+    carbon. Returns module, structure, grid, atoms ordered C, O, donor, donor's carbon.
+    """
+    m = load_script()
+    c_side = 3 - donor_side
+    cos_a, sin_a = exact_cos_sin(angle)
+    pos = (d * cos_a, d * sin_a, 0.0)
+    away = (cos_a, sin_a, 0.0)
+    atoms = [
+        atom(0, "C", (0.0, 0.0, 0.0), side=c_side, name="C", resn="ACC"),
+        atom(1, "O", (1.23, 0.0, 0.0), side=c_side, name="O", resn="ACC"),
+        atom(2, donor, pos, side=donor_side, name=donor, resn="LIG"),
+        atom(3, "C", m.add(pos, m.scale(away, 1.35 if donor == "F" else 1.23)), side=0, name="CD", resn="LIG"),
+    ]
+    bond(atoms, 0, 1, 2)
+    bond(atoms, 2, 3, 1 if donor == "F" else 2)
+    s = m.Structure(atoms)
+    return m, s, m.Grid(s.side(1) + s.side(2)), atoms

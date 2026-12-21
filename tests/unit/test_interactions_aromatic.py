@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from support.interactions import atom, bond, load_script, place_edge, rows_at_edge
+from support.interactions import BONDI, atom, bond, exact_cos_sin, halogen_pair, load_script, place_edge, rows_at_edge
 
 # The tables of the spec, transcribed band by band (a band is [low, high)).
 INF = math.inf
@@ -30,16 +30,6 @@ CATION_PI_TABLE = {
     "d": (("poor", 0.0, 3.4), ("good", 3.4, 4.2), ("medium", 4.2, 5.0), ("poor", 5.0, 6.0)),
     "angle": (("good", 0.0, 25.0), ("medium", 25.0, 40.0), ("poor", 40.0, 60.0)),
 }
-BONDI = {"CL": 1.75, "BR": 1.85, "I": 1.98, "N": 1.55, "O": 1.52, "S": 1.80}
-
-
-def _cs(deg):
-    """Return (cos, sin) of ``deg``, exact at the multiples of 90 so that 0 and 180 are not blurred."""
-    exact = {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}
-    if deg in exact:
-        return exact[deg]
-    r = math.radians(deg)
-    return math.cos(r), math.sin(r)
 
 
 def _unit(m, v):
@@ -47,35 +37,6 @@ def _unit(m, v):
 
 
 # ---------------------------------------------------------------- halogen
-
-
-def halogen_pair(*, r=0.9, theta1=170.0, theta2=120.0, halogen="Cl", acceptor="O", d=None, x_side=1, extra_b=None):
-    """Build C-X...A=B with X at the origin, A on +x, R_XB, the angles at X and A exact by construction.
-
-    ``d`` overrides the X...A distance (otherwise R_XB times the Bondi sum). ``extra_b`` adds a
-    second heavy neighbour of the acceptor at that angle. Returns module, structure, grid, atoms
-    ordered X, C, A, B[, B2].
-    """
-    m = load_script()
-    a_side = 3 - x_side
-    total = BONDI.get(halogen.upper(), 1.47) + BONDI[acceptor.upper()]
-    dd = d if d is not None else r * total
-    c1, s1 = _cs(theta1)
-    atoms = [
-        atom(0, halogen, (0.0, 0.0, 0.0), side=x_side, name="X", resn="HAL"),
-        atom(1, "C", (1.75 * c1, 1.75 * s1, 0.0), side=x_side, name="C", resn="HAL"),
-        atom(2, acceptor, (dd, 0.0, 0.0), side=a_side, name="A", resn="ACC"),
-    ]
-    angles = [theta2] if extra_b is None else [theta2, extra_b]
-    for i, t in enumerate(angles):
-        c2, s2 = _cs(t)
-        z = (-1) ** i
-        atoms.append(atom(3 + i, "C", (dd - 1.23 * c2, 0.0, z * 1.23 * s2), side=a_side, name=f"B{i}", resn="ACC"))
-    bond(atoms, 0, 1)
-    for i in range(len(angles)):
-        bond(atoms, 2, 3 + i, 2 if i == 0 else 1)
-    s = m.Structure(atoms)
-    return m, s, m.Grid(s.side(1) + s.side(2)), atoms
 
 
 def _halogen_rows(**kwargs):
@@ -286,7 +247,7 @@ def pi_pair(*, dcc=3.9, offset=1.6, plane=0.0, resn2="PHE"):
     """
     m = load_script()
     vertical = math.sqrt(dcc * dcc - offset * offset)
-    c, s_ = _cs(plane)
+    c, s_ = exact_cos_sin(plane)
     atoms = benzene(0, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), side=1, resn="PHE")
     atoms += benzene(10, (offset, 0.0, vertical), (0.0, s_, c), side=2, resn=resn2, resi="2")
     s = m.Structure(atoms)
@@ -495,7 +456,7 @@ def cation_pair(*, d=3.8, angle=10.0, cation_side=1, group="lys", charge=1):
     """
     m = load_script()
     ring_side = 3 - cation_side
-    c, s_ = _cs(angle)
+    c, s_ = exact_cos_sin(angle)
     pos = (d * s_, 0.0, d * c)
     atoms = benzene(0, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), side=ring_side, resn="PHE", resi="9")
     if group == "lys":

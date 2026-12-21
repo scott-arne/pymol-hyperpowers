@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from support.interactions import atom, bond, load_script, rows_at_edge
+from support.interactions import CH, atom, bond, carbonyl_contact, ch_acceptor, exact_cos_sin, load_script, rows_at_edge
 
 # The tables of the spec, transcribed band by band (a band is [low, high)).
 AROMATIC_HBOND_TABLE = {
@@ -40,16 +40,6 @@ N_PI_STAR_TABLE = {
         ("poor", 129.0, 139.0),
     ),
 }
-CH = 1.08  # The C-H length the script uses for virtual hydrogens.
-
-
-def _cs(deg):
-    """Return (cos, sin) of ``deg``, exact at the multiples of 90 so that 0 and 180 are not blurred."""
-    exact = {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}
-    if deg in exact:
-        return exact[deg]
-    r = math.radians(deg)
-    return math.cos(r), math.sin(r)
 
 
 def _benzene(first, center, normal, *, side, resn="PHE", kekule=True):
@@ -70,55 +60,6 @@ def _benzene(first, center, normal, *, side, resn="PHE", kekule=True):
 
 
 # ---------------------------------------------------------------- aromatic C-H...O/N
-
-
-def ch_acceptor(
-    *, h_a=2.4, cha=150.0, c_a=None, aromatic=True, placed=False, acceptor_order=2, acceptor_side=2, mode="auto"
-):
-    """Build an aromatic C0-H with the acceptor O at ``h_a`` from H and the C-H...O angle ``cha``.
-
-    The ring lies in the xy plane with C0 at the origin and its H on +x; the acceptor is placed off the
-    ring plane, so no other ring H is near it. ``c_a`` overrides ``h_a`` by solving for the H...A
-    distance that gives that C...A distance at this angle. Returns module, structure, grid, atoms
-    ordered C0, ..., acceptor O, its carbon (and H when ``placed``).
-    """
-    m = load_script()
-    c_side = 3 - acceptor_side
-    if aromatic:
-        # Ring carbon k of radius 1.39 round a centre on -x puts C0 at the origin, its H on +x.
-        atoms = [
-            atom(
-                k,
-                "C",
-                (-1.39 + 1.39 * math.cos(math.radians(60.0 * k)), 1.39 * math.sin(math.radians(60.0 * k)), 0.0),
-                side=c_side,
-                name=f"C{k}",
-                resn="LIG",
-            )
-            for k in range(6)
-        ]
-        for k in range(6):
-            bond(atoms, k, (k + 1) % 6, 2 if k % 2 == 0 else 1)
-    else:
-        atoms = [atom(0, "C", (0.0, 0.0, 0.0), side=c_side, name="C0", resn="LIG")]
-    h_coord = (CH, 0.0, 0.0)
-    cos_t, sin_t = _cs(cha)
-    if c_a is not None:
-        # c_a^2 = CH^2 + h^2 - 2 CH h cos(cha)
-        b = -2.0 * CH * cos_t
-        h_a = (-b + math.sqrt(b * b - 4.0 * (CH * CH - c_a * c_a))) / 2.0
-    a_coord = (h_coord[0] - h_a * cos_t, 0.0, h_a * sin_t)
-    base = len(atoms)
-    atoms.append(atom(base, "O", a_coord, side=acceptor_side, name="O", resn="ACC"))
-    atoms.append(
-        atom(base + 1, "C", (a_coord[0] + 1.0, 1.0, a_coord[2] + 0.8), side=acceptor_side, name="CX", resn="ACC")
-    )
-    bond(atoms, base, base + 1, acceptor_order)
-    if placed:
-        atoms.append(atom(base + 2, "H", h_coord, side=c_side, name="H0", resn="LIG"))
-        bond(atoms, 0, base + 2)
-    s = m.Structure(atoms, mode)
-    return m, s, m.Grid(s.side(1) + s.side(2)), atoms
 
 
 def _arom_rows(**kwargs):
@@ -272,7 +213,7 @@ def ch_pi_case(*, c_cen=3.8, theta=160.0, proj=0.5, kind="placed", c_proj=1.0, m
             bond(atoms, 6, 8)
         s = m.Structure(atoms, mode)
         return m, s, m.Grid(s.side(1) + s.side(2)), atoms
-    cos_t = _cs(theta)[0]
+    cos_t = exact_cos_sin(theta)[0]
     # |H|^2 - 2 CH cos(theta) |H| + CH^2 - c_cen^2 = 0 (law of cosines at H, centroid at the origin).
     h_len = CH * cos_t + math.sqrt(CH * CH * cos_t * cos_t - CH * CH + c_cen * c_cen)
     h_xyz = (proj, 0.0, math.sqrt(h_len * h_len - proj * proj))
@@ -517,29 +458,6 @@ def test_ch_pi_heavy_band_edges(key, grade, low):
 
 
 # ---------------------------------------------------------------- C-F...C=O
-
-
-def carbonyl_contact(*, d=3.0, angle=90.0, donor="F", donor_side=1):
-    """Build a carbonyl C=O at the origin (O on +x, side 2) and a C-F (or carbonyl O) at ``d`` and ``angle`` from C.
-
-    The donor F is bonded to a side-0 carbon; for ``donor="O"`` the donor is the carbonyl O of a side-0
-    carbon. Returns module, structure, grid, atoms ordered C, O, donor, donor's carbon.
-    """
-    m = load_script()
-    c_side = 3 - donor_side
-    cos_a, sin_a = _cs(angle)
-    pos = (d * cos_a, d * sin_a, 0.0)
-    away = (cos_a, sin_a, 0.0)
-    atoms = [
-        atom(0, "C", (0.0, 0.0, 0.0), side=c_side, name="C", resn="ACC"),
-        atom(1, "O", (1.23, 0.0, 0.0), side=c_side, name="O", resn="ACC"),
-        atom(2, donor, pos, side=donor_side, name=donor, resn="LIG"),
-        atom(3, "C", m.add(pos, m.scale(away, 1.35 if donor == "F" else 1.23)), side=0, name="CD", resn="LIG"),
-    ]
-    bond(atoms, 0, 1, 2)
-    bond(atoms, 2, 3, 1 if donor == "F" else 2)
-    s = m.Structure(atoms)
-    return m, s, m.Grid(s.side(1) + s.side(2)), atoms
 
 
 def _cf_rows(**kwargs):

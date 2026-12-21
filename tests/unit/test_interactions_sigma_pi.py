@@ -4,6 +4,7 @@ from support.interactions import (
     amide_contact,
     atom,
     bond,
+    chalcogen_contact,
     exact_cos_sin,
     load_script,
     planar_ring,
@@ -68,37 +69,6 @@ def test_is_electron_poor_excludes_a_pyrrole_type_n():
 
 
 # ---------------------------------------------------------------- chalcogen
-
-
-def chalcogen_contact(
-    *, d=3.1, csa=160.0, via=1, ring_n="N", s_side=1, acceptor_order=2, acceptor="O", n_substituent=None, n_charge=0
-):
-    """Build a thiazole S (atom 0) with an acceptor ``d`` from it at C-S...A angle ``csa`` to neighbour ``via``.
-
-    The acceptor leaves the extension of the S-C(via) bond out of the ring plane, so the other C neighbour
-    makes the smaller angle. Returns module, structure, grid, atoms ordered ring (S, C, X, C, C), acceptor,
-    its carbon.
-    """
-    m = load_script()
-    ring = planar_ring(["S", "C", ring_n, "C", "C"], side=s_side, resn="LIG", radius=1.25)
-    ring[2].formal_charge = n_charge
-    s_pos, c_pos = ring[0].coord, ring[via].coord
-    u = m.sub(s_pos, c_pos)
-    u = m.scale(u, 1.0 / m.norm(u))
-    cos_a, sin_a = exact_cos_sin(180.0 - csa)
-    w = m.add(m.scale(u, cos_a), (0.0, 0.0, sin_a))
-    a_pos = m.add(s_pos, m.scale(w, d))
-    acc = atom(10, acceptor, a_pos, side=3 - s_side, name=acceptor, resn="ACC")
-    carbon = atom(11, "C", m.add(a_pos, m.scale(w, 1.23)), side=0, name="CX", resn="ACC")
-    atoms = [*ring, acc, carbon]
-    bond(atoms, 5, 6, acceptor_order)
-    if n_substituent:
-        # Out of the ring plane, on the side away from the acceptor, so it never meets the contact.
-        n_pos = ring[2].coord
-        sub = atom(12, n_substituent, (n_pos[0] * 1.8, n_pos[1] * 1.8, -1.0), side=s_side, name="SUB", resn="LIG")
-        atoms.append(sub)
-        bond(atoms, 2, len(atoms) - 1)
-    return (m, *structure_and_grid(atoms)[1:], atoms)
 
 
 def _chal_rows(**kwargs):

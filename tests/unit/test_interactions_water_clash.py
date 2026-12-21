@@ -1,11 +1,19 @@
 import math
 
 import pytest
-from test_interactions_aromatic import halogen_pair
-from test_interactions_sigma_pi import chalcogen_contact
-from test_interactions_weak import carbonyl_contact, ch_acceptor
 
-from support.interactions import atom, bond, load_script, metal_site, salt_edge_structure, two_hydroxyls
+from support.interactions import (
+    atom,
+    bond,
+    carbonyl_contact,
+    ch_acceptor,
+    chalcogen_contact,
+    halogen_pair,
+    load_script,
+    metal_site,
+    salt_edge_structure,
+    two_hydroxyls,
+)
 
 # The spec's water-bridge table (leg distance) and PLIP's theta gate, band by band.
 WATER_BRIDGE_TABLE = {
