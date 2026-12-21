@@ -4,7 +4,7 @@ import importlib.util
 import math
 import sys
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -282,3 +282,290 @@ def rows_at_edge(
 # angle ``min(a, 180 - a)`` equals 20 when ``a`` is exactly 160, which a float angle can be. Pass
 # ``folded=True`` to :func:`place_edge` for such a measure so the guard checks the supplement too.
 UNREACHABLE_ANGLES = frozenset({20.0, 25.0, 30.0, 40.0, 60.0, 120.0})
+
+
+# Builders for the hydrogen-bond, salt-bridge and metal tests.
+Vec = tuple[float, float, float]
+
+
+def unit_vector(m: Any, v: Vec) -> Vec:
+    return m.scale(v, 1.0 / m.norm(v))
+
+
+def tilted_unit(m: Any, direction: Vec, angle: float, ref: Vec) -> Vec:
+    """Return the unit vector at ``angle`` degrees from ``direction``, turned toward ``ref``."""
+    u = unit_vector(m, direction)
+    perpendicular = unit_vector(m, m.sub(ref, m.scale(u, m.dot(ref, u))))
+    radians = math.radians(angle)
+    return m.add(m.scale(u, math.cos(radians)), m.scale(perpendicular, math.sin(radians)))
+
+
+def donor_and_hydrogen(
+    m: Any,
+    h_pos: Vec,
+    a_pos: Vec,
+    dha: float,
+    *,
+    donor: str,
+    donor_charge: int,
+    side: int,
+    first: int,
+    length: float = 1.0,
+) -> tuple[Atom, Atom]:
+    """Return the donor and its hydrogen: the hydrogen at ``h_pos``, the donor ``length`` away at angle ``dha``."""
+    d_pos = m.add(h_pos, m.scale(tilted_unit(m, m.sub(a_pos, h_pos), dha, (0.0, 0.0, 1.0)), length))
+    d = atom(first, donor, d_pos, side=side, name=donor + "D", resn="DON", charge=donor_charge)
+    h = atom(first + 1, "H", h_pos, side=side, name="H", resn="DON")
+    bond([d, h], 0, 1)
+    return d, h
+
+
+def hbond_pair(
+    *,
+    h_a: float = 1.9,
+    dha: float = 165.0,
+    hax: float = 120.0,
+    kind: str = "alcohol",
+    oop: float = 0.0,
+    donor: str = "O",
+    donor_charge: int = 0,
+    acceptor_charge: int = 0,
+    donor_side: int = 1,
+    d_a: float | None = None,
+    acceptor: str = "O",
+) -> Built:
+    """Build a donor and an acceptor O (or ring N) at the origin, with the H on the +x axis.
+
+    Putting the H on the axis makes ``h_a`` exact. ``d_a``, when given, sets the D...A distance
+    exactly by choosing the D-H bond length (free in synthetic geometry); otherwise D-H is 1 A.
+    ``acceptor`` is the element of a non-ring acceptor. ``kind`` is ``alcohol`` (one neighbour, not
+    sp2), ``alcohol3`` (an alcohol on a carbon with three heavy neighbours and no C-H hydrogens),
+    ``carbonyl``, ``carboxylate`` or ``pyridine``; ``oop`` tilts the plane of the sp2 kinds.
+    Returns the module, the structure, a grid, and the atom list.
+    """
+    m = load_script()
+    acc_side = 3 - donor_side
+    a_pos = (0.0, 0.0, 0.0)
+    u = (1.0, 0.0, 0.0)
+    h_pos = m.scale(u, h_a)
+    atoms = [
+        atom(
+            0,
+            "N" if kind == "pyridine" else acceptor,
+            a_pos,
+            side=acc_side,
+            name="A",
+            resn="ACC",
+            charge=acceptor_charge,
+        )
+    ]
+    c_dir = (math.cos(math.radians(hax)), math.sin(math.radians(hax)), 0.0)
+    if kind == "pyridine":
+        e = math.radians(oop)
+        r_hat = (-math.cos(e), 0.0, -math.sin(e))
+        y_hat = (0.0, 1.0, 0.0)
+        centre = m.scale(r_hat, 1.39)
+        for k in range(1, 6):
+            t = math.radians(60.0 * k)
+            offset = m.add(m.scale(r_hat, -1.39 * math.cos(t)), m.scale(y_hat, 1.39 * math.sin(t)))
+            atoms.append(atom(k, "C", m.add(centre, offset), side=acc_side, name=f"C{k}", resn="ACC"))
+        for i, order in enumerate([2, 1, 2, 1, 2, 1]):
+            bond(atoms, i, (i + 1) % 6, order)
+    else:
+        x_pos = m.scale(c_dir, 1.3)
+        atoms.append(atom(1, "C", x_pos, side=acc_side, name="X", resn="ACC"))
+        bond(atoms, 0, 1, 1 if kind in ("alcohol", "alcohol3") else 2)
+        if kind == "alcohol3":
+            # An order-2 bond elsewhere in the residue shows that the structure carries bond orders.
+            atoms.append(atom(2, "C", m.add(x_pos, (0.0, 0.0, 1.5)), side=acc_side, name="X2", resn="ACC"))
+            atoms.append(atom(3, "C", m.add(x_pos, (0.0, 0.0, -1.5)), side=acc_side, name="X3", resn="ACC"))
+            bond(atoms, 1, 2)
+            bond(atoms, 1, 3)
+            bond(atoms, 2, 3, 2)
+        if kind not in ("alcohol", "alcohol3"):
+            # The plane of the A-C bond and C's other neighbours, tilted so that u is ``oop`` degrees off it.
+            sin_hax = math.sin(math.radians(hax))
+            a = -math.sin(math.radians(oop)) / sin_hax
+            normal = m.add(m.scale((-sin_hax, math.cos(math.radians(hax)), 0.0), a), (0.0, 0.0, math.sqrt(1.0 - a * a)))
+            p = m.cross(normal, c_dir)
+            if m.dot(p, u) > 0:
+                p = m.scale(p, -1.0)
+            far = m.add(x_pos, m.scale(m.add(m.scale(c_dir, 0.5), m.scale(p, 0.866)), 1.3))
+            near = m.add(x_pos, m.scale(m.sub(m.scale(c_dir, 0.5), m.scale(p, 0.866)), 1.3))
+            second = "O" if kind == "carboxylate" else "C"
+            atoms.append(atom(2, second, far, side=acc_side, name="X2", resn="ACC"))
+            atoms.append(atom(3, "C", near, side=acc_side, name="X3", resn="ACC"))
+            bond(atoms, 1, 2)
+            bond(atoms, 1, 3)
+    length = 1.0
+    if d_a is not None:
+        # Law of cosines on the D-H...A triangle: d_a^2 = L^2 + h_a^2 - 2 L h_a cos(dha), positive root.
+        h_cos = h_a * math.cos(math.radians(dha))
+        length = h_cos + math.sqrt(h_cos * h_cos - h_a * h_a + d_a * d_a)
+    d, h = donor_and_hydrogen(
+        m, h_pos, a_pos, dha, donor=donor, donor_charge=donor_charge, side=donor_side, first=20, length=length
+    )
+    atoms += [d, h]
+    s = m.Structure(atoms, "explicit")
+    return m, s, m.Grid(s.side(1) + s.side(2)), atoms
+
+
+def salt_edge_structure(min_dist: float, cen_dist: float) -> tuple[Any, Any, Any]:
+    """Build a guanidinium against a lone alkoxide-like anion with exactly representable *min* and *cen*.
+
+    The cation's atoms are collinear with the anion at the origin: the nearest N sits at ``min_dist``
+    and the other three atoms are placed so that their centroid is ``cen_dist`` away. This is
+    idealised, since only the distances matter to the rule.
+    """
+    m = load_script()
+    rest = (4.0 * cen_dist - min_dist) / 3.0
+    xs = {"NE": min_dist, "CZ": rest, "NH1": rest, "NH2": rest}
+    cation = [
+        atom(
+            i, "C" if name == "CZ" else "N", (x, 0, 0), side=1, name=name, resn="ARG", charge=1 if name == "NH2" else 0
+        )
+        for i, (name, x) in enumerate((n, xs[n]) for n in ("CZ", "NE", "NH1", "NH2"))
+    ]
+    for i in (1, 2, 3):
+        bond(cation, 0, i)
+    anion = atom(10, "O", (0, 0, 0), side=2, name="O", resn="LIG", charge=-1)
+    s = m.Structure([*cation, anion])
+    return m, s, m.Grid(s.side(1) + s.side(2))
+
+
+def polar_offset(deg: float, length: float) -> Vec:
+    """Return the offset of length ``length`` at ``deg`` degrees from +x in the xy plane."""
+    r = math.radians(deg)
+    return (length * math.cos(r), length * math.sin(r), 0.0)
+
+
+def vec_add(a: Sequence[float], b: Sequence[float]) -> tuple[float, ...]:
+    return tuple(x + y for x, y in zip(a, b, strict=True))
+
+
+def two_hydroxyls(donor_angle: float = 109.5, acceptor_angle: float = 109.5, *, swap: bool = False) -> list[Atom]:
+    """Return two hydroxyls 2.8 A apart; ``swap`` exchanges which one is on side 1.
+
+    The O-C bond of the first makes ``donor_angle`` with the O..O line and that of the second
+    makes ``acceptor_angle``, so the two directions grade the same but measure differently.
+    """
+    side_a, side_b = (2, 1) if swap else (1, 2)
+    atoms = [
+        atom(0, "O", (0, 0, 0), side=side_a, name="O1", resn="ONE"),
+        atom(1, "C", polar_offset(donor_angle, 1.43), side=side_a, name="C1", resn="ONE"),
+        atom(2, "O", (2.8, 0, 0), side=side_b, name="O2", resn="TWO", resi="2"),
+        atom(
+            3,
+            "C",
+            vec_add((2.8, 0, 0), polar_offset(180.0 - acceptor_angle, 1.43)),
+            side=side_b,
+            name="C2",
+            resn="TWO",
+            resi="2",
+        ),
+    ]
+    bond(atoms, 0, 1)
+    bond(atoms, 2, 3)
+    return atoms
+
+
+def metal_donor(kind: str, d: float, side: int, first: int = 10) -> list[Atom]:
+    """Return the atoms of a donor group, the donor first, at distance ``d`` from a metal at the origin."""
+    x = (d, 0.0, 0.0)
+    if kind == "water":
+        return [atom(first, "O", x, side=side, name="O", resn="HOH", water=True)]
+    if kind == "hydroxyl":
+        atoms = [
+            atom(first, "O", x, side=side, name="OG", resn="SER", protein=True),
+            atom(first + 1, "C", (d + 1.4, 0.0, 0.0), side=side, name="CB", resn="SER", protein=True),
+            atom(first + 2, "H", (d + 0.5, 0.9, 0.0), side=side, name="HG", resn="SER", protein=True),
+        ]
+        bond(atoms, 0, 1)
+        bond(atoms, 0, 2)
+        return atoms
+    if kind in ("carboxylate", "bidentate"):
+        # The second O sits 1.3 A beside the first; the metal distance of both is set by the caller.
+        atoms = [
+            atom(first, "O", x, side=side, name="OD1", resn="ASP", resi="5", protein=True),
+            atom(first + 1, "C", (d + 1.25, 0.6, 0.0), side=side, name="CG", resn="ASP", resi="5", protein=True),
+            atom(first + 2, "O", (d, 1.3, 0.0), side=side, name="OD2", resn="ASP", resi="5", protein=True),
+            atom(first + 3, "C", (d + 2.5, 0.6, 0.0), side=side, name="CB", resn="ASP", resi="5", protein=True),
+        ]
+        bond(atoms, 0, 1, 2)
+        bond(atoms, 1, 2)
+        bond(atoms, 1, 3)
+        return atoms
+    if kind == "phosphate":
+        atoms = [
+            atom(first, "O", x, side=side, name="O1P", resn="NUC", charge=-1),
+            atom(first + 1, "P", (d + 1.5, 0.0, 0.0), side=side, name="P", resn="NUC"),
+        ]
+        bond(atoms, 0, 1)
+        return atoms
+    if kind in ("carbonyl", "backbone"):
+        atoms = [
+            atom(first, "O", x, side=side, name="O", resn="GLY", protein=kind == "backbone"),
+            atom(first + 1, "C", (d + 1.2, 0.0, 0.0), side=side, name="C", resn="GLY", protein=True),
+            atom(first + 2, "N", (d + 1.9, 1.1, 0.0), side=side, name="N", resn="GLY", protein=True),
+        ]
+        # A backbone O is typed by its name, so its bond is left single to prove the name is enough.
+        bond(atoms, 0, 1, 1 if kind == "backbone" else 2)
+        bond(atoms, 1, 2)
+        return atoms
+    if kind == "ether":
+        atoms = [
+            atom(first, "O", x, side=side, name="O1", resn="LIG"),
+            atom(first + 1, "C", (d + 1.4, 0.0, 0.0), side=side, name="C1", resn="LIG"),
+            atom(first + 2, "C", (d + 0.7, 1.2, 0.0), side=side, name="C2", resn="LIG"),
+        ]
+        bond(atoms, 0, 1)
+        bond(atoms, 0, 2)
+        return atoms
+    if kind == "amine":
+        atoms = [
+            atom(first, "N", x, side=side, name="N1", resn="LIG"),
+            atom(first + 1, "C", (d + 1.5, 0.0, 0.0), side=side, name="C1", resn="LIG"),
+            atom(first + 2, "H", (d + 0.5, 0.9, 0.0), side=side, name="H1", resn="LIG"),
+        ]
+        bond(atoms, 0, 1)
+        bond(atoms, 0, 2)
+        return atoms
+    if kind == "his":
+        # A planar hexagon whose first atom is the donor N, so ring perception finds it.
+        r = 1.4
+        cx = d + r
+        atoms = [
+            atom(
+                first + i,
+                "N" if i == 0 else "C",
+                (cx - r * math.cos(math.radians(60 * i)), r * math.sin(math.radians(60 * i)), 0.0),
+                side=side,
+                name="ND1" if i == 0 else f"C{i}",
+                resn="HIS",
+                resi="7",
+                protein=True,
+            )
+            for i in range(6)
+        ]
+        for i in range(6):
+            bond(atoms, i, (i + 1) % 6)
+        return atoms
+    if kind == "thiol":
+        atoms = [
+            atom(first, "S", x, side=side, name="SG", resn="CYS", protein=True),
+            atom(first + 1, "C", (d + 1.8, 0.0, 0.0), side=side, name="CB", resn="CYS", protein=True),
+        ]
+        bond(atoms, 0, 1)
+        return atoms
+    raise ValueError(kind)
+
+
+def metal_site(
+    metal: str, kind: str, d: float, *, metal_side: int = 1, donor_side: int = 2, extra: Sequence[Atom] = ()
+) -> Built:
+    """Build a metal at the origin with one donor group ``d`` away; return the module, structure, grid and atoms."""
+    m = load_script()
+    atoms = [atom(0, metal, (0.0, 0.0, 0.0), side=metal_side, name=metal, resn=metal)]
+    atoms += metal_donor(kind, d, donor_side)
+    atoms += list(extra)
+    return m, m.Structure(atoms), m.Grid(atoms), atoms

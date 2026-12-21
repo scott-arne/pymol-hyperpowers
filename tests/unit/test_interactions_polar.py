@@ -2,7 +2,17 @@ import math
 
 import pytest
 
-from support.interactions import atom, bond, load_script, on_edge, rows_at_edge
+from support.interactions import (
+    atom,
+    bond,
+    donor_and_hydrogen,
+    hbond_pair,
+    load_script,
+    on_edge,
+    rows_at_edge,
+    salt_edge_structure,
+    tilted_unit,
+)
 
 # The hydrogen-bond table of the spec, transcribed band by band.
 HBOND_TABLE = {
@@ -14,117 +24,6 @@ HBOND_TABLE = {
 }
 # Every criterion at its Good band, for the edge tests that move one criterion at a time.
 GOOD = {"h_a": 1.9, "d_a": 2.8, "dha": 165.0, "hax": [120.0], "oop": 10.0}
-
-
-def _unit(m, v):
-    return m.scale(v, 1.0 / m.norm(v))
-
-
-def _tilted(m, direction, angle, ref):
-    """Return the unit vector at ``angle`` degrees from ``direction``, turned toward ``ref``."""
-    u = _unit(m, direction)
-    perpendicular = _unit(m, m.sub(ref, m.scale(u, m.dot(ref, u))))
-    radians = math.radians(angle)
-    return m.add(m.scale(u, math.cos(radians)), m.scale(perpendicular, math.sin(radians)))
-
-
-def _donor_atoms(m, h_pos, a_pos, dha, *, donor, donor_charge, side, first, length=1.0):
-    """Return the donor and its hydrogen: the hydrogen at ``h_pos``, the donor ``length`` away at angle ``dha``."""
-    d_pos = m.add(h_pos, m.scale(_tilted(m, m.sub(a_pos, h_pos), dha, (0.0, 0.0, 1.0)), length))
-    d = atom(first, donor, d_pos, side=side, name=donor + "D", resn="DON", charge=donor_charge)
-    h = atom(first + 1, "H", h_pos, side=side, name="H", resn="DON")
-    bond([d, h], 0, 1)
-    return d, h
-
-
-def hbond_pair(
-    *,
-    h_a=1.9,
-    dha=165.0,
-    hax=120.0,
-    kind="alcohol",
-    oop=0.0,
-    donor="O",
-    donor_charge=0,
-    acceptor_charge=0,
-    donor_side=1,
-    d_a=None,
-    acceptor="O",
-):
-    """Build a donor and an acceptor O (or ring N) at the origin, with the H on the +x axis.
-
-    Putting the H on the axis makes ``h_a`` exact. ``d_a``, when given, sets the D...A distance
-    exactly by choosing the D-H bond length (free in synthetic geometry); otherwise D-H is 1 A.
-    ``acceptor`` is the element of a non-ring acceptor. ``kind`` is ``alcohol`` (one neighbour, not
-    sp2), ``alcohol3`` (an alcohol on a carbon with three heavy neighbours and no C-H hydrogens),
-    ``carbonyl``, ``carboxylate`` or ``pyridine``; ``oop`` tilts the plane of the sp2 kinds.
-    Returns the module, the structure, a grid, and the atom list.
-    """
-    m = load_script()
-    acc_side = 3 - donor_side
-    a_pos = (0.0, 0.0, 0.0)
-    u = (1.0, 0.0, 0.0)
-    h_pos = m.scale(u, h_a)
-    atoms = [
-        atom(
-            0,
-            "N" if kind == "pyridine" else acceptor,
-            a_pos,
-            side=acc_side,
-            name="A",
-            resn="ACC",
-            charge=acceptor_charge,
-        )
-    ]
-    c_dir = (math.cos(math.radians(hax)), math.sin(math.radians(hax)), 0.0)
-    if kind == "pyridine":
-        e = math.radians(oop)
-        r_hat = (-math.cos(e), 0.0, -math.sin(e))
-        y_hat = (0.0, 1.0, 0.0)
-        centre = m.scale(r_hat, 1.39)
-        for k in range(1, 6):
-            t = math.radians(60.0 * k)
-            offset = m.add(m.scale(r_hat, -1.39 * math.cos(t)), m.scale(y_hat, 1.39 * math.sin(t)))
-            atoms.append(atom(k, "C", m.add(centre, offset), side=acc_side, name=f"C{k}", resn="ACC"))
-        for i, order in enumerate([2, 1, 2, 1, 2, 1]):
-            bond(atoms, i, (i + 1) % 6, order)
-    else:
-        x_pos = m.scale(c_dir, 1.3)
-        atoms.append(atom(1, "C", x_pos, side=acc_side, name="X", resn="ACC"))
-        bond(atoms, 0, 1, 1 if kind in ("alcohol", "alcohol3") else 2)
-        if kind == "alcohol3":
-            # An order-2 bond elsewhere in the residue shows that the structure carries bond orders.
-            atoms.append(atom(2, "C", m.add(x_pos, (0.0, 0.0, 1.5)), side=acc_side, name="X2", resn="ACC"))
-            atoms.append(atom(3, "C", m.add(x_pos, (0.0, 0.0, -1.5)), side=acc_side, name="X3", resn="ACC"))
-            bond(atoms, 1, 2)
-            bond(atoms, 1, 3)
-            bond(atoms, 2, 3, 2)
-        if kind not in ("alcohol", "alcohol3"):
-            # The plane of the A-C bond and C's other neighbours, tilted so that u is ``oop`` degrees off it.
-            sin_hax = math.sin(math.radians(hax))
-            a = -math.sin(math.radians(oop)) / sin_hax
-            normal = m.add(m.scale((-sin_hax, math.cos(math.radians(hax)), 0.0), a), (0.0, 0.0, math.sqrt(1.0 - a * a)))
-            p = m.cross(normal, c_dir)
-            if m.dot(p, u) > 0:
-                p = m.scale(p, -1.0)
-            far = m.add(x_pos, m.scale(m.add(m.scale(c_dir, 0.5), m.scale(p, 0.866)), 1.3))
-            near = m.add(x_pos, m.scale(m.sub(m.scale(c_dir, 0.5), m.scale(p, 0.866)), 1.3))
-            second = "O" if kind == "carboxylate" else "C"
-            atoms.append(atom(2, second, far, side=acc_side, name="X2", resn="ACC"))
-            atoms.append(atom(3, "C", near, side=acc_side, name="X3", resn="ACC"))
-            bond(atoms, 1, 2)
-            bond(atoms, 1, 3)
-    length = 1.0
-    if d_a is not None:
-        # Law of cosines on the D-H...A triangle: d_a^2 = L^2 + h_a^2 - 2 L h_a cos(dha), positive root.
-        h_cos = h_a * math.cos(math.radians(dha))
-        length = h_cos + math.sqrt(h_cos * h_cos - h_a * h_a + d_a * d_a)
-    d, h = _donor_atoms(
-        m, h_pos, a_pos, dha, donor=donor, donor_charge=donor_charge, side=donor_side, first=20, length=length
-    )
-    atoms += [d, h]
-    s = m.Structure(atoms, "explicit")
-    return m, s, m.Grid(s.side(1) + s.side(2)), atoms
 
 
 def _placed(rows):
@@ -214,7 +113,7 @@ def test_hbond_fused_ring_n_uses_its_own_ring():
     # In the 5-ring plane, 10 degrees past the radial direction (18 degrees), which keeps both H...N7-C angles Good.
     direction = (math.cos(math.radians(28.0)), math.sin(math.radians(28.0)), 0.0)
     h_pos = m.add(n7.coord, m.scale(direction, 1.9))
-    d, h = _donor_atoms(m, h_pos, n7.coord, 165.0, donor="O", donor_charge=0, side=1, first=20)
+    d, h = donor_and_hydrogen(m, h_pos, n7.coord, 165.0, donor="O", donor_charge=0, side=1, first=20)
     s = m.Structure([*atoms, d, h], "explicit")
     rings = {len(r.atoms): r for r in m.aromatic_rings(s, 2)}
     assert set(rings) == {5, 6}
@@ -261,7 +160,7 @@ def test_bifurcated_donor_reports_both():
         direction = (math.cos(math.radians(25.0)), sign * math.sin(math.radians(25.0)), 0.0)
         a_pos = m.scale(direction, 1.95)
         acceptor = atom(i, "O", a_pos, side=2, name=f"A{i}", resn="ACC")
-        x_dir = _tilted(m, m.sub(h.coord, a_pos), 120.0, (0.0, 0.0, 1.0))
+        x_dir = tilted_unit(m, m.sub(h.coord, a_pos), 120.0, (0.0, 0.0, 1.0))
         x = atom(i + 1, "C", m.add(a_pos, m.scale(x_dir, 1.4)), side=2, name=f"X{i}", resn="ACC")
         atoms += [acceptor, x]
         bond(atoms, len(atoms) - 2, len(atoms) - 1)
@@ -493,29 +392,6 @@ def test_salt_bridge_ends_are_the_closest_heteroatoms():
     assert s.get(row.end2).side == 2
 
 
-def _salt_edge_structure(min_dist, cen_dist):
-    """Build a guanidinium against a lone alkoxide-like anion with exactly representable *min* and *cen*.
-
-    The cation's atoms are collinear with the anion at the origin: the nearest N sits at ``min_dist``
-    and the other three atoms are placed so that their centroid is ``cen_dist`` away. This is
-    idealised, since only the distances matter to the rule.
-    """
-    m = load_script()
-    rest = (4.0 * cen_dist - min_dist) / 3.0
-    xs = {"NE": min_dist, "CZ": rest, "NH1": rest, "NH2": rest}
-    cation = [
-        atom(
-            i, "C" if name == "CZ" else "N", (x, 0, 0), side=1, name=name, resn="ARG", charge=1 if name == "NH2" else 0
-        )
-        for i, (name, x) in enumerate((n, xs[n]) for n in ("CZ", "NE", "NH1", "NH2"))
-    ]
-    for i in (1, 2, 3):
-        bond(cation, 0, i)
-    anion = atom(10, "O", (0, 0, 0), side=2, name="O", resn="LIG", charge=-1)
-    s = m.Structure([*cation, anion])
-    return m, s, m.Grid(s.side(1) + s.side(2))
-
-
 @pytest.mark.parametrize(
     ("min_dist", "cen_dist", "grade"),
     [
@@ -530,7 +406,7 @@ def _salt_edge_structure(min_dist, cen_dist):
     ],
 )
 def test_salt_bridge_band_edges(min_dist, cen_dist, grade):
-    m, s, grid = _salt_edge_structure(min_dist, cen_dist)
+    m, s, grid = salt_edge_structure(min_dist, cen_dist)
     rows = m.detect_salt_bridge(s, grid)
     assert [r.grade for r in rows] == ([grade] if grade else [])
     if rows:
@@ -539,7 +415,7 @@ def test_salt_bridge_band_edges(min_dist, cen_dist, grade):
 
 def test_salt_bridge_poor_detector_case():
     # min 4.4 is past the Medium limit of 4.0 and the centroids are within 5.5, so the bridge is Poor.
-    m, s, grid = _salt_edge_structure(4.4, 5.0)
+    m, s, grid = salt_edge_structure(4.4, 5.0)
     (row,) = m.detect_salt_bridge(s, grid)
     assert row.grade == "poor"
     assert row.measures["min"] == 4.4

@@ -9,11 +9,7 @@ from pathlib import Path
 
 # The set only shrinks; it is empty once every shared helper lives in ``tests/support/``.
 PENDING_SIBLING_IMPORTS = {
-    ("unit/test_interactions_core.py", "test_interactions_polar"),
     ("unit/test_interactions_water_clash.py", "test_interactions_aromatic"),
-    ("unit/test_interactions_water_clash.py", "test_interactions_hydrogens"),
-    ("unit/test_interactions_water_clash.py", "test_interactions_metal"),
-    ("unit/test_interactions_water_clash.py", "test_interactions_polar"),
     ("unit/test_interactions_water_clash.py", "test_interactions_sigma_pi"),
     ("unit/test_interactions_water_clash.py", "test_interactions_weak"),
     ("live/test_live_pymol_api.py", "test_live_interactions"),

@@ -2,9 +2,17 @@ import math
 import subprocess
 
 import pytest
-from test_interactions_polar import hbond_pair
 
-from support.interactions import SCRIPT_PATH, UNREACHABLE_ANGLES, atom, bond, load_script, place_edge, planar_ring
+from support.interactions import (
+    SCRIPT_PATH,
+    UNREACHABLE_ANGLES,
+    atom,
+    bond,
+    hbond_pair,
+    load_script,
+    place_edge,
+    planar_ring,
+)
 from support.py310 import python310
 
 IMPORT_BY_PATH = (

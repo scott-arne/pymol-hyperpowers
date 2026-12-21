@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from support.interactions import atom, bond, load_script
+from support.interactions import atom, bond, load_script, polar_offset, two_hydroxyls, vec_add
 
 
 def _mol(elems, bonds, charges=None, *, side=1, resn="LIG", names=None, **kwargs):
@@ -496,16 +496,6 @@ HEAVY_TABLE = {
 HEAVY_GOOD = {"d_a": 2.8, "xda": [109.5], "dax": [120.0], "oop": 10.0}
 
 
-def _polar(a, deg, length):
-    """Return the offset of length ``length`` at ``deg`` degrees from +x in the xy plane."""
-    r = math.radians(deg)
-    return (length * math.cos(r), length * math.sin(r), 0.0)
-
-
-def _plus(a, b):
-    return tuple(x + y for x, y in zip(a, b, strict=True))
-
-
 def _heavy_pair(*, d_a=2.8, xda=109.5, dax=120.0, donor="hydroxyl", acc_charge=0, donor_charge=0):
     """Return a donor with no H at the origin and a carbonyl-type acceptor ``d_a`` away on +x."""
     m = load_script()
@@ -514,23 +504,31 @@ def _heavy_pair(*, d_a=2.8, xda=109.5, dax=120.0, donor="hydroxyl", acc_charge=0
         atoms = [atom(0, "O", (0, 0, 0), side=1, name="OW", resn="HOH", water=True)]
     elif donor == "lysine":
         atoms = [atom(0, "N", (0, 0, 0), side=1, name="NZ", resn="LYS", charge=donor_charge)]
-        atoms.append(atom(1, "C", _polar(0, xda, 1.5), side=1, name="CE", resn="LYS"))
+        atoms.append(atom(1, "C", polar_offset(xda, 1.5), side=1, name="CE", resn="LYS"))
         bond(atoms, 0, 1)
     else:
         atoms = [atom(0, "O", (0, 0, 0), side=1, name="OH", resn="DON")]
-        atoms.append(atom(1, "C", _polar(0, xda, 1.43), side=1, name="C", resn="DON"))
+        atoms.append(atom(1, "C", polar_offset(xda, 1.43), side=1, name="C", resn="DON"))
         bond(atoms, 0, 1)
     first = len(atoms)
     toward_donor = 180.0
     atoms.append(atom(10, "O", a_pos, side=2, name="OA", resn="ACC", resi="2", charge=acc_charge))
     atoms.append(
-        atom(11, "C", _plus(a_pos, _polar(0, toward_donor - dax, 1.25)), side=2, name="CA", resn="ACC", resi="2")
+        atom(11, "C", vec_add(a_pos, polar_offset(toward_donor - dax, 1.25)), side=2, name="CA", resn="ACC", resi="2")
     )
     bond(atoms, first, first + 1, 1 if acc_charge else 2)
     if acc_charge:
         # The second carboxylate O makes the anionic group; it points away from the donor.
         atoms.append(
-            atom(12, "O", _plus(atoms[first + 1].coord, _polar(0, 20.0, 1.25)), side=2, name="OB", resn="ACC", resi="2")
+            atom(
+                12,
+                "O",
+                vec_add(atoms[first + 1].coord, polar_offset(20.0, 1.25)),
+                side=2,
+                name="OB",
+                resn="ACC",
+                resi="2",
+            )
         )
         bond(atoms, first + 1, first + 2, 2)
     return m, m.Structure(atoms), atoms
@@ -588,7 +586,7 @@ def _oop_pair(oop):
     lift = math.radians(oop)
     u = (math.cos(lift), 0.0, math.sin(lift))
     phi = math.degrees(math.acos(-0.5 / math.cos(lift)))
-    anchor = _polar(0, phi, 1.25)
+    anchor = polar_offset(phi, 1.25)
     donor_pos = tuple(2.8 * c for c in u)
     # The donor's C lies at 109.5 degrees from the D->A direction, tilted towards +y, so X-D...A is exact.
     back = tuple(-c for c in u)
@@ -599,8 +597,8 @@ def _oop_pair(oop):
         atom(1, "C", d_c, side=1, name="C", resn="DON"),
         atom(10, "O", (0.0, 0.0, 0.0), side=2, name="OA", resn="ACC", resi="2"),
         atom(11, "C", anchor, side=2, name="CA", resn="ACC", resi="2"),
-        atom(12, "C", _plus(anchor, (1.3, 0.0, 0.0)), side=2, name="CB", resn="ACC", resi="2"),
-        atom(13, "C", _plus(anchor, (0.0, -1.3, 0.0)), side=2, name="CC", resn="ACC", resi="2"),
+        atom(12, "C", vec_add(anchor, (1.3, 0.0, 0.0)), side=2, name="CB", resn="ACC", resi="2"),
+        atom(13, "C", vec_add(anchor, (0.0, -1.3, 0.0)), side=2, name="CC", resn="ACC", resi="2"),
     ]
     bond(atoms, 0, 1)
     bond(atoms, 2, 3, 2)
@@ -650,35 +648,9 @@ def test_heavy_charge_assisted_short():
     assert "short charge-assisted (Steiner strong)" in row.note
 
 
-def _two_hydroxyls(donor_angle=109.5, acceptor_angle=109.5, *, swap=False):
-    """Return two hydroxyls 2.8 A apart; ``swap`` exchanges which one is on side 1.
-
-    The O-C bond of the first makes ``donor_angle`` with the O..O line and that of the second
-    makes ``acceptor_angle``, so the two directions grade the same but measure differently.
-    """
-    side_a, side_b = (2, 1) if swap else (1, 2)
-    atoms = [
-        atom(0, "O", (0, 0, 0), side=side_a, name="O1", resn="ONE"),
-        atom(1, "C", _polar(0, donor_angle, 1.43), side=side_a, name="C1", resn="ONE"),
-        atom(2, "O", (2.8, 0, 0), side=side_b, name="O2", resn="TWO", resi="2"),
-        atom(
-            3,
-            "C",
-            _plus((2.8, 0, 0), _polar(0, 180.0 - acceptor_angle, 1.43)),
-            side=side_b,
-            name="C2",
-            resn="TWO",
-            resi="2",
-        ),
-    ]
-    bond(atoms, 0, 1)
-    bond(atoms, 2, 3)
-    return atoms
-
-
 def test_two_hydroxyls_one_row():
     m = load_script()
-    atoms = _two_hydroxyls()
+    atoms = two_hydroxyls()
     s = m.Structure(atoms)
     (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
     assert row.atoms1 == (atoms[0].label(),)
@@ -692,7 +664,7 @@ def test_two_hydroxyls_swap_symmetric():
     m = load_script()
     rows = []
     for swap in (False, True):
-        atoms = _two_hydroxyls(115.0, 125.0, swap=swap)
+        atoms = two_hydroxyls(115.0, 125.0, swap=swap)
         s = m.Structure(atoms)
         (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
         assert row.grade == "good"
@@ -732,7 +704,7 @@ def _facing_n3(ring_side, other_side, *, other_ring):
     back = math.degrees(math.atan2(-uy, -ux)) + 109.5
     atoms = [
         atom(10, "O", target, side=other_side, name="OH", resn="OHL", resi="2"),
-        atom(11, "C", _plus(target, _polar(0, back, 1.43)), side=other_side, name="CX", resn="OHL", resi="2"),
+        atom(11, "C", vec_add(target, polar_offset(back, 1.43)), side=other_side, name="CX", resn="OHL", resi="2"),
     ]
     bond(atoms, 0, 1)
     return ring + atoms
@@ -756,12 +728,12 @@ def test_hydroxyl_and_neutral_imidazole_give_one_row(swap):
 def _misplaced_hydroxyl():
     """Return a hydroxyl whose placed H is at H...A 1.98 and H...A-X 89 degrees, as in 1HSG's MK1."""
     h = (1.98, 0.0, 0.0)
-    d = _plus(h, _polar(0, 30.0, 0.97))
+    d = vec_add(h, polar_offset(30.0, 0.97))
     to_h = (h[0] - d[0], h[1] - d[1])
     norm = math.hypot(*to_h)
     turn = math.radians(109.5)
     ux, uy = to_h[0] / norm, to_h[1] / norm
-    c = _plus(
+    c = vec_add(
         d, (1.43 * (ux * math.cos(turn) - uy * math.sin(turn)), 1.43 * (ux * math.sin(turn) + uy * math.cos(turn)), 0)
     )
     atoms = [
@@ -769,7 +741,7 @@ def _misplaced_hydroxyl():
         atom(1, "H", h, side=1, name="HO4", resn="MK1"),
         atom(2, "C", c, side=1, name="C4", resn="MK1"),
         atom(10, "O", (0, 0, 0), side=2, name="OD2", resn="ASP", resi="25"),
-        atom(11, "C", _polar(0, -89.0, 1.25), side=2, name="CG", resn="ASP", resi="25"),
+        atom(11, "C", polar_offset(-89.0, 1.25), side=2, name="CG", resn="ASP", resi="25"),
     ]
     bond(atoms, 0, 1)
     bond(atoms, 0, 2)
@@ -792,12 +764,12 @@ def _backbone_nh(*, hydrogen=False, acceptor_distance=2.9):
     """Return a backbone N (with or without its H) and a carbonyl O on its external bisector."""
     atoms = [
         atom(0, "N", (0, 0, 0), side=1, name="N", resn="GLY", resi="2", protein=True),
-        atom(1, "C", _polar(0, -58.5, 1.46), side=1, name="CA", resn="GLY", resi="2", protein=True),
-        atom(2, "C", _polar(0, 58.5, 1.33), side=0, name="C", resn="GLY", resi="1", protein=True),
+        atom(1, "C", polar_offset(-58.5, 1.46), side=1, name="CA", resn="GLY", resi="2", protein=True),
+        atom(2, "C", polar_offset(58.5, 1.33), side=0, name="C", resn="GLY", resi="1", protein=True),
         atom(
             3,
             "O",
-            _plus(_polar(0, 58.5, 1.33), _polar(0, 0.0, 1.23)),
+            vec_add(polar_offset(58.5, 1.33), polar_offset(0.0, 1.23)),
             side=0,
             name="O",
             resn="GLY",
@@ -807,7 +779,7 @@ def _backbone_nh(*, hydrogen=False, acceptor_distance=2.9):
         atom(
             4,
             "C",
-            _plus(_polar(0, -58.5, 1.46), _polar(0, -60.0, 1.52)),
+            vec_add(polar_offset(-58.5, 1.46), polar_offset(-60.0, 1.52)),
             side=1,
             name="C",
             resn="GLY",
@@ -817,7 +789,7 @@ def _backbone_nh(*, hydrogen=False, acceptor_distance=2.9):
         atom(
             5,
             "O",
-            _plus(_plus(_polar(0, -58.5, 1.46), _polar(0, -60.0, 1.52)), _polar(0, 0.0, 1.23)),
+            vec_add(vec_add(polar_offset(-58.5, 1.46), polar_offset(-60.0, 1.52)), polar_offset(0.0, 1.23)),
             side=1,
             name="O",
             resn="GLY",
@@ -826,7 +798,13 @@ def _backbone_nh(*, hydrogen=False, acceptor_distance=2.9):
         ),
         atom(10, "O", (-acceptor_distance, 0, 0), side=2, name="OA", resn="ACC", resi="5"),
         atom(
-            11, "C", _plus((-acceptor_distance, 0, 0), _polar(0, 120.0, 1.23)), side=2, name="CA", resn="ACC", resi="5"
+            11,
+            "C",
+            vec_add((-acceptor_distance, 0, 0), polar_offset(120.0, 1.23)),
+            side=2,
+            name="CA",
+            resn="ACC",
+            resi="5",
         ),
     ]
     bond(atoms, 0, 1)
@@ -884,9 +862,9 @@ def test_virtual_arg_nh2_pair():
     # CZ(0) NE(1) NH1(2) NH2(3) CD(4), in the xy plane.
     atoms = _mol(["C", "N", "N", "N", "C"], [(0, 1, 1), (0, 2, 2), (0, 3, 1), (1, 4, 1)], {2: 1}, resn="ARG")
     for i, deg in ((1, 90.0), (2, 210.0), (3, 330.0)):
-        atoms[i].coord = _polar(0, deg, 1.33)
+        atoms[i].coord = polar_offset(deg, 1.33)
     atoms[0].coord = (0.0, 0.0, 0.0)
-    atoms[4].coord = _plus(atoms[1].coord, _polar(0, 150.0, 1.46))
+    atoms[4].coord = vec_add(atoms[1].coord, polar_offset(150.0, 1.46))
     s = m.Structure(atoms)
     pair = m.virtual_hydrogens(s, atoms[3])
     assert len(pair) == 2 == m.hydrogen_count(s, atoms[3])
@@ -902,13 +880,15 @@ def _arg_with_acceptor(m, acceptor_deg=20.0):
     """Return an Arg-like guanidinium with its NH2 (index 3) and a carbonyl acceptor on side 2."""
     atoms = _mol(["C", "N", "N", "N", "C"], [(0, 1, 1), (0, 2, 2), (0, 3, 1), (1, 4, 1)], {2: 1}, resn="ARG")
     for i, deg in ((1, 90.0), (2, 210.0), (3, 330.0)):
-        atoms[i].coord = _polar(0, deg, 1.33)
+        atoms[i].coord = polar_offset(deg, 1.33)
     atoms[0].coord = (0.0, 0.0, 0.0)
-    atoms[4].coord = _plus(atoms[1].coord, _polar(0, 150.0, 1.46))
-    position = _plus(atoms[3].coord, _polar(0, acceptor_deg, 2.9))
+    atoms[4].coord = vec_add(atoms[1].coord, polar_offset(150.0, 1.46))
+    position = vec_add(atoms[3].coord, polar_offset(acceptor_deg, 2.9))
     atoms.append(atom(10, "O", position, side=2, name="OA", resn="ACC", resi="2"))
     atoms.append(
-        atom(11, "C", _plus(position, _polar(0, acceptor_deg + 60.0, 1.25)), side=2, name="CA", resn="ACC", resi="2")
+        atom(
+            11, "C", vec_add(position, polar_offset(acceptor_deg + 60.0, 1.25)), side=2, name="CA", resn="ACC", resi="2"
+        )
     )
     bond(atoms, 5, 6, 2)
     return m.Structure(atoms), atoms
@@ -954,8 +934,8 @@ def test_virtual_sp3_ch2():
     m = load_script()
     atoms = _mol(["C", "N", "C"], [(0, 1, 1), (0, 2, 1)], resn="GLY")
     atoms[0].coord = (0.0, 0.0, 0.0)
-    atoms[1].coord = _polar(0, 35.0, 1.46)
-    atoms[2].coord = _polar(0, -35.0, 1.52)
+    atoms[1].coord = polar_offset(35.0, 1.46)
+    atoms[2].coord = polar_offset(-35.0, 1.52)
     s = m.Structure(atoms)
     pair = m.virtual_hydrogens(s, atoms[0])
     assert len(pair) == 2
@@ -1222,7 +1202,7 @@ def test_order_one_ch2_is_not_sp(length):
 
 def test_heavy_drawn_hydroxyl_pair_still_says_either_may_donate():
     m = load_script()
-    atoms = _two_hydroxyls()
+    atoms = two_hydroxyls()
     s = m.Structure(atoms, "heavy")
     (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
     assert "either may donate" in row.note
@@ -1230,7 +1210,7 @@ def test_heavy_drawn_hydroxyl_pair_still_says_either_may_donate():
 
 def test_hydroxyl_pair_row_records_its_donor():
     m = load_script()
-    atoms = _two_hydroxyls()
+    atoms = two_hydroxyls()
     s = m.Structure(atoms)
     (row,) = m.detect_hbond(s, m.Grid(s.side(1) + s.side(2)))
     assert row.donor == atoms[0].key
