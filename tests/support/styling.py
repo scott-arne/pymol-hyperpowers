@@ -1,5 +1,7 @@
 """Load the styling script by path for its tests, and stand in for PyMOL while they run."""
 
+from __future__ import annotations
+
 import copy
 import importlib.util
 import math
@@ -8,6 +10,9 @@ import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+
+import pytest
 
 SCRIPT_PATH = Path(__file__).resolve().parents[2] / "skills" / "styling-core" / "scripts" / "pymol_styling.py"
 _MODULE_NAME = "pymol_styling"
@@ -30,13 +35,13 @@ def load_script() -> types.ModuleType:
 class AtomProperties(SimpleNamespace):
     """An atom's properties, ``p`` in PyMOL's expressions: one never set reads ``None``, as in PyMOL."""
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         # Only reached for a property never set. Dunder lookups (copy, pickle) still fail.
         if name.startswith("__"):
             raise AttributeError(name)
 
     @property
-    def all(self):
+    def all(self) -> dict[str, Any]:
         """Every property the atom holds, as PyMOL's ``p.all`` reports them; one set to ``None`` is gone."""
         return {k: v for k, v in vars(self).items() if v is not None}
 
@@ -46,14 +51,14 @@ class AtomProperties(SimpleNamespace):
 _SETTING_INDEX = {"stick_radius": 21, "transparency": 138, "sphere_scale": 155, "cartoon_transparency": 279}
 
 
-def setting_index(name):
+def setting_index(name: str) -> int:
     """Return the stub's index for a setting name, as ``pymol.setting._get_index`` does."""
     if name not in _SETTING_INDEX:
         _SETTING_INDEX[name] = 1000 + len(_SETTING_INDEX)
     return _SETTING_INDEX[name]
 
 
-def _setting_type(value):
+def _setting_type(value: Any) -> int:
     # PyMOL's setting types: 1 boolean, 2 int, 3 float, 4 float triple, 6 string.
     if isinstance(value, bool):
         return 1
@@ -69,11 +74,11 @@ def _setting_type(value):
 class _SettingReader:
     """``s`` in PyMOL's expressions: an atom's own value, else its object's, else the global one."""
 
-    def __init__(self, stub, atom):
+    def __init__(self, stub: StubCmd, atom: dict[str, Any]) -> None:
         self._stub = stub
         self._atom = atom
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         stub, atom = self._stub, self._atom
         own = stub.atom_settings.get((atom["model"], atom["index"]), {})
         if name in own:
@@ -148,24 +153,24 @@ class StubCmd:
     def __init__(
         self,
         *,
-        settings=None,
-        object_settings=None,
-        atom_settings=None,
-        bond_settings=None,
-        objects=None,
-        groups=None,
-        enabled=None,
-        cell=None,
-        colors=None,
-        extents=None,
-        atoms=None,
-        bonds=None,
-        selections=None,
-        view=None,
-        state=1,
-        fail=None,
-        fail_after=None,
-    ):
+        settings: Any = None,
+        object_settings: Any = None,
+        atom_settings: Any = None,
+        bond_settings: Any = None,
+        objects: Any = None,
+        groups: Any = None,
+        enabled: Any = None,
+        cell: Any = None,
+        colors: Any = None,
+        extents: Any = None,
+        atoms: Any = None,
+        bonds: Any = None,
+        selections: Any = None,
+        view: Any = None,
+        state: int = 1,
+        fail: Any = None,
+        fail_after: Any = None,
+    ) -> None:
         self.settings = settings or {}
         self.object_settings = object_settings or {}
         self.atom_settings = atom_settings or {}
@@ -185,11 +190,11 @@ class StubCmd:
         self.state = state
         self.fail = fail or {}
         self.fail_after = fail_after or {}
-        self.call_numbers = {}
-        self.calls = []
+        self.call_numbers: dict[str, int] = {}
+        self.calls: list[tuple[str, Any, Any]] = []
         self._pymol = SimpleNamespace(session=SimpleNamespace())
 
-    def _record(self, name, args, kwargs, effect=None):
+    def _record(self, name: str, args: Any, kwargs: Any, effect: Any = None) -> Any:
         self.calls.append((name, args, kwargs))
         n = self.call_numbers[name] = self.call_numbers.get(name, 0) + 1
         if self.fail.get(name) == n:
@@ -201,7 +206,7 @@ class StubCmd:
 
     # Selections
 
-    def _polar_carbons(self, obj):
+    def _polar_carbons(self, obj: str) -> list[tuple[str, int]]:
         """Return the carbons of ``obj`` bonded to an N or O atom of ``obj``, in atom order."""
         elem_by_id = {a["ID"]: a["elem"] for a in self.atoms if a["model"] == obj}
         polar_ids = set()
@@ -213,7 +218,7 @@ class StubCmd:
                     polar_ids.add(carbon)
         return [(a["model"], a["index"]) for a in self.atoms if a["model"] == obj and a["ID"] in polar_ids]
 
-    def _resolve(self, selection):
+    def _resolve(self, selection: Any) -> list[tuple[str, int]]:
         text = str(selection).strip()
         while text.startswith("(") and text.endswith(")") and self._balanced(text[1:-1]):
             text = text[1:-1].strip()
@@ -250,7 +255,7 @@ class StubCmd:
         raise load_script().CmdException("Invalid selection")
 
     @staticmethod
-    def _balanced(text):
+    def _balanced(text: str) -> bool:
         depth = 0
         for c in text:
             depth += {"(": 1, ")": -1}.get(c, 0)
@@ -258,18 +263,18 @@ class StubCmd:
                 return False
         return depth == 0
 
-    def _selected_atoms(self, selection):
+    def _selected_atoms(self, selection: Any) -> list[dict[str, Any]]:
         keys = set(self._resolve(selection))
         return [a for a in self.atoms if (a["model"], a["index"]) in keys]
 
-    def count_atoms(self, selection, *args, **kwargs):
+    def count_atoms(self, selection: Any, *args: Any, **kwargs: Any) -> Any:
         return self._record("count_atoms", (selection, *args), kwargs, lambda: len(self._resolve(selection)))
 
-    def index(self, selection, *args, **kwargs):
+    def index(self, selection: Any, *args: Any, **kwargs: Any) -> Any:
         return self._record("index", (selection, *args), kwargs, lambda: list(self._resolve(selection)))
 
-    def select(self, name, selection="", *args, **kwargs):
-        def act():
+    def select(self, name: str, selection: Any = "", *args: Any, **kwargs: Any) -> Any:
+        def act() -> int:
             keys = self._resolve(selection)
             self.selections[name] = keys
             self.objects[name] = "selection"
@@ -279,8 +284,8 @@ class StubCmd:
 
     # Settings
 
-    def get_setting_tuple(self, name, *args, **kwargs):
-        def read():
+    def get_setting_tuple(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        def read() -> tuple[int, tuple[Any, ...]]:
             if name not in self.settings:
                 return (0, (None,))
             value = self.settings[name]
@@ -289,11 +294,11 @@ class StubCmd:
 
         return self._record("get_setting_tuple", (name, *args), kwargs, read)
 
-    def get(self, name, *args, **kwargs):
+    def get(self, name: str, *args: Any, **kwargs: Any) -> Any:
         return self._record("get", (name, *args), kwargs, lambda: self.settings.get(name))
 
-    def get_object_settings(self, obj, *args, **kwargs):
-        def read():
+    def get_object_settings(self, obj: str, *args: Any, **kwargs: Any) -> Any:
+        def read() -> list[list[Any]] | None:
             values = self.object_settings.get(obj)
             if not values:
                 return None
@@ -301,8 +306,8 @@ class StubCmd:
 
         return self._record("get_object_settings", (obj, *args), kwargs, read)
 
-    def set(self, name, value, selection="", *args, **kwargs):
-        def act():
+    def set(self, name: str, value: Any, selection: Any = "", *args: Any, **kwargs: Any) -> None:
+        def act() -> None:
             if selection == "":
                 self.settings[name] = value
             elif selection in self.objects:
@@ -315,8 +320,8 @@ class StubCmd:
 
         self._record("set", (name, value, selection, *args), kwargs, act)
 
-    def unset(self, name, selection="", *args, **kwargs):
-        def act():
+    def unset(self, name: str, selection: Any = "", *args: Any, **kwargs: Any) -> None:
+        def act() -> None:
             if selection == "":
                 self.settings.pop(name, None)
             elif selection in self.objects:
@@ -332,7 +337,7 @@ class StubCmd:
 
         self._record("unset", (name, selection, *args), kwargs, act)
 
-    def _bonds_between(self, selection1, selection2):
+    def _bonds_between(self, selection1: Any, selection2: Any) -> list[tuple[tuple[str, int, int], int, int]]:
         # (model, ID1, ID2) of each bond with one atom in each selection, and the atoms' indices.
         ids1 = {(a["model"], a["ID"]): a["index"] for a in self._selected_atoms(selection1)}
         ids2 = {(a["model"], a["ID"]): a["index"] for a in self._selected_atoms(selection2)}
@@ -344,20 +349,20 @@ class StubCmd:
                 found.append(((model, low, high), index_of[first], index_of[second]))
         return found
 
-    def _set_bonds(self, name, value, selection1, selection2):
+    def _set_bonds(self, name: str, value: Any, selection1: Any, selection2: Any) -> None:
         for key, _, _ in self._bonds_between(selection1, selection2):
             self.bond_settings.setdefault(key, {})[name] = value
 
-    def _unset_bonds(self, name, selection1, selection2):
+    def _unset_bonds(self, name: str, selection1: Any, selection2: Any) -> None:
         for key, _, _ in self._bonds_between(selection1, selection2):
             own = self.bond_settings.get(key, {})
             own.pop(name, None)
             if not own:
                 self.bond_settings.pop(key, None)
 
-    def get_bond(self, name, selection1, selection2=None, *args, **kwargs):
-        def read():
-            per_model = {}
+    def get_bond(self, name: str, selection1: Any, selection2: Any = None, *args: Any, **kwargs: Any) -> Any:
+        def read() -> list[list[Any]]:
+            per_model: dict[str, list[list[Any]]] = {}
             for key, index1, index2 in self._bonds_between(selection1, selection2 or selection1):
                 value = self.bond_settings.get(key, {}).get(name)
                 per_model.setdefault(key[0], []).append([index1, index2, value])
@@ -365,7 +370,9 @@ class StubCmd:
 
         return self._record("get_bond", (name, selection1, selection2, *args), kwargs, read)
 
-    def set_bond(self, name, value, selection1, selection2=None, *args, **kwargs):
+    def set_bond(
+        self, name: str, value: Any, selection1: Any, selection2: Any = None, *args: Any, **kwargs: Any
+    ) -> None:
         self._record(
             "set_bond",
             (name, value, selection1, selection2, *args),
@@ -373,7 +380,7 @@ class StubCmd:
             lambda: self._set_bonds(name, value, selection1, selection2 or selection1),
         )
 
-    def unset_bond(self, name, selection1, selection2=None, *args, **kwargs):
+    def unset_bond(self, name: str, selection1: Any, selection2: Any = None, *args: Any, **kwargs: Any) -> None:
         self._record(
             "unset_bond",
             (name, selection1, selection2, *args),
@@ -383,8 +390,8 @@ class StubCmd:
 
     # Objects, visibility and bonds
 
-    def get_names(self, type="objects", enabled_only=0, *args, **kwargs):  # noqa: A002 - PyMOL's name
-        def read():
+    def get_names(self, type: str = "objects", enabled_only: int = 0, *args: Any, **kwargs: Any) -> Any:  # noqa: A002 - PyMOL's name
+        def read() -> list[str]:
             return [
                 n
                 for n, kind in self.objects.items()
@@ -393,14 +400,14 @@ class StubCmd:
 
         return self._record("get_names", (type, enabled_only, *args), kwargs, read)
 
-    def get_type(self, name, *args, **kwargs):
+    def get_type(self, name: str, *args: Any, **kwargs: Any) -> Any:
         return self._record("get_type", (name, *args), kwargs, lambda: self.objects[name])
 
-    def get_legal_name(self, name, *args, **kwargs):
+    def get_legal_name(self, name: str, *args: Any, **kwargs: Any) -> Any:
         return self._record("get_legal_name", (name, *args), kwargs, lambda: name)
 
-    def get_extent(self, name, *args, **kwargs):
-        def read():
+    def get_extent(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        def read() -> Any:
             if name in self.extents:
                 return copy.deepcopy(self.extents[name])
             coords = [a["coord"] for a in self._selected_atoms(name)]
@@ -408,8 +415,8 @@ class StubCmd:
 
         return self._record("get_extent", (name, *args), kwargs, read)
 
-    def group(self, name, members="", action="add", *args, **kwargs):
-        def act():
+    def group(self, name: str, members: str = "", action: str = "add", *args: Any, **kwargs: Any) -> None:
+        def act() -> None:
             if action == "add":
                 if name not in self.objects:
                     self.objects[name] = "object:group"
@@ -432,8 +439,8 @@ class StubCmd:
 
         self._record("group", (name, members, action, *args), kwargs, act)
 
-    def ungroup(self, members, *args, **kwargs):
-        def act():
+    def ungroup(self, members: str, *args: Any, **kwargs: Any) -> None:
+        def act() -> None:
             for member in members.split():
                 if self.objects.get(member) == "object:group":
                     # PyMOL acts on a group's members instead, which the script avoids.
@@ -442,8 +449,8 @@ class StubCmd:
 
         self._record("ungroup", (members, *args), kwargs, act)
 
-    def get_session(self, names="", partial=0, *args, **kwargs):
-        def read():
+    def get_session(self, names: str = "", partial: int = 0, *args: Any, **kwargs: Any) -> Any:
+        def read() -> dict[str, Any]:
             if not partial or names not in self.objects:
                 raise NotImplementedError("StubCmd.get_session models only get_session(<existing name>, partial=1)")
             subtree = [names]
@@ -454,14 +461,14 @@ class StubCmd:
 
         return self._record("get_session", (names, partial, *args), kwargs, read)
 
-    def set_name(self, old, new, *args, **kwargs):
-        def act():
+    def set_name(self, old: str, new: str, *args: Any, **kwargs: Any) -> None:
+        def act() -> None:
             if old not in self.objects:
                 raise load_script().CmdException(f"set_name: {old!r} not found")
             if new in self.objects:
                 raise load_script().CmdException(f"set_name: {new!r} already exists")
 
-            def rename(name):
+            def rename(name: str) -> str:
                 return new if name == old else name
 
             self.objects = {rename(n): kind for n, kind in self.objects.items()}
@@ -482,20 +489,20 @@ class StubCmd:
 
         self._record("set_name", (old, new, *args), kwargs, act)
 
-    def get_vis(self, *args, **kwargs):
-        def read():
+    def get_vis(self, *args: Any, **kwargs: Any) -> Any:
+        def read() -> dict[str, list[Any]]:
             # PyMOL's shape: name to [enabled, [], object-level representations on, ...]; 12 is the cell.
             return {n: [int(n in self.enabled), [], [12] if n in self.cell else [], None] for n in self.objects}
 
         return self._record("get_vis", args, kwargs, read)
 
-    def enable(self, name, *args, **kwargs):
+    def enable(self, name: str, *args: Any, **kwargs: Any) -> None:
         self._record("enable", (name, *args), kwargs, lambda: self.enabled.add(name))
 
-    def disable(self, name, *args, **kwargs):
+    def disable(self, name: str, *args: Any, **kwargs: Any) -> None:
         self._record("disable", (name, *args), kwargs, lambda: self.enabled.discard(name))
 
-    def _set_reps(self, representation, selection, *, on):
+    def _set_reps(self, representation: str, selection: Any, *, on: bool) -> None:
         # The representation bits of the atoms' ``reps``; "everything" is every one of them.
         bit = _REP_BITS.get(representation)
         if bit is None:
@@ -503,8 +510,8 @@ class StubCmd:
         for a in self._selected_atoms(selection):
             a["reps"] = (a["reps"] | bit) if on else (a["reps"] & ~bit)
 
-    def show(self, representation="", selection="", *args, **kwargs):
-        def act():
+    def show(self, representation: str = "", selection: Any = "", *args: Any, **kwargs: Any) -> None:
+        def act() -> None:
             if representation == "cell":
                 self.cell.add(selection)
             else:
@@ -512,8 +519,8 @@ class StubCmd:
 
         self._record("show", (representation, selection, *args), kwargs, act)
 
-    def hide(self, representation="", selection="", *args, **kwargs):
-        def act():
+    def hide(self, representation: str = "", selection: Any = "", *args: Any, **kwargs: Any) -> None:
+        def act() -> None:
             if representation == "cell":
                 self.cell.discard(selection)
             else:
@@ -521,8 +528,8 @@ class StubCmd:
 
         self._record("hide", (representation, selection, *args), kwargs, act)
 
-    def get_unused_name(self, prefix="tmp", *args, **kwargs):
-        def pick():
+    def get_unused_name(self, prefix: str = "tmp", *args: Any, **kwargs: Any) -> Any:
+        def pick() -> str:
             n = 1
             while f"{prefix}{n:02d}" in self.objects:
                 n += 1
@@ -530,8 +537,8 @@ class StubCmd:
 
         return self._record("get_unused_name", (prefix, *args), kwargs, pick)
 
-    def create(self, name, selection, *args, **kwargs):
-        def act():
+    def create(self, name: str, selection: Any, *args: Any, **kwargs: Any) -> None:
+        def act() -> None:
             # Copies keep their atom properties and atom-level settings and are numbered from 1, as in PyMOL.
             copies = []
             for n, a in enumerate(self._selected_atoms(selection), 1):
@@ -547,18 +554,18 @@ class StubCmd:
 
         self._record("create", (name, selection, *args), kwargs, act)
 
-    def load(self, filename, object="", *args, **kwargs):  # noqa: A002 - PyMOL's name
+    def load(self, filename: str, object: str = "", *args: Any, **kwargs: Any) -> None:  # noqa: A002 - PyMOL's name
         """Load a map: the only thing the script loads."""
 
-        def act():
+        def act() -> None:
             self.objects[object] = "object:map"
             self.enabled.add(object)
             self.extents[object] = [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]
 
         self._record("load", (filename, object, *args), kwargs, act)
 
-    def ramp_new(self, name, map, range=None, color=None, *args, **kwargs):  # noqa: A002 - PyMOL's names
-        def act():
+    def ramp_new(self, name: str, map: str, range: Any = None, color: Any = None, *args: Any, **kwargs: Any) -> None:  # noqa: A002 - PyMOL's names
+        def act() -> None:
             if map not in self.objects:
                 raise load_script().CmdException(f"ramp_new: map {map!r} not found")
             # PyMOL enables a new ramp, which then draws its colour bar.
@@ -567,8 +574,8 @@ class StubCmd:
 
         self._record("ramp_new", (name, map, range, color, *args), kwargs, act)
 
-    def isosurface(self, name, map, level=1.0, *args, **kwargs):  # noqa: A002 - PyMOL's names
-        def act():
+    def isosurface(self, name: str, map: str, level: float = 1.0, *args: Any, **kwargs: Any) -> None:  # noqa: A002 - PyMOL's names
+        def act() -> None:
             if map not in self.objects:
                 raise load_script().CmdException(f"isosurface: map {map!r} not found")
             self.objects[name] = "object:surface"
@@ -577,10 +584,10 @@ class StubCmd:
 
         self._record("isosurface", (name, map, level, *args), kwargs, act)
 
-    def delete(self, name, *args, **kwargs):
+    def delete(self, name: str, *args: Any, **kwargs: Any) -> None:
         self._record("delete", (name, *args), kwargs, lambda: self._delete(name))
 
-    def _delete(self, name):
+    def _delete(self, name: str) -> None:
         # PyMOL deletes a group's members with the group, and ignores a name that does not exist.
         if self.objects.get(name) == "object:group":
             for member in [m for m, g in self.groups.items() if g == name]:
@@ -597,14 +604,14 @@ class StubCmd:
         self.bond_settings = {k: v for k, v in self.bond_settings.items() if k[0] != name}
         self.bonds = {b for b in self.bonds if b[0] != name}
 
-    def _one_atom(self, selection):
+    def _one_atom(self, selection: Any) -> dict[str, Any]:
         atoms = self._selected_atoms(selection)
         if len(atoms) != 1:
             raise load_script().CmdException(f"{selection} selects {len(atoms)} atoms, not one")
         return atoms[0]
 
-    def bond(self, atom1, atom2, order=1, *args, **kwargs):
-        def act():
+    def bond(self, atom1: Any, atom2: Any, order: int = 1, *args: Any, **kwargs: Any) -> None:
+        def act() -> None:
             a, b = self._one_atom(atom1), self._one_atom(atom2)
             low, high = sorted((a["ID"], b["ID"]))
             self.bonds = {x for x in self.bonds if x[:3] != (a["model"], low, high)}
@@ -612,8 +619,8 @@ class StubCmd:
 
         self._record("bond", (atom1, atom2, order, *args), kwargs, act)
 
-    def unbond(self, atom1, atom2, *args, **kwargs):
-        def act():
+    def unbond(self, atom1: Any, atom2: Any, *args: Any, **kwargs: Any) -> None:
+        def act() -> None:
             a, b = self._one_atom(atom1), self._one_atom(atom2)
             low, high = sorted((a["ID"], b["ID"]))
             self.bonds = {x for x in self.bonds if x[:3] != (a["model"], low, high)}
@@ -622,8 +629,8 @@ class StubCmd:
 
         self._record("unbond", (atom1, atom2, *args), kwargs, act)
 
-    def get_model(self, selection="all", *args, **kwargs):
-        def read():
+    def get_model(self, selection: Any = "all", *args: Any, **kwargs: Any) -> Any:
+        def read() -> SimpleNamespace:
             # PyMOL's shape, reduced to what the script reads: ``atom`` entries with ``id`` and
             # ``index``, and ``bond`` entries with ``index`` (positions in ``atom``) and ``order``,
             # for the bonds whose two atoms are both selected.
@@ -641,8 +648,8 @@ class StubCmd:
 
         return self._record("get_model", (selection, *args), kwargs, read)
 
-    def distance(self, name, selection1, selection2, *args, **kwargs):
-        def act():
+    def distance(self, name: str, selection1: Any, selection2: Any, *args: Any, **kwargs: Any) -> Any:
+        def act() -> float:
             # A measurement object between two single atoms; its extent is their bounding box.
             a, b = self._one_atom(selection1), self._one_atom(selection2)
             self.objects[name] = "object:measurement"
@@ -655,7 +662,7 @@ class StubCmd:
 
         return self._record("distance", (name, selection1, selection2, *args), kwargs, act)
 
-    def get_chains(self, selection="all", *args, **kwargs):
+    def get_chains(self, selection: Any = "all", *args: Any, **kwargs: Any) -> Any:
         return self._record(
             "get_chains",
             (selection, *args),
@@ -665,21 +672,21 @@ class StubCmd:
 
     # Colours
 
-    def color(self, name, selection="all", *args, **kwargs):
-        def act():
+    def color(self, name: Any, selection: Any = "all", *args: Any, **kwargs: Any) -> None:
+        def act() -> None:
             for a in self._selected_atoms(selection):
                 a["color"] = name
 
         self._record("color", (name, selection, *args), kwargs, act)
 
-    def set_color(self, name, rgb, *args, **kwargs):
+    def set_color(self, name: str, rgb: Any, *args: Any, **kwargs: Any) -> None:
         self._record("set_color", (name, rgb, *args), kwargs, lambda: self.colors.__setitem__(name, tuple(rgb)))
 
-    def get_color_tuple(self, name, *args, **kwargs):
+    def get_color_tuple(self, name: str, *args: Any, **kwargs: Any) -> Any:
         return self._record("get_color_tuple", (name, *args), kwargs, lambda: self.colors[name])
 
-    def get_color_index(self, name, *args, **kwargs):
-        def read():
+    def get_color_index(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        def read() -> int:
             names = list(self.colors)
             return names.index(name) if name in self.colors else -1
 
@@ -687,8 +694,8 @@ class StubCmd:
 
     # The session
 
-    def reinitialize(self, *args, **kwargs):
-        def act():
+    def reinitialize(self, *args: Any, **kwargs: Any) -> None:
+        def act() -> None:
             for table in (
                 self.objects,
                 self.groups,
@@ -709,7 +716,7 @@ class StubCmd:
 
     # Atom expressions
 
-    def _run(self, selection, expression, space, *, write, coords=False):
+    def _run(self, selection: Any, expression: str, space: Any, *, write: bool, coords: bool = False) -> None:
         for a in self._selected_atoms(selection):
             fields = {k: v for k, v in a.items() if k != "p"}
             scope = {**fields, "p": a["p"], "s": _SettingReader(self, a)}
@@ -721,7 +728,7 @@ class StubCmd:
             if write:
                 a.update({k: scope[k] for k in fields})
 
-    def iterate(self, selection, expression, *args, **kwargs):
+    def iterate(self, selection: Any, expression: str, *args: Any, **kwargs: Any) -> None:
         space = kwargs.get("space")
         self._record(
             "iterate",
@@ -730,7 +737,7 @@ class StubCmd:
             lambda: self._run(selection, expression, space, write=False),
         )
 
-    def iterate_state(self, state, selection, expression, *args, **kwargs):
+    def iterate_state(self, state: int, selection: Any, expression: str, *args: Any, **kwargs: Any) -> None:
         space = kwargs.get("space")
         self._record(
             "iterate_state",
@@ -739,7 +746,7 @@ class StubCmd:
             lambda: self._run(selection, expression, space, write=False, coords=True),
         )
 
-    def alter(self, selection, expression, *args, **kwargs):
+    def alter(self, selection: Any, expression: str, *args: Any, **kwargs: Any) -> None:
         space = kwargs.get("space")
         self._record(
             "alter", (selection, expression, *args), kwargs, lambda: self._run(selection, expression, space, write=True)
@@ -747,7 +754,7 @@ class StubCmd:
 
     # Test helpers, not cmd methods
 
-    def add_atoms(self, obj, n):
+    def add_atoms(self, obj: str, n: int) -> None:
         """Append ``n`` hydrogens to ``obj`` with empty properties, as ``h_add`` would.
 
         Every field but ``p`` is copied from the atom with the highest ``index``; indices and IDs continue
@@ -767,18 +774,18 @@ class StubCmd:
     # Calls the stub only records: they change nothing the script reads back.
     RECORDED = frozenset({"bg_color", "extend", "rebuild", "save", "space"})
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         # Only reached for names not set on the instance, so a test may still assign any attribute.
         if name not in self.RECORDED:
             raise AttributeError(f"StubCmd has no {name!r}: it is not a cmd method the script calls")
 
-        def record(*args, **kwargs):
+        def record(*args: Any, **kwargs: Any) -> None:
             self._record(name, args, kwargs)
 
         return record
 
 
-def install_stub(monkeypatch, stub):
+def install_stub(monkeypatch: pytest.MonkeyPatch, stub: StubCmd) -> None:
     """Make ``stub`` the ``pymol.cmd`` the script's commands import, until the test ends.
 
     The script is loaded first, while no ``pymol`` is importable, so its ``CmdException`` is the
@@ -793,14 +800,14 @@ def install_stub(monkeypatch, stub):
     monkeypatch.setitem(sys.modules, "pymol", fake)
 
 
-def setup(monkeypatch, **tables):
+def setup(monkeypatch: pytest.MonkeyPatch, **tables: Any) -> tuple[types.ModuleType, StubCmd]:
     """Install a ``StubCmd`` built from ``tables`` and return the script module and the stub."""
     stub = StubCmd(**tables)
     install_stub(monkeypatch, stub)
     return load_script(), stub
 
 
-def two_atoms(obj):
+def two_atoms(obj: str) -> list[dict[str, Any]]:
     """Two carbon atoms of object ``obj``, indices and IDs 1 and 2, as ``StubCmd`` atom dicts."""
     return [
         {
