@@ -7,11 +7,6 @@ shared helpers belong in ``tests/support/``.
 import ast
 from pathlib import Path
 
-# The set only shrinks; it is empty once every shared helper lives in ``tests/support/``.
-PENDING_SIBLING_IMPORTS = {
-    ("live/test_live_pymol_api.py", "test_live_interactions"),
-}
-
 
 def is_test_module(dotted):
     return dotted.rsplit(".", 1)[-1].startswith("test_")
@@ -62,4 +57,4 @@ def test_sibling_imports_finds_every_import_form(tmp_path):
 
 
 def test_no_test_module_imports_a_sibling_test_module():
-    assert sibling_imports(Path(__file__).resolve().parents[1]) == PENDING_SIBLING_IMPORTS
+    assert sibling_imports(Path(__file__).resolve().parents[1]) == set()

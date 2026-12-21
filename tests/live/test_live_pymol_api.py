@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import pytest
-from test_live_interactions import DATA, probe
+
+from support.live_interactions import DATA, probe
 
 pytestmark = pytest.mark.live
 
