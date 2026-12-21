@@ -76,7 +76,7 @@ def bond(structure_atoms: list[Atom], i: int, j: int, order: int = 1) -> None:
 
 def exact_cos_sin(deg: float) -> tuple[float, float]:
     """Return (cos, sin) of ``deg``, exact at the multiples of 90 so that 0 and 180 are not blurred."""
-    exact = {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}
+    exact: dict[float, tuple[float, float]] = {0: (1.0, 0.0), 90: (0.0, 1.0), 180: (-1.0, 0.0), 270: (0.0, -1.0)}
     if deg in exact:
         return exact[deg]
     r = math.radians(deg)
@@ -144,9 +144,13 @@ def amide_contact(
     gy = (plane_pts["C"][1] + plane_pts["O"][1] + plane_pts["N"][1]) / 3.0
     target = (offset, 0.0, perp)
 
-    def place(name):
+    def place(name: str) -> tuple[float, float, float]:
         x, y = plane_pts[name][0] - gx, plane_pts[name][1] - gy
-        return tuple(target[i] + x * e1[i] + y * e2[i] for i in range(3))
+        return (
+            target[0] + x * e1[0] + y * e2[0],
+            target[1] + x * e1[1] + y * e2[1],
+            target[2] + x * e1[2] + y * e2[2],
+        )
 
     sides = {"C": amide_side, "O": amide_side, "N": amide_side, "CA": 0}
     atoms = [*ring]
@@ -289,7 +293,8 @@ Vec = tuple[float, float, float]
 
 
 def unit_vector(m: Any, v: Vec) -> Vec:
-    return m.scale(v, 1.0 / m.norm(v))
+    unit: Vec = m.scale(v, 1.0 / m.norm(v))
+    return unit
 
 
 def tilted_unit(m: Any, direction: Vec, angle: float, ref: Vec) -> Vec:
@@ -297,7 +302,8 @@ def tilted_unit(m: Any, direction: Vec, angle: float, ref: Vec) -> Vec:
     u = unit_vector(m, direction)
     perpendicular = unit_vector(m, m.sub(ref, m.scale(u, m.dot(ref, u))))
     radians = math.radians(angle)
-    return m.add(m.scale(u, math.cos(radians)), m.scale(perpendicular, math.sin(radians)))
+    tilted: Vec = m.add(m.scale(u, math.cos(radians)), m.scale(perpendicular, math.sin(radians)))
+    return tilted
 
 
 def donor_and_hydrogen(
@@ -439,8 +445,10 @@ def polar_offset(deg: float, length: float) -> Vec:
     return (length * math.cos(r), length * math.sin(r), 0.0)
 
 
-def vec_add(a: Sequence[float], b: Sequence[float]) -> tuple[float, ...]:
-    return tuple(x + y for x, y in zip(a, b, strict=True))
+def vec_add(a: Sequence[float], b: Sequence[float]) -> Vec:
+    x1, y1, z1 = a
+    x2, y2, z2 = b
+    return (x1 + x2, y1 + y2, z1 + z2)
 
 
 def two_hydroxyls(donor_angle: float = 109.5, acceptor_angle: float = 109.5, *, swap: bool = False) -> list[Atom]:

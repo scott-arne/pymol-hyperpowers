@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from support.interactions import atom, bond, load_script, polar_offset, two_hydroxyls, vec_add
+from support.interactions import atom, bond, load_script, polar_offset, tilted_unit, two_hydroxyls, vec_add
 
 
 def _mol(elems, bonds, charges=None, *, side=1, resn="LIG", names=None, **kwargs):
@@ -963,7 +963,7 @@ def test_tautomer_unknown_note():
         m.sub(n, m.centroid([a.coord for a in ring])), 1.0 / m.norm(m.sub(n, m.centroid([a.coord for a in ring])))
     )
     o_pos = m.add(n, m.scale(outward, 2.9))
-    c_dir = _tilted(m, m.scale(outward, -1.0), 120.0, (0.0, 0.0, 1.0))
+    c_dir = tilted_unit(m, m.scale(outward, -1.0), 120.0, (0.0, 0.0, 1.0))
     atoms = [
         *ring,
         atom(10, "O", o_pos, side=2, name="OA", resn="ACC", resi="2"),
@@ -975,14 +975,6 @@ def test_tautomer_unknown_note():
     assert [r.grade for r in rows] == ["good"]
     assert "tautomer unknown" in rows[0].note
     assert "virtual H" in rows[0].note
-
-
-def _tilted(m, direction, angle, ref):
-    u = m.scale(direction, 1.0 / m.norm(direction))
-    perpendicular = m.sub(ref, m.scale(u, m.dot(ref, u)))
-    perpendicular = m.scale(perpendicular, 1.0 / m.norm(perpendicular))
-    radians = math.radians(angle)
-    return m.add(m.scale(u, math.cos(radians)), m.scale(perpendicular, math.sin(radians)))
 
 
 def _benzene_counts(orders, *, toluene=False, mode="auto"):

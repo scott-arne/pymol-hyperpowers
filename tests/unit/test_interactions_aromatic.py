@@ -2,7 +2,17 @@ import math
 
 import pytest
 
-from support.interactions import BONDI, atom, bond, exact_cos_sin, halogen_pair, load_script, place_edge, rows_at_edge
+from support.interactions import (
+    BONDI,
+    atom,
+    bond,
+    exact_cos_sin,
+    halogen_pair,
+    load_script,
+    place_edge,
+    rows_at_edge,
+    unit_vector,
+)
 
 # The tables of the spec, transcribed band by band (a band is [low, high)).
 INF = math.inf
@@ -30,10 +40,6 @@ CATION_PI_TABLE = {
     "d": (("poor", 0.0, 3.4), ("good", 3.4, 4.2), ("medium", 4.2, 5.0), ("poor", 5.0, 6.0)),
     "angle": (("good", 0.0, 25.0), ("medium", 25.0, 40.0), ("poor", 40.0, 60.0)),
 }
-
-
-def _unit(m, v):
-    return m.scale(v, 1.0 / m.norm(v))
 
 
 # ---------------------------------------------------------------- halogen
@@ -194,7 +200,7 @@ def benzene(first, center, normal, *, side, resn="PHE", resi="1", chain="A"):
     """Return the six aromatic carbons of a benzene ring (radius 1.39) with Kekule bonds."""
     m = load_script()
     ref = (1.0, 0.0, 0.0) if abs(normal[0]) < 0.9 else (0.0, 1.0, 0.0)
-    u = _unit(m, m.cross(normal, ref))
+    u = unit_vector(m, m.cross(normal, ref))
     w = m.cross(normal, u)
     atoms = []
     for k in range(6):
@@ -212,7 +218,7 @@ def indole(first, *, side, resn="TRP"):
     atoms = benzene(first, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), side=side, resn=resn)
     a, b = atoms[0], atoms[1]
     mid = ((a.coord[0] + b.coord[0]) / 2, (a.coord[1] + b.coord[1]) / 2, 0.0)
-    out = _unit(m, mid)
+    out = unit_vector(m, mid)
     side_len = 1.39
     apothem = side_len / (2.0 * math.tan(math.radians(36.0)))
     c5 = (mid[0] + out[0] * apothem, mid[1] + out[1] * apothem, 0.0)
