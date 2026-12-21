@@ -81,6 +81,7 @@ files = [
     "src",
     "skills/highlighting-interactions/scripts/pymol_interactions.py",
     "skills/styling-core/scripts/pymol_styling.py",
+    "tests/support",
 ]
 
 [[tool.mypy.overrides]]
