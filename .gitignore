@@ -9,3 +9,5 @@ build/
 .gitignore.tmp__
 .claude/worktrees/
 .hyperpowers/
+.DS_Store
+/cache/
